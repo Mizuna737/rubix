@@ -341,17 +341,14 @@ impl Monitor {
         }
 
         // Off screen. Scroll the target column to the target row FIRST:
-        // rotate_columns only carries each column's active group, so a group
-        // sitting on any other row would hold still while the cube turned around
-        // it and never arrive.
+        // rotate_columns carries whole columns, so the target arrives on its own
+        // row, and only the active row of a column is the one on screen.
         self.columns[col].active_row = row;
 
         // Rotation is cyclic, so an off-screen column can be reached from either
         // side, and the cheap one depends on which way the user was travelling.
-        // POSITIVE motion moves every active group one column RIGHT (the last
-        // wrapping around to the front) -- rotate_columns swaps repeatedly
-        // through slot 0, so the sign is the opposite of what the loop shape
-        // suggests.
+        // POSITIVE motion moves every column one slot RIGHT (the last wrapping
+        // around to the front).
         //
         //   travelling Right -> land at the right edge of the visible band, so
         //                       the target slides in from the side it was hiding
@@ -384,9 +381,9 @@ impl Monitor {
 
         self.rotate_columns(if rotate_right { steps as isize } else { -(steps as isize) });
         let dest_col = if rotate_right { 0 } else { right_edge };
-        // Rotation swaps group CONTENTS between each column's active row and
-        // leaves every active_row index untouched, so the target now sits at the
-        // destination column's own active row -- not at `row`.
+        // The target's column carried its active_row (set to `row` above) with
+        // it, so this is `row`; read back from the column so the reported slot
+        // stays right if the rotation semantics change again.
         let dest_row = self.columns[dest_col].active_row;
         Some((RevealKind::Rotated, dest_col, dest_row))
     }
@@ -534,7 +531,7 @@ impl Monitor {
     }
     /// Guarantee every column holds at least one group.
     ///
-    /// `rotate_columns` indexes `groups[active_row]` on EVERY column, so one
+    /// `rotate_active_groups` indexes `groups[active_row]` on EVERY column, so one
     /// with no groups at all is an index panic. That state is reachable --
     /// `add_column` takes a bare `Column` and nothing prunes -- and seeding an
     /// empty group restores the invariant `Monitor::new` and `grow_columns`
@@ -549,6 +546,11 @@ impl Monitor {
     }
 
     pub fn rotate_columns(&mut self, motion: isize) {
+        let k = motion.rem_euclid(self.columns.len() as isize);
+        self.columns.rotate_right(k as usize);
+    }
+
+    pub fn rotate_active_groups(&mut self, motion: isize) {
         self.seed_empty_columns();
         let k = motion.rem_euclid(self.columns.len() as isize);
         for _i in 0..k {

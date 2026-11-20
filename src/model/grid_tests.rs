@@ -70,19 +70,96 @@
         }
     }
     #[test]
-    fn rotate_moves_active_groups_across_columns() {
+    fn rotate_active_groups_moves_only_active_groups_across_columns() {
         // Zero seeded columns: the loop below builds the exact 3-column grid
         // the test drives; Monitor::new(1, 3) would seed 3 empty decoys ahead
         // of them.
         let mut mon = Monitor::new(1, 0);
         for i in 1..=3 { let mut c = Column::new(50); c.add_group(leaf_group(i)); mon.add_column(c); }
-        mon.rotate_columns(-1);
+        mon.rotate_active_groups(-1);
         // trace your bubble on [1,2,3] to lock the direction, then assert all three:
         // swap(0,1) -> [2,1,3], swap(1,2) -> [2,3,1]   ==> a LEFT rotation
         assert_eq!(active_window(&mon.columns[0]), 2);
         assert_eq!(active_window(&mon.columns[1]), 3);
         assert_eq!(active_window(&mon.columns[2]), 1);
   }
+
+    // Two rows per column: [[1,2],[3,4],[5,6]], each column parked on row 0.
+    fn three_by_two() -> Monitor {
+        let mut mon = Monitor::new(1, 0);
+        for i in 0..3u32 {
+            let mut c = Column::new(50);
+            c.add_group(leaf_group(2 * i + 1));
+            c.add_group(leaf_group(2 * i + 2));
+            c.active_row = 0;
+            mon.add_column(c);
+        }
+        mon
+    }
+    fn row_ids(col: &Column) -> Vec<u32> {
+        col.groups.iter().map(|g| match &g.layout {
+            Some(TilingNode::Leaf { window_id }) => *window_id,
+            _ => panic!("test columns are single leaves"),
+        }).collect()
+    }
+
+    #[test]
+    fn rotate_columns_carries_every_row_of_each_column() {
+        // A B -> B A
+        // C D -> D C   (the whole column moves, not just the active row)
+        let mut mon = Monitor::new(1, 0);
+        for (top, bottom) in [(1, 3), (2, 4)] {
+            let mut c = Column::new(50);
+            c.add_group(leaf_group(top));
+            c.add_group(leaf_group(bottom));
+            c.active_row = 0;
+            mon.add_column(c);
+        }
+        mon.rotate_columns(1);
+        assert_eq!(row_ids(&mon.columns[0]), vec![2, 4]);
+        assert_eq!(row_ids(&mon.columns[1]), vec![1, 3]);
+    }
+
+    #[test]
+    fn rotate_columns_positive_motion_moves_content_right() {
+        let mut mon = three_by_two();
+        mon.rotate_columns(1);
+        assert_eq!(row_ids(&mon.columns[0]), vec![5, 6], "the last column wraps to the front");
+        assert_eq!(row_ids(&mon.columns[1]), vec![1, 2]);
+        assert_eq!(row_ids(&mon.columns[2]), vec![3, 4]);
+        mon.rotate_columns(-1);
+        assert_eq!(row_ids(&mon.columns[0]), vec![1, 2], "-1 undoes +1");
+    }
+
+    #[test]
+    fn rotate_columns_matches_rotate_active_groups_direction() {
+        let mut whole = three_by_two();
+        let mut active = three_by_two();
+        whole.rotate_columns(1);
+        active.rotate_active_groups(1);
+        for c in 0..3 {
+            assert_eq!(active_window(&whole.columns[c]), active_window(&active.columns[c]));
+        }
+    }
+
+    #[test]
+    fn rotate_columns_wraps_motion_larger_than_the_column_count() {
+        let mut mon = three_by_two();
+        mon.rotate_columns(4); // 4 mod 3 = 1
+        assert_eq!(row_ids(&mon.columns[0]), vec![5, 6]);
+        let mut mon = three_by_two();
+        mon.rotate_columns(-3); // a full turn
+        assert_eq!(row_ids(&mon.columns[0]), vec![1, 2]);
+    }
+
+    #[test]
+    fn rotate_columns_keeps_each_columns_active_row() {
+        let mut mon = three_by_two();
+        mon.columns[2].active_row = 1;
+        mon.rotate_columns(1);
+        assert_eq!(mon.columns[0].active_row, 1, "active_row travels with its column");
+        assert_eq!(active_window(&mon.columns[0]), 6);
+    }
 
     // ---- add_window ----
     fn empty_group() -> Group {
@@ -745,14 +822,14 @@
 
     #[test]
     fn reveal_scrolls_the_target_column_before_rotating_it() {
-        // rotate_columns only carries each column's ACTIVE group, so revealing a
-        // window on any other row has to scroll its column first or the target
-        // holds still while the cube turns around it. Window 12 sits at (3, 2),
-        // whose column is on row 0 -- without the pre-scroll, 10 would arrive
-        // instead.
+        // rotate_columns carries the whole column, rows included, so the target
+        // keeps its row. The pre-scroll is what makes that row the one on screen:
+        // window 12 sits at (3, 2), whose column is parked on row 0 -- without
+        // it, column 3 would arrive showing 10.
         let mut mon = four_by_three();
         assert!(matches!(mon.reveal_window(12), Some(RevealKind::Rotated)));
-        assert_eq!(mon.locate(12), Some((2, 0)));
+        assert_eq!(mon.locate(12), Some((2, 2)));
+        assert_eq!(mon.columns[2].active_row, 2);
         assert!(laid_out_ids(&mon).contains(&12));
     }
 
@@ -764,7 +841,7 @@
         let mut mon = four_by_three();
         let (kind, col, row) = mon.reveal_slot(3, 2, Some(Direction::Right)).expect("slot exists");
         assert!(matches!(kind, RevealKind::Rotated));
-        assert_eq!((col, row), (2, 0));
+        assert_eq!((col, row), (2, 2));
         assert_eq!(mon.locate(12), Some((col, row)));
     }
 

@@ -42,8 +42,10 @@ use crate::model::grid::{Direction, RevealKind};
 pub enum NavAction {
     ScrollColumnDown,   // scroll rows within the active column
     ScrollColumnUp,     //  "
-    RotateColumnsRight, // rotate active groups across columns
+    RotateColumnsRight, // rotate whole columns
     RotateColumnsLeft,  //  "
+    RotateActiveGroupsRight, // rotate only each column's active group across columns
+    RotateActiveGroupsLeft,  //  "
     // Promote the focused window into a brand-new column on one side of the
     // active one, widening the visible band so it stays on screen.
     MoveToNewColumnLeft,
@@ -554,6 +556,8 @@ impl RubixState {
             action,
             NavAction::RotateColumnsLeft
                 | NavAction::RotateColumnsRight
+                | NavAction::RotateActiveGroupsLeft
+                | NavAction::RotateActiveGroupsRight
                 | NavAction::ScrollColumnUp
                 | NavAction::ScrollColumnDown
                 | NavAction::MoveActiveColumnLeft
@@ -605,6 +609,14 @@ impl RubixState {
             NavAction::RotateColumnsRight => {
                 self.pending_transition = Some(Transition::Rotate);
                 if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.rotate_columns(1); }
+            },
+            NavAction::RotateActiveGroupsLeft => {
+                self.pending_transition = Some(Transition::Rotate);
+                if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.rotate_active_groups(-1); }
+            },
+            NavAction::RotateActiveGroupsRight => {
+                self.pending_transition = Some(Transition::Rotate);
+                if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.rotate_active_groups(1); }
             },
             NavAction::ScrollColumnUp => {
                 self.pending_transition = Some(Transition::Scroll { down: false });
