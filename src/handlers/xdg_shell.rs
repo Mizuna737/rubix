@@ -480,6 +480,14 @@ impl RubixState {
         self.apply_layout();
     }
 
+    pub fn move_focused_window_to_new_group(&mut self, down: bool) {
+        let Some(id) = self.focused_window_id() else { return };
+        if let Some(monitor) = self.workspace.active_monitor_mut() {
+            monitor.move_window_to_new_group(id, down);
+        }
+        self.apply_layout();
+    }
+
     /// Move the cursor to another monitor, wrapping. No-op on a single head.
     pub fn focus_monitor_by_offset(&mut self, motion: isize) {
         let Some(id) = self.workspace.monitor_id_by_offset(motion) else { return };

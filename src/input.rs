@@ -50,6 +50,10 @@ pub enum NavAction {
     // active one, widening the visible band so it stays on screen.
     MoveToNewColumnLeft,
     MoveToNewColumnRight,
+    // Split the focused window out of its group into a brand-new group just
+    // above/below it in the same column. No-op when it is alone in its group.
+    MoveToNewGroupUp,
+    MoveToNewGroupDown,
     // Move the cursor to the next monitor, wrapping; and carry the focused
     // window over to it. Order is the model's monitor list (output discovery
     // order), not spatial left-to-right.
@@ -641,6 +645,8 @@ impl RubixState {
             }
             NavAction::MoveToNewColumnLeft => self.move_focused_window_to_new_column(true),
             NavAction::MoveToNewColumnRight => self.move_focused_window_to_new_column(false),
+            NavAction::MoveToNewGroupUp => self.move_focused_window_to_new_group(false),
+            NavAction::MoveToNewGroupDown => self.move_focused_window_to_new_group(true),
             NavAction::FocusNextMonitor => self.focus_monitor_by_offset(1),
             NavAction::MoveWindowToNextMonitor => self.move_focused_window_to_monitor(1),
             NavAction::SwapGroupUp => self.swap_active_group_by_direction(Direction::Up),

@@ -1064,16 +1064,15 @@
     // ---- swap_active_group ----
 
     #[test]
-    fn swapping_up_trades_rows_and_carries_the_cursor() {
-        // Focus follows the group that moved: after trading with the row above,
-        // the cursor sits on the row the group travelled to, still showing it.
+    fn swapping_up_trades_rows_and_keeps_the_cursor_on_the_slot() {
+        // The cursor stays put, so the group that swapped in becomes active.
         let mut mon = four_by_three();
         mon.columns[0].active_row = 1;      // group holding window 2
         assert!(mon.swap_active_group(Direction::Up));
         assert_eq!(mon.locate(2), Some((0, 0)));
         assert_eq!(mon.locate(1), Some((0, 1)), "the displaced group takes the vacated row");
-        assert_eq!(mon.columns[0].active_row, 0);
-        assert_eq!(mon.active_window(), Some(2), "the cursor follows the group it moved");
+        assert_eq!(mon.columns[0].active_row, 1);
+        assert_eq!(mon.active_window(), Some(1), "the displaced group is now under the cursor");
     }
 
     #[test]
@@ -1085,8 +1084,8 @@
         assert!(mon.swap_active_group(Direction::Right));
         assert_eq!(mon.locate(1), Some((1, 2)));
         assert_eq!(mon.locate(6), Some((0, 0)));
-        assert_eq!(mon.active_column, 1);
-        assert_eq!(mon.active_window(), Some(1));
+        assert_eq!(mon.active_column, 0);
+        assert_eq!(mon.active_window(), Some(6));
     }
 
     #[test]
@@ -1098,8 +1097,8 @@
         assert!(mon.swap_active_group(Direction::Left));
         assert_eq!(mon.locate(4), Some((0, 0)));
         assert_eq!(mon.locate(1), Some((1, 0)));
-        assert_eq!(mon.active_column, 0);
-        assert_eq!(mon.active_window(), Some(4));
+        assert_eq!(mon.active_column, 1);
+        assert_eq!(mon.active_window(), Some(1));
     }
 
     #[test]
@@ -1129,11 +1128,11 @@
         // moved somewhere there is room for it.
         let mut mon = four_by_three();
         mon.columns[0].groups.push(Group::empty());
-        assert!(mon.swap_active_group(Direction::Down) || mon.columns[0].active_row == 0);
-        mon.columns[0].active_row = 2;
+        mon.columns[0].active_row = 2;      // window 3, empty row 3 below
         assert!(mon.swap_active_group(Direction::Down));
-        assert_eq!(mon.columns[0].active_row, 3);
-        assert_eq!(mon.active_window(), Some(3));
+        assert_eq!(mon.locate(3), Some((0, 3)));
+        assert_eq!(mon.columns[0].active_row, 2);
+        assert_eq!(mon.active_window(), None, "the empty group swapped in under the cursor");
     }
 
     // ---- move_window_to_new_column ----
@@ -1174,6 +1173,66 @@
         mon.move_window_to_new_column(1, false);
         assert_eq!(mon.locate(2), Some((0, 1)));
         assert_eq!(mon.locate(3), Some((0, 2)));
+    }
+
+    // ---- move_window_to_new_group ----
+
+    // four_by_three with 99 split into the middle group of column 1, beside 5.
+    fn four_by_three_with_pair() -> Monitor {
+        let mut mon = four_by_three();
+        mon.columns[1].groups[1].add_window(SplitDirection::Horizontal, 99, 5);
+        assert!(mon.focus_window(99));
+        mon
+    }
+
+    #[test]
+    fn splitting_down_inserts_below_and_activates_the_new_group() {
+        let mut mon = four_by_three_with_pair();
+        mon.move_window_to_new_group(99, true);
+        assert_eq!(mon.locate(99), Some((1, 2)));
+        assert_eq!(mon.locate(5), Some((1, 1)), "the source group keeps its row");
+        assert_eq!(mon.locate(6), Some((1, 3)), "rows below shift down");
+        assert_eq!(mon.active_column, 1);
+        assert_eq!(mon.columns[1].active_row, 2);
+        assert_eq!(mon.active_window(), Some(99));
+    }
+
+    #[test]
+    fn splitting_up_inserts_above_and_pushes_the_source_down() {
+        let mut mon = four_by_three_with_pair();
+        mon.move_window_to_new_group(99, false);
+        assert_eq!(mon.locate(99), Some((1, 1)));
+        assert_eq!(mon.locate(5), Some((1, 2)), "the source group shifts below the new one");
+        assert_eq!(mon.locate(4), Some((1, 0)), "rows above are untouched");
+        assert_eq!(mon.columns[1].active_row, 1);
+        assert_eq!(mon.active_window(), Some(99));
+    }
+
+    #[test]
+    fn splitting_a_lone_window_is_a_no_op() {
+        let mut mon = four_by_three();
+        assert!(mon.focus_window(5));
+        mon.move_window_to_new_group(5, true);
+        assert_eq!(mon.columns[1].groups.len(), 3, "no empty group left behind");
+        assert_eq!(mon.locate(5), Some((1, 1)));
+        assert_eq!(mon.columns[1].active_row, 1);
+    }
+
+    #[test]
+    fn splitting_an_unknown_window_is_a_no_op() {
+        let mut mon = four_by_three();
+        mon.move_window_to_new_group(999, true);
+        assert_eq!(mon.columns[1].groups.len(), 3);
+    }
+
+    #[test]
+    fn splitting_targets_the_windows_column_not_the_cursor() {
+        let mut mon = four_by_three_with_pair();
+        assert!(mon.focus_window(1));        // cursor parked on column 0
+        mon.move_window_to_new_group(99, true);
+        assert_eq!(mon.locate(99), Some((1, 2)));
+        assert_eq!(mon.columns[0].groups.len(), 3, "the cursor's column is untouched");
+        assert_eq!(mon.active_column, 1, "the cursor follows the split window");
     }
 
     // ---- remove_active_group ----

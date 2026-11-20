@@ -143,7 +143,12 @@ impl Column {
         let signed_active_row = self.active_row as isize;
         self.active_row = (signed_active_row + motion).rem_euclid(rows) as usize
     }
-
+    pub fn grow_rows(&mut self, index: usize) -> &mut Group {
+        let row = Group::empty();
+        let index = index.min(self.groups.len());
+        self.groups.insert(index, row);
+        &mut self.groups[index]
+    }
     pub fn active_row(&self) -> usize {
         self.active_row
     }
@@ -470,7 +475,16 @@ impl Monitor {
         self.active_column = index.min(self.columns.len().saturating_sub(1));
         self.increment_visible_columns(1);
     }
-
+    pub fn move_window_to_new_group(&mut self, window_id: u32, down: bool) {
+        let Some((c, g)) = self.find_column_and_row_by_window_id(window_id) else { return };
+        if self.columns[c].groups[g].window_ids().len() < 2 { return; }
+        if !self.detach_window(window_id) { return; }
+        let column = &mut self.columns[c];
+        let index = if down { g + 1 } else { g };
+        column.grow_rows(index).add_window(SplitDirection::Horizontal, window_id, 0);
+        column.active_row = index;
+        self.active_column = c;
+    }
     /// The slot next to `(c, g)` in `direction`, or None at the edge.
     ///
     /// Vertical steps stay inside the column; horizontal ones land on the
@@ -496,14 +510,13 @@ impl Monitor {
         }
     }
 
-    /// Trade the active group with its neighbour in `direction`, carrying the
-    /// cursor along so the group you moved stays under you.
+    /// Trade the active group with its neighbour in `direction`. The cursor stays
+    /// on its slot, so the neighbour that swapped in becomes the active group.
     ///
     /// Does NOT wrap, unlike directional focus: swapping at an edge would fling
     /// a group across the whole cube, which is not what "trade with the one
     /// beside me" means. Horizontal swaps are additionally capped to the visible
-    /// band -- sending your own group off screen and following it there is never
-    /// the intent.
+    /// band, so a swap never pulls an off-screen group under the cursor.
     pub fn swap_active_group(&mut self, direction: Direction) -> bool {
         let c = self.active_column;
         let Some(column) = self.columns.get(c) else { return false };
@@ -524,9 +537,6 @@ impl Monitor {
             let (left, right) = self.columns.split_at_mut(hi);
             std::mem::swap(&mut left[lo].groups[lo_row], &mut right[0].groups[hi_row]);
         }
-
-        self.active_column = dest_c;
-        self.columns[dest_c].active_row = dest_g;
         true
     }
     /// Guarantee every column holds at least one group.
