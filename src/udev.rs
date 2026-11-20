@@ -1417,6 +1417,10 @@ pub(crate) fn toggle_hdr(udev: &Rc<RefCell<UdevData>>) -> Vec<(Output, bool)> {
     outputs
 }
 
+/// How long a vanished output gets to come back before its windows are moved
+/// to a surviving monitor. See `connector_disconnected`.
+const OUTPUT_MIGRATION_GRACE: Duration = Duration::from_secs(5);
+
 /// A connector on a CRTC went away: unmap and drop its output.
 fn connector_disconnected(
     udev: &Rc<RefCell<UdevData>>,
@@ -1433,7 +1437,29 @@ fn connector_disconnected(
     };
 
     data.space.unmap_output(&surface.output);
-    data.output_disconnected_migrate(&surface.output);
+    // A panel waking from a screen-power off can drop its connector for a
+    // couple of seconds (the HDMI strip does on every screen-on, ~2.3s), and
+    // migrating on that blip strands its windows on the primary for good.
+    // Fold the monitor away only if the output is still gone after the grace
+    // period; a reconnect under the same name rebinds the monitor entry, which
+    // `output_disconnected_migrate` would otherwise have emptied.
+    let output = surface.output.clone();
+    let deferred = guard.loop_handle.insert_source(
+        Timer::from_duration(OUTPUT_MIGRATION_GRACE),
+        move |_, _, data| {
+            let name = output.name();
+            if data.space.outputs().any(|o| o.name() == name) {
+                tracing::info!("{name} reconnected within the grace period; its windows stay put");
+            } else {
+                data.output_disconnected_migrate(&output);
+            }
+            TimeoutAction::Drop
+        },
+    );
+    if let Err(e) = deferred {
+        tracing::warn!("failed to defer window migration off {}: {e}; migrating now", surface.output.name());
+        data.output_disconnected_migrate(&surface.output);
+    }
     if let Some(global) = surface.global {
         data.display_handle.remove_global::<RubixState>(global);
     }
