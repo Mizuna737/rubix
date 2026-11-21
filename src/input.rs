@@ -607,19 +607,19 @@ impl RubixState {
 
         match action {
             NavAction::RotateColumnsLeft => {
-                self.pending_transition = Some(Transition::Rotate);
+                self.pending_transition = Some(Transition::Rotate { right: false });
                 if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.rotate_columns(-1); }
             },
             NavAction::RotateColumnsRight => {
-                self.pending_transition = Some(Transition::Rotate);
+                self.pending_transition = Some(Transition::Rotate { right: true });
                 if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.rotate_columns(1); }
             },
             NavAction::RotateActiveGroupsLeft => {
-                self.pending_transition = Some(Transition::Rotate);
+                self.pending_transition = Some(Transition::Rotate { right: false });
                 if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.rotate_active_groups(-1); }
             },
             NavAction::RotateActiveGroupsRight => {
-                self.pending_transition = Some(Transition::Rotate);
+                self.pending_transition = Some(Transition::Rotate { right: true });
                 if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.rotate_active_groups(1); }
             },
             NavAction::ScrollColumnUp => {
@@ -698,10 +698,10 @@ impl RubixState {
                 self.loop_signal.stop();
             },
             NavAction::IncrementVisibleColumns => {
-                if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.increment_visible_columns(1); }
+                if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.zoom_visible_columns(1); }
             },
             NavAction::DecrementVisibleColumns => {
-                if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.increment_visible_columns(-1); }
+                if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.zoom_visible_columns(-1); }
             },
             NavAction::ToggleMaximize => self.cycle_maximize(true),
             NavAction::ToggleMaximizeReverse => self.cycle_maximize(false),
@@ -856,8 +856,8 @@ impl RubixState {
             // Reaching an off-screen column spins the whole cube, so every
             // visible column slides -- the same motion the RotateColumns chords
             // produce, not a single group appearing in place.
-            Some(RevealKind::Rotated) => {
-                self.pending_transition = Some(Transition::Rotate);
+            Some(RevealKind::Rotated { right }) => {
+                self.pending_transition = Some(Transition::Rotate { right });
             }
             // A far jump traded two non-adjacent groups: the arriving one grows
             // in place while the displaced one shrinks away.
@@ -922,7 +922,7 @@ impl RubixState {
             || previous_focus.is_some_and(|prev| self.fullscreen_windows.contains(&prev))
             || self.visible_fullscreen_set(Some(id)) != visible_fullscreen_before;
         if crossed_fullscreen
-            || matches!(revealed, Some(RevealKind::Scrolled { .. }) | Some(RevealKind::Rotated) | Some(RevealKind::Swapped))
+            || matches!(revealed, Some(RevealKind::Scrolled { .. }) | Some(RevealKind::Rotated { .. }) | Some(RevealKind::Swapped))
         {
             self.apply_layout();
         }

@@ -176,7 +176,10 @@ pub(crate) struct Tween {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Transition {
     Scroll { down: bool },
-    Rotate,
+    // `right`: content moves right (rotate_columns with positive motion).
+    // The direction is carried because geometry alone cannot say which way a
+    // 2-column swap went: both windows move exactly width/2.
+    Rotate { right: bool },
     // A reveal swap: the group traded into the active slot grows from nothing
     // while the displaced group shrinks away, both in place. Nothing slides,
     // because the two groups are not adjacent -- the displaced one is going to
@@ -1743,7 +1746,7 @@ impl RubixState {
         for (&id, &cur) in current {
             if let Some(&target) = targets_map.get(&id) {
                 let tween = match transition {
-                    Transition::Rotate => Self::plan_rotate_move(cur, target, bounds, now),
+                    Transition::Rotate { right } => Self::plan_rotate_move(cur, target, right, bounds, now),
                     // Reveal only swaps two groups; every other visible column
                     // holds still, so its windows get a degenerate Move rather
                     // than a scale.
@@ -1758,14 +1761,17 @@ impl RubixState {
         tweens
     }
 
-    /// Plan a single Rotate Move, detecting a band-wrap. `orig_from`/`orig_to`
-    /// are the window's current and target `Pos`. STRICT `>` on the threshold:
-    /// an exact `width/2` delta (e.g. a 2-column full swap) is NOT a wrap, and
-    /// both windows cross through the middle -- intentional for now (see spec
-    /// known-limitations; a possible future follow-up).
-    fn plan_rotate_move(orig_from: Pos, orig_to: Pos, bounds: Rect, now: Instant) -> Tween {
+    /// Plan a single Rotate Move, detecting a band-wrap. A window wraps iff its
+    /// straight-across move opposes the rotation direction (`right`: content
+    /// moves right): that is the window carried off one edge and re-entering at
+    /// the other. A window moving with the rotation slides straight, and a
+    /// zero delta stays put. Direction, not distance, decides, so a 2-column
+    /// swap (both deltas exactly width/2) still wraps one window instead of
+    /// crossing both through the middle.
+    fn plan_rotate_move(orig_from: Pos, orig_to: Pos, right: bool, bounds: Rect, now: Instant) -> Tween {
         let long_delta = orig_to.x - orig_from.x;
-        if long_delta.abs() > (bounds.width as i32) / 2 {
+        let wraps = if right { long_delta < 0 } else { long_delta > 0 };
+        if wraps {
             let wrap_delta = if long_delta > 0 {
                 long_delta - bounds.width as i32
             } else {
@@ -1798,16 +1804,10 @@ impl RubixState {
                 let dy = bounds.height as i32;
                 Pos { x: target.x, y: if down { target.y + dy } else { target.y - dy } }
             }
-            // Nearest-edge: a target on the left half came from off-screen
-            // LEFT; right half came from off-screen RIGHT.
-            Transition::Rotate => {
+            // Rotating right: entering windows come from off-screen LEFT.
+            Transition::Rotate { right } => {
                 let dx = bounds.width as i32;
-                let midpoint = bounds.x as i32 + dx / 2;
-                if target.x < midpoint {
-                    Pos { x: target.x - dx, y: target.y }
-                } else {
-                    Pos { x: target.x + dx, y: target.y }
-                }
+                Pos { x: if right { target.x - dx } else { target.x + dx }, y: target.y }
             }
             // Grows in place: start and end are the same point.
             Transition::Reveal => target,
@@ -1823,16 +1823,10 @@ impl RubixState {
                 let dy = bounds.height as i32;
                 Pos { x: cur.x, y: if down { cur.y - dy } else { cur.y + dy } }
             }
-            // Nearest-edge: a window currently on the left half exits LEFT;
-            // right half exits RIGHT.
-            Transition::Rotate => {
+            // Rotating right: leaving windows exit off-screen RIGHT.
+            Transition::Rotate { right } => {
                 let dx = bounds.width as i32;
-                let midpoint = bounds.x as i32 + dx / 2;
-                if cur.x < midpoint {
-                    Pos { x: cur.x - dx, y: cur.y }
-                } else {
-                    Pos { x: cur.x + dx, y: cur.y }
-                }
+                Pos { x: if right { cur.x + dx } else { cur.x - dx }, y: cur.y }
             }
             // Shrinks in place: start and end are the same point.
             Transition::Reveal => cur,

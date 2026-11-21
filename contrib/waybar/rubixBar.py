@@ -120,8 +120,9 @@ def renderTooltip(snapshot):
     """Per-column breakdown with window app_ids/titles."""
     active = snapshot.get("active_column", 0)
     total = len(snapshot.get("columns", []))
+    bandStart = snapshot.get("band_start", 0)
     lines = [
-        f"columns: {total}  on-face: {snapshot.get('visible_columns', 0)}  active: {active + 1}",
+        f"columns: {total}  on-face: {bandStart + 1}-{bandStart + snapshot.get('visible_columns', 0)}  active: {active + 1}",
     ]
     for index, column in enumerate(snapshot.get("columns", [])):
         marker = "▶" if index == active else " "

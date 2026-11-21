@@ -125,7 +125,11 @@ impl CompositorHandler for RubixState {
 
                             if let Some(monitor) = self.workspace.monitor_mut(monitor_id) {
                                 let placed_at_slot = match (placement.column, placement.row) {
-                                    (Some(col), Some(row)) => monitor.add_window_at_slot(col, row, id),
+                                    // A rule names a screen slot, so offset it into the centered band.
+                                    (Some(col), Some(row)) => {
+                                        let col = monitor.band().start + col;
+                                        monitor.add_window_at_slot(col, row, id)
+                                    }
                                     _ => false,
                                 };
                                 if !placed_at_slot {

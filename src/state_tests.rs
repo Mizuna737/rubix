@@ -245,63 +245,41 @@ fn plan_both_current_and_targets_populated() {
 fn plan_rotate(
     current: HashMap<u32, Pos>,
     targets: &[(u32, Rect)],
+    right: bool,
 ) -> HashMap<u32, crate::state::Tween> {
     let now = Instant::now();
     let bounds = make_rect(0, 0, 1920, 1080);
-    RubixState::plan_transition(&current, targets, crate::state::Transition::Rotate, bounds, now)
+    RubixState::plan_transition(&current, targets, crate::state::Transition::Rotate { right }, bounds, now)
 }
 
 #[test]
-fn plan_rotate_enter_right_half_slides_in_from_right() {
-    let current: HashMap<u32, Pos> = HashMap::new();
-    // target x=1500 is in the right half of a 1920-wide bounds (midpoint 960)
+fn plan_rotate_right_enters_from_left_and_leaves_to_right() {
     let target = make_rect(1500, 0, 200, 300);
-    let targets = vec![(1, target)];
-    let tweens = plan_rotate(current, &targets);
+    let tweens = plan_rotate(HashMap::new(), &vec![(1, target)], true);
     let tween = tweens[&1];
     assert_eq!(tween.kind, crate::state::TweenKind::Enter);
-    assert_eq!(tween.from.x, target.x as i32 + 1920);
-    assert_eq!(tween.from.y, target.y as i32);
-    assert_eq!(tween.to, pos(target.x as i32, target.y as i32));
+    assert_eq!(tween.from, pos(1500 - 1920, 0));
+    assert_eq!(tween.to, pos(1500, 0));
+
+    let mut current: HashMap<u32, Pos> = HashMap::new();
+    current.insert(1, pos(100, 0));
+    let tween = plan_rotate(current, &vec![], true)[&1];
+    assert_eq!(tween.kind, crate::state::TweenKind::Leave);
+    assert_eq!(tween.to, pos(100 + 1920, 0));
 }
 
 #[test]
-fn plan_rotate_enter_left_half_slides_in_from_left() {
-    let current: HashMap<u32, Pos> = HashMap::new();
-    // target x=100 is in the left half of a 1920-wide bounds (midpoint 960)
+fn plan_rotate_left_enters_from_right_and_leaves_to_left() {
     let target = make_rect(100, 0, 200, 300);
-    let targets = vec![(1, target)];
-    let tweens = plan_rotate(current, &targets);
-    let tween = tweens[&1];
+    let tween = plan_rotate(HashMap::new(), &vec![(1, target)], false)[&1];
     assert_eq!(tween.kind, crate::state::TweenKind::Enter);
-    assert_eq!(tween.from.x, target.x as i32 - 1920);
-    assert_eq!(tween.from.y, target.y as i32);
-}
+    assert_eq!(tween.from, pos(100 + 1920, 0));
 
-#[test]
-fn plan_rotate_leave_from_right_half_exits_right() {
     let mut current: HashMap<u32, Pos> = HashMap::new();
-    let cur = pos(1500, 0);
-    current.insert(1, cur);
-    let targets: Vec<(u32, Rect)> = vec![];
-    let tweens = plan_rotate(current, &targets);
-    let tween = tweens[&1];
+    current.insert(1, pos(1500, 0));
+    let tween = plan_rotate(current, &vec![], false)[&1];
     assert_eq!(tween.kind, crate::state::TweenKind::Leave);
-    assert_eq!(tween.from, cur);
-    assert_eq!(tween.to.x, cur.x + 1920);
-    assert_eq!(tween.to.y, cur.y);
-}
-
-#[test]
-fn plan_rotate_leave_from_left_half_exits_left() {
-    let mut current: HashMap<u32, Pos> = HashMap::new();
-    let cur = pos(100, 0);
-    current.insert(1, cur);
-    let targets: Vec<(u32, Rect)> = vec![];
-    let tweens = plan_rotate(current, &targets);
-    let tween = tweens[&1];
-    assert_eq!(tween.kind, crate::state::TweenKind::Leave);
-    assert_eq!(tween.to.x, cur.x - 1920);
+    assert_eq!(tween.to, pos(1500 - 1920, 0));
 }
 
 #[test]
@@ -310,7 +288,7 @@ fn plan_rotate_move_goes_current_to_target_unchanged() {
     current.insert(1, pos(0, 0));
     let target = make_rect(500, 0, 200, 300);
     let targets = vec![(1, target)];
-    let tweens = plan_rotate(current, &targets);
+    let tweens = plan_rotate(current, &targets, true);
     let tween = tweens[&1];
     assert_eq!(tween.kind, crate::state::TweenKind::Move);
     assert_eq!(tween.from, pos(0, 0));
@@ -333,7 +311,7 @@ fn plan_rotate_wrap_right_to_left_sets_ghost() {
     current.insert(1, orig_from);
     let orig_to = make_rect(0, 0, 640, 1080);
     let targets = vec![(1, orig_to)];
-    let tweens = plan_rotate(current, &targets);
+    let tweens = plan_rotate(current, &targets, true);
     let tween = tweens[&1];
 
     assert_eq!(tween.kind, crate::state::TweenKind::Move);
@@ -357,7 +335,7 @@ fn plan_rotate_wrap_left_to_right_sets_ghost() {
     current.insert(1, orig_from);
     let orig_to = make_rect(1280, 0, 640, 1080);
     let targets = vec![(1, orig_to)];
-    let tweens = plan_rotate(current, &targets);
+    let tweens = plan_rotate(current, &targets, false);
     let tween = tweens[&1];
 
     let wrap_delta = -640;
@@ -369,21 +347,67 @@ fn plan_rotate_wrap_left_to_right_sets_ghost() {
 }
 
 #[test]
-fn plan_rotate_threshold_boundary_is_not_a_wrap() {
-    // Exactly width/2 (a 2-column full swap on a 1920-wide bounds: delta 960)
-    // must NOT be treated as a wrap -- strict `>` only.
+fn plan_rotate_two_columns_right_wraps_only_the_right_window() {
+    // 2 columns on 1920: swap, each delta is exactly width/2.
     let mut current: HashMap<u32, Pos> = HashMap::new();
-    let orig_from = pos(0, 0);
-    current.insert(1, orig_from);
-    let orig_to = make_rect(960, 0, 960, 1080);
-    let targets = vec![(1, orig_to)];
-    let tweens = plan_rotate(current, &targets);
-    let tween = tweens[&1];
+    current.insert(1, pos(0, 0));
+    current.insert(2, pos(960, 0));
+    let targets = vec![(1, make_rect(960, 0, 960, 1080)), (2, make_rect(0, 0, 960, 1080))];
+    let tweens = plan_rotate(current, &targets, true);
 
-    assert_eq!(tween.ghost, None);
-    assert_eq!(tween.kind, crate::state::TweenKind::Move);
-    assert_eq!(tween.from, orig_from);
-    assert_eq!(tween.to, pos(960, 0));
+    // Left window moves straight right.
+    assert_eq!(tweens[&1].ghost, None);
+    assert_eq!(tweens[&1].from, pos(0, 0));
+    assert_eq!(tweens[&1].to, pos(960, 0));
+
+    // Right window wraps: ghost exits off the right edge, copy enters from the left.
+    let wrapper = tweens[&2];
+    let ghost = wrapper.ghost.expect("right window wraps");
+    assert_eq!(ghost.from, pos(960, 0));
+    assert_eq!(ghost.to, pos(960 + 960, 0));
+    assert_eq!(wrapper.from, pos(-960, 0));
+    assert_eq!(wrapper.to, pos(0, 0));
+}
+
+#[test]
+fn plan_rotate_two_columns_left_wraps_only_the_left_window() {
+    let mut current: HashMap<u32, Pos> = HashMap::new();
+    current.insert(1, pos(0, 0));
+    current.insert(2, pos(960, 0));
+    let targets = vec![(1, make_rect(960, 0, 960, 1080)), (2, make_rect(0, 0, 960, 1080))];
+    let tweens = plan_rotate(current, &targets, false);
+
+    // Right window moves straight left.
+    assert_eq!(tweens[&2].ghost, None);
+    assert_eq!(tweens[&2].from, pos(960, 0));
+    assert_eq!(tweens[&2].to, pos(0, 0));
+
+    // Left window wraps: ghost exits off the left edge, copy enters from the right.
+    let wrapper = tweens[&1];
+    let ghost = wrapper.ghost.expect("left window wraps");
+    assert_eq!(ghost.from, pos(0, 0));
+    assert_eq!(ghost.to, pos(-960, 0));
+    assert_eq!(wrapper.from, pos(960 + 960, 0));
+    assert_eq!(wrapper.to, pos(960, 0));
+}
+
+#[test]
+fn plan_rotate_three_columns_only_the_wrapping_column_wraps_both_directions() {
+    let xs = [0, 640, 1280];
+    for right in [true, false] {
+        let mut current: HashMap<u32, Pos> = HashMap::new();
+        for (i, x) in xs.iter().enumerate() { current.insert(i as u32, pos(*x, 0)); }
+        // right: 0->640, 1->1280, 2->0. left: 0->1280, 1->0, 2->640.
+        let dest: [i32; 3] = if right { [640, 1280, 0] } else { [1280, 0, 640] };
+        let targets: Vec<(u32, Rect)> = dest.iter().enumerate()
+            .map(|(i, x)| (i as u32, make_rect(*x as u32, 0, 640, 1080))).collect();
+        let tweens = plan_rotate(current, &targets, right);
+        let wrapper = if right { 2 } else { 0 };
+        for i in 0..3u32 {
+            assert_eq!(tweens[&i].ghost.is_some(), i == wrapper, "right={right} col={i}");
+            assert_eq!(tweens[&i].to, pos(dest[i as usize], 0));
+        }
+    }
 }
 
 #[test]
@@ -394,7 +418,7 @@ fn plan_rotate_short_adjacent_move_is_not_a_wrap() {
     current.insert(1, orig_from);
     let orig_to = make_rect(500, 0, 200, 300);
     let targets = vec![(1, orig_to)];
-    let tweens = plan_rotate(current, &targets);
+    let tweens = plan_rotate(current, &targets, true);
     let tween = tweens[&1];
 
     assert_eq!(tween.ghost, None);

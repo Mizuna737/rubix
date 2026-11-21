@@ -593,7 +593,7 @@ impl RubixState {
         // Armed before apply_layout, which consumes pending_transition via take().
         match kind {
             RevealKind::Scrolled { down } => self.pending_transition = Some(Transition::Scroll { down }),
-            RevealKind::Rotated => self.pending_transition = Some(Transition::Rotate),
+            RevealKind::Rotated { right } => self.pending_transition = Some(Transition::Rotate { right }),
             RevealKind::Swapped => self.pending_transition = Some(Transition::Reveal),
             RevealKind::AlreadyVisible => {}
         }
@@ -621,7 +621,7 @@ impl RubixState {
         // Armed before apply_layout, which consumes pending_transition via take().
         match kind {
             RevealKind::Scrolled { down } => self.pending_transition = Some(Transition::Scroll { down }),
-            RevealKind::Rotated => self.pending_transition = Some(Transition::Rotate),
+            RevealKind::Rotated { right } => self.pending_transition = Some(Transition::Rotate { right }),
             RevealKind::Swapped => self.pending_transition = Some(Transition::Reveal),
             RevealKind::AlreadyVisible => {}
         }
@@ -645,6 +645,20 @@ impl RubixState {
             .unwrap_or(SplitDirection::Horizontal);
         let Some(monitor) = self.workspace.active_monitor_mut() else { return };
         monitor.move_window_to_group(focused_id, c, g, split_direction);
+        // The target group may sit outside the band; the moved window keeps
+        // focus, so bring it on screen the same way directional focus would.
+        let revealed = monitor.locate(focused_id).and_then(|(col, row)| {
+            let kind = monitor.reveal_slot(col, row, Some(direction)).map(|(kind, _, _)| kind);
+            monitor.focus_window(focused_id);
+            kind
+        });
+        // Armed before apply_layout, which consumes pending_transition via take().
+        match revealed {
+            Some(RevealKind::Scrolled { down }) => self.pending_transition = Some(Transition::Scroll { down }),
+            Some(RevealKind::Rotated { right }) => self.pending_transition = Some(Transition::Rotate { right }),
+            Some(RevealKind::Swapped) => self.pending_transition = Some(Transition::Reveal),
+            Some(RevealKind::AlreadyVisible) | None => {}
+        }
         self.apply_layout();
     }
 }

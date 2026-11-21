@@ -16,7 +16,8 @@ pub enum RevealKind {
     /// The cube was spun so an off-screen column reached the visible band.
     /// Every column's active group travels, so this is a whole-screen motion --
     /// it maps to Transition::Rotate, not to a single group appearing in place.
-    Rotated,
+    /// `right`: the cube rotated so content moved right.
+    Rotated { right: bool },
     /// The target was too far away to spin to, so its group traded places with
     /// the one in the active slot. Nothing slides: the two columns are not
     /// adjacent, so there is no edge to travel toward that would read as motion
@@ -116,7 +117,12 @@ impl CountWindows for Group {
     }
 }
 
+static NEXT_COLUMN_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 pub struct Column {
+    /// Stable identity, assigned once. Columns are moved (never cloned or
+    /// rebuilt) by rotation, so the id follows the column.
+    id: u32,
     /// Reserved for manual column-band widths (roadmap Tier 1). compute_layout still
     /// divides the monitor into equal bands and ignores this, so it is written by
     /// `new` and never read. Kept as the hook that feature will use.
@@ -129,10 +135,14 @@ pub struct Column {
 impl Column {
     pub fn new(width: u32) -> Self {
         Column {
+            id: NEXT_COLUMN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             width,
             active_row: 0,
             groups: Vec::new(),
         }
+    }
+    pub fn id(&self) -> u32 {
+        self.id
     }
     pub fn add_group(&mut self, group: Group) {
         self.groups.push(group)
@@ -192,12 +202,54 @@ impl Monitor {
     pub fn increment_visible_columns(&mut self, change: isize) {
         let new = self.visible_columns as isize + change;
         self.visible_columns = new.clamp(1,self.columns.len().max(1) as isize) as usize;
-        // compute_layout emits columns[0..visible_columns), so the cursor has to stay
-        // inside that band. Shrinking used to leave active_column pointing at a column
-        // that had just gone off screen, and nav (scroll_active_column, grow_active_column,
+        // compute_layout emits only band(), so the cursor has to stay inside it.
+        // Shrinking used to leave active_column pointing at a column that had just
+        // gone off screen, and nav (scroll_active_column, grow_active_column,
         // active_window) kept operating on it until the cursor happened to move back.
-        // The clamp above guarantees visible_columns >= 1, so the subtraction is sound.
-        self.active_column = self.active_column.min(self.visible_columns - 1);
+        self.clamp_cursor_to_band();
+    }
+
+    /// Change the visible count the way the zoom chords mean it: zooming in
+    /// (fewer columns) keeps the cursor's column on screen with the least
+    /// rotation; zooming out (more columns) rotates it to the middle of the
+    /// band (left of center when the count is even). Internal callers that only
+    /// need the band widened use `increment_visible_columns` instead.
+    pub fn zoom_visible_columns(&mut self, change: isize) {
+        let before = self.visible_columns;
+        let column = self.active_column;
+        self.increment_visible_columns(change);
+        if self.visible_columns == before || self.columns.is_empty() {
+            return;
+        }
+        let band = self.band();
+        let target = if self.visible_columns > before {
+            band.start + (band.len() - 1) / 2
+        } else {
+            column.clamp(band.start, band.end - 1)
+        };
+        // rotate_columns(k) carries column c to c + k (mod len).
+        self.rotate_columns(target as isize - column as isize);
+        self.active_column = target;
+    }
+
+    /// The columns drawn on screen. Centered in the column list; when the
+    /// offscreen count is odd the extra column sits to the right.
+    pub fn band(&self) -> std::ops::Range<usize> {
+        let len = self.columns.len();
+        let visible = self.visible_columns.min(len);
+        let start = (len - visible) / 2;
+        start..start + visible
+    }
+
+    /// Restore the invariant that a non-empty monitor's cursor sits inside
+    /// band(). Call after anything that changes the column count, the visible
+    /// count, or places the cursor without revealing.
+    fn clamp_cursor_to_band(&mut self) {
+        let band = self.band();
+        if band.is_empty() {
+            return;
+        }
+        self.active_column = self.active_column.clamp(band.start, band.end - 1);
     }
 
     pub fn active_window(&self) -> Option<u32> {
@@ -232,6 +284,7 @@ impl Monitor {
         column.add_group(Group::empty());
         let index = index.min(self.columns.len());
         self.columns.insert(index, column);
+        self.clamp_cursor_to_band();
         &mut self.columns[index]
     }
 
@@ -295,6 +348,7 @@ impl Monitor {
         column.groups[row] = Group::new(TilingNode::new(window_id), window_id);
         column.active_row = row;
         self.active_column = col;
+        self.clamp_cursor_to_band();
         true
     }
 
@@ -335,12 +389,19 @@ impl Monitor {
             return None;
         }
 
-        if col < self.visible_columns {
+        let band = self.band();
+        if band.contains(&col) {
             let column = &mut self.columns[col];
             if column.active_row == row {
                 return Some((RevealKind::AlreadyVisible, col, row));
             }
-            let down = row > column.active_row;
+            // A directional press that wrapped (last group to first) must
+            // animate the way the user pressed, not the way the indices went.
+            let down = match travel {
+                Some(Direction::Down) => true,
+                Some(Direction::Up) => false,
+                _ => row > column.active_row,
+            };
             column.active_row = row;
             return Some((RevealKind::Scrolled { down }, col, row));
         }
@@ -355,17 +416,18 @@ impl Monitor {
         // POSITIVE motion moves every column one slot RIGHT (the last wrapping
         // around to the front).
         //
-        //   travelling Right -> land at the right edge of the visible band, so
-        //                       the target slides in from the side it was hiding
-        //                       behind. Rotate LEFT.
-        //   travelling Left  -> the target is the LAST column (a wrap), so bring
-        //                       it around into slot 0. Rotate RIGHT.
+        //   travelling Right -> land at the right edge of the band, so the target
+        //                       slides in from the side it was hiding behind.
+        //                       Rotate LEFT.
+        //   travelling Left  -> land at the left edge of the band. Rotate RIGHT.
         //
-        // Both are exactly one step for any single nav press, which is what
-        // keeps ordinary navigation out of the swap branch below.
-        let right_edge = self.visible_columns.saturating_sub(1).min(col);
-        let left_steps = col - right_edge;
-        let right_steps = self.columns.len() - col;
+        // Both are exactly one step for any single nav press (the neighbour just
+        // past either band edge), which keeps ordinary navigation out of the
+        // swap branch below.
+        let len = self.columns.len();
+        let right_edge = band.end - 1;
+        let left_steps = (col + len - right_edge) % len;
+        let right_steps = (band.start + len - col) % len;
         let rotate_right = match travel {
             Some(Direction::Right) => false,
             Some(Direction::Left) => true,
@@ -385,28 +447,25 @@ impl Monitor {
         }
 
         self.rotate_columns(if rotate_right { steps as isize } else { -(steps as isize) });
-        let dest_col = if rotate_right { 0 } else { right_edge };
+        let dest_col = if rotate_right { band.start } else { right_edge };
         // The target's column carried its active_row (set to `row` above) with
         // it, so this is `row`; read back from the column so the reported slot
         // stays right if the rotation semantics change again.
         let dest_row = self.columns[dest_col].active_row;
-        Some((RevealKind::Rotated, dest_col, dest_row))
+        Some((RevealKind::Rotated { right: rotate_right }, dest_col, dest_row))
     }
 
     /// Trade the group at `(col, row)` with whatever occupies the active slot.
     /// The far-jump path: see `reveal_slot`'s `steps > 1` branch.
     fn swap_slot_into_view(&mut self, col: usize, row: usize) -> Option<(RevealKind, usize, usize)> {
-        // The active column is the natural landing site, but it is NOT
-        // guaranteed to be on screen. DecrementVisibleColumns shrinks the
-        // visible range without clamping active_column, and focus_window sets
-        // active_column with no bound at all -- so the cursor can sit past
-        // visible_columns. Clamping into the visible range is what makes the
-        // destination a slot compute_layout actually emits, and it is also what
-        // keeps the swap sound: callers reach here only with col >=
-        // visible_columns, so dest_col is strictly less than col and
-        // split_at_mut(col) is guaranteed to put the two in different halves.
-        let dest_col = self.active_column.min(self.visible_columns.saturating_sub(1));
-        debug_assert!(dest_col < col, "reveal destination must precede the split point");
+        // The active column is the natural landing site, but focus_window sets
+        // active_column with no bound, so the cursor can sit off the band.
+        // Clamping into band() is what makes the destination a slot
+        // compute_layout actually emits, and since callers reach here only with
+        // col outside band(), dest_col != col.
+        let band = self.band();
+        let dest_col = self.active_column.clamp(band.start, band.end - 1);
+        debug_assert!(dest_col != col, "reveal destination must differ from the source");
 
         // Seed an empty destination rather than indexing an empty Vec. The
         // destination is not necessarily the active column, so seeding via
@@ -417,18 +476,14 @@ impl Monitor {
         }
         let dest_row = self.columns[dest_col].active_row;
 
-        let (left, right) = self.columns.split_at_mut(col);
-        std::mem::swap(
-            &mut left[dest_col].groups[dest_row],
-            &mut right[0].groups[row],
-        );
+        self.swap_slots((dest_col, dest_row), (col, row));
         Some((RevealKind::Swapped, dest_col, dest_row))
     }
 
     pub fn find_group_by_direction(&self, window_id: u32, direction: Direction) -> Option<(usize,usize)> {
         let (c, g) = self.find_column_and_row_by_window_id(window_id)?;
         // Relocating a window may target any column, on screen or not.
-        self.neighbour_slot(c, g, direction, self.columns.len())
+        self.neighbour_slot(c, g, direction, 0..self.columns.len())
     }
     pub fn find_first_leaf_id(&self, target_c: usize, target_g: usize) -> Option<u32> {
         let column = self.columns.get(target_c)?;
@@ -443,6 +498,8 @@ impl Monitor {
         self.columns[target_c].active_row = target_g;
         self.columns[target_c].groups[target_g]
             .add_window(split_direction, window_id, 0);
+        // The target may be an offscreen column; the cursor never follows it there.
+        self.clamp_cursor_to_band();
     }
     pub fn flip_split_direction(&mut self, id: u32) {
         for column in &mut self.columns {
@@ -489,21 +546,21 @@ impl Monitor {
     ///
     /// Vertical steps stay inside the column; horizontal ones land on the
     /// destination column's ACTIVE row -- the group actually on screen beside
-    /// you, not the one that happens to share your row index. `column_bound`
-    /// caps horizontal travel: `columns.len()` to reach the whole cube,
-    /// `visible_columns` to stay on screen.
+    /// you, not the one that happens to share your row index. `columns` caps
+    /// horizontal travel at both edges: `0..columns.len()` to reach the whole
+    /// cube, `band()` to stay on screen.
     fn neighbour_slot(
         &self,
         c: usize,
         g: usize,
         direction: Direction,
-        column_bound: usize,
+        columns: std::ops::Range<usize>,
     ) -> Option<(usize, usize)> {
         match direction {
             Direction::Up if g > 0 => Some((c, g - 1)),
             Direction::Down if g + 1 < self.columns.get(c)?.groups.len() => Some((c, g + 1)),
-            Direction::Left if c > 0 => Some((c - 1, self.columns[c - 1].active_row)),
-            Direction::Right if c + 1 < column_bound.min(self.columns.len()) => {
+            Direction::Left if c > columns.start && c > 0 => Some((c - 1, self.columns[c - 1].active_row)),
+            Direction::Right if c + 1 < columns.end.min(self.columns.len()) => {
                 Some((c + 1, self.columns[c + 1].active_row))
             }
             _ => None,
@@ -521,23 +578,25 @@ impl Monitor {
         let c = self.active_column;
         let Some(column) = self.columns.get(c) else { return false };
         let g = column.active_row;
-        let bound = self.visible_columns.max(1);
-        let Some((dest_c, dest_g)) = self.neighbour_slot(c, g, direction, bound) else {
+        let Some((dest_c, dest_g)) = self.neighbour_slot(c, g, direction, self.band()) else {
             return false;
         };
+        self.swap_slots((c, g), (dest_c, dest_g));
+        true
+    }
 
-        if c == dest_c {
-            self.columns[c].groups.swap(g, dest_g);
+    /// Exchange the groups at two slots, which may share a column.
+    fn swap_slots(&mut self, a: (usize, usize), b: (usize, usize)) {
+        if a.0 == b.0 {
+            self.columns[a.0].groups.swap(a.1, b.1);
         } else {
             // split_at_mut(hi) puts the lower column in `left` and the higher at
             // right[0]; the rows have to follow the same ordering or the swap
             // reads the wrong group out of one of them.
-            let (lo, hi) = if c < dest_c { (c, dest_c) } else { (dest_c, c) };
-            let (lo_row, hi_row) = if c < dest_c { (g, dest_g) } else { (dest_g, g) };
-            let (left, right) = self.columns.split_at_mut(hi);
-            std::mem::swap(&mut left[lo].groups[lo_row], &mut right[0].groups[hi_row]);
+            let (lo, hi) = if a.0 < b.0 { (a, b) } else { (b, a) };
+            let (left, right) = self.columns.split_at_mut(hi.0);
+            std::mem::swap(&mut left[lo.0].groups[lo.1], &mut right[0].groups[hi.1]);
         }
-        true
     }
     /// Guarantee every column holds at least one group.
     ///
@@ -573,8 +632,12 @@ impl Monitor {
         }
     }
     pub fn move_active_column(&mut self, motion: isize) {
-        let signed_active_column = self.active_column as isize;
-        self.active_column = (signed_active_column + motion).rem_euclid(self.visible_columns as isize) as usize
+        let band = self.band();
+        if band.is_empty() {
+            return;
+        }
+        let offset = self.active_column as isize - band.start as isize;
+        self.active_column = band.start + (offset + motion).rem_euclid(band.len() as isize) as usize
     }
     pub fn scroll_active_column(&mut self, motion: isize) {
         let column = &mut self.columns[self.active_column];
@@ -657,8 +720,10 @@ impl Monitor {
     }
 
     pub fn compute_layout(&self, bounds: Rect, outer_gap: u32, inner_gap: u32) -> Vec<(u32, Rect)> {
-        let columns = self.columns.iter().enumerate().take(self.visible_columns);
+        let band = self.band();
+        let columns = self.columns[band.clone()].iter().enumerate();
         let mut monitor_vec = Vec::new();
+        // `i` is the slot within the band, not the column index.
         for (i, c) in columns {
             match c.groups.get(c.active_row) {
                 None => (),

@@ -167,6 +167,9 @@ enum Reply {
 #[derive(Serialize)]
 struct StateSnapshot {
     visible_columns: usize,
+    /// Index of the first on-screen column: the visible band is
+    /// `band_start..band_start + visible_columns`.
+    band_start: usize,
     active_column: usize,
     columns: Vec<ColumnView>,
     /// True only once EVERY output is off -- see `Request::SetScreenPower`'s
@@ -241,6 +244,7 @@ fn build_snapshot(state: &RubixState) -> StateSnapshot {
         // than panicking.
         return StateSnapshot {
             visible_columns: 0,
+            band_start: 0,
             active_column: 0,
             columns: Vec::new(),
             screen_off: state.all_outputs_off(),
@@ -270,6 +274,7 @@ fn build_snapshot(state: &RubixState) -> StateSnapshot {
 
     StateSnapshot {
         visible_columns: monitor.visible_columns(),
+        band_start: monitor.band().start,
         active_column: monitor.active_column(),
         columns,
         screen_off: state.all_outputs_off(),

@@ -104,12 +104,15 @@ fn nearest_in_direction(origin: CubeRect, candidates: &[(CubeTarget, CubeRect)],
         .min_by_key(|(t,c)| (std::cmp::Reverse(o.near - c.far), minor(c), t.column, t.row, t.window))
         .map(|(t,_)| *t))
 }
-fn column_band(monitor: &Monitor, bounds: Rect, c: usize) -> (u32, u32) {
-    let visible = monitor.visible_columns().max(1);
-    let width = bounds.width as usize;
-    let x_left = bounds.x + (c * width / visible ) as u32;
-    let x_right = bounds.x + ((c+1) * width / visible ) as u32;
-    (x_left,x_right)
+/// Screen-space x span of column `c`'s face. The band occupies 0..width;
+/// columns before band.start sit to the left of the screen (negative slots).
+fn column_band(monitor: &Monitor, bounds: Rect, c: usize) -> (i32, i32) {
+    let visible = monitor.visible_columns().max(1) as i64;
+    let width = bounds.width as i64;
+    let slot = c as i64 - monitor.band().start as i64;
+    let x_left = bounds.x as i64 + (slot * width).div_euclid(visible);
+    let x_right = bounds.x as i64 + ((slot + 1) * width).div_euclid(visible);
+    (x_left as i32, x_right as i32)
 }
 
 pub fn compute_cube(monitor: &Monitor, bounds: Rect) -> Vec<CubeSlot> {
@@ -119,17 +122,25 @@ pub fn compute_cube(monitor: &Monitor, bounds: Rect) -> Vec<CubeSlot> {
         for (g, group) in column.groups().iter().enumerate() {
             let row_offset = g as i32 - column.active_row() as i32;
 
+            // Rect is unsigned, so a face left of the screen is laid out at
+            // x = 0 and shifted back by `shift`.
+            let shift = x_left.min(0);
             let band = Rect {
-                x: x_left,
+                x: (x_left - shift) as u32,
                 y: bounds.y,
-                width: x_right - x_left,
+                width: (x_right - x_left) as u32,
                 height: bounds.height,
+            };
+            let to_cube = |rect: Rect| {
+                let mut r = CubeRect::from_rect(rect, row_offset, bounds.height);
+                r.x += shift;
+                r
             };
 
             let windows = match &group.layout {
                 Some(node) => geometry::compute_layout(node, band, 0)
                     .into_iter()
-                    .map(|(id, rect)| (id, CubeRect::from_rect(rect, row_offset, bounds.height)))
+                    .map(|(id, rect)| (id, to_cube(rect)))
                     .collect(),
                 None => Vec::new(),
             };
@@ -137,7 +148,7 @@ pub fn compute_cube(monitor: &Monitor, bounds: Rect) -> Vec<CubeSlot> {
             slots.push(CubeSlot {
                 column: c,
                 row: g,
-                rect: CubeRect::from_rect(band, row_offset, bounds.height),
+                rect: to_cube(band),
                 windows,
             });
         }

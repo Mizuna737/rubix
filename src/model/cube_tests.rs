@@ -86,14 +86,14 @@
         // 1920 / 7 does not divide evenly; the multiply-then-divide form must
         // absorb the remainder rather than leaving pixels unclaimed on the right.
         let monitor = monitor_of((0..7).map(|_| column_of(vec![Group::empty()])).collect(), 7);
-        let mut previous_right = BOUNDS.x;
+        let mut previous_right = BOUNDS.x as i32;
         for c in 0..7 {
             let (left, right) = column_band(&monitor, BOUNDS, c);
             assert_eq!(left, previous_right, "band {c} does not abut its predecessor");
             assert!(right > left, "band {c} is empty");
             previous_right = right;
         }
-        assert_eq!(previous_right, BOUNDS.x + BOUNDS.width);
+        assert_eq!(previous_right, (BOUNDS.x + BOUNDS.width) as i32);
     }
 
     #[test]
@@ -106,11 +106,14 @@
 
     #[test]
     fn column_bands_extend_past_the_visible_range() {
-        // Four columns, two visible: the cube keeps going to the right at the
-        // current zoom rather than compressing to fit.
+        // Four columns, two visible: the band is 1..3, so the cube keeps going
+        // at the current zoom on both sides -- column 0 left of the screen
+        // (negative x), column 3 right of it.
         let monitor = monitor_of((0..4).map(|_| column_of(vec![Group::empty()])).collect(), 2);
-        assert_eq!(column_band(&monitor, BOUNDS, 2).0, 1920);
-        assert_eq!(column_band(&monitor, BOUNDS, 3).0, 2880);
+        assert_eq!(column_band(&monitor, BOUNDS, 0), (-960, 0));
+        assert_eq!(column_band(&monitor, BOUNDS, 1).0, 0);
+        assert_eq!(column_band(&monitor, BOUNDS, 2).1, 1920);
+        assert_eq!(column_band(&monitor, BOUNDS, 3).0, 1920);
     }
 
     // ---- compute_cube ----
@@ -221,7 +224,8 @@
         );
         let slots = compute_cube(&monitor, BOUNDS);
         assert_eq!(slots.len(), 4);
-        assert_eq!(slot_at(&slots, 3, 0).rect.left(), 2880);
+        assert_eq!(slot_at(&slots, 3, 0).rect.left(), 1920);
+        assert_eq!(slot_at(&slots, 0, 0).rect.left(), -960, "left of the band sits at negative x");
         assert_eq!(slot_at(&slots, 3, 0).rect.width, 960);
     }
 
@@ -450,6 +454,19 @@
     fn focus_stays_in_group_when_it_can() {
         let target = find_target_by_direction(&chart_monitor(), BOUNDS, Some(1), Direction::Right);
         assert_eq!(target, expect(2, 0, 0));
+    }
+
+    #[test]
+    fn wrapping_down_from_the_last_group_reveals_as_a_downward_scroll() {
+        // The directional path is find_target_by_direction then reveal_slot with
+        // the pressed direction: the wrap lands on row 0, and the travel (not the
+        // index comparison) must say the scroll went down.
+        let mut monitor = monitor_of(vec![column_of(vec![leaf_group(1), leaf_group(2)])], 1);
+        monitor.set_active_slot(0, 1);
+        let target = find_target_by_direction(&monitor, BOUNDS, Some(2), Direction::Down).expect("wraps");
+        assert_eq!((target.column, target.row), (0, 0));
+        let revealed = monitor.reveal_slot(target.column, target.row, Some(Direction::Down));
+        assert_eq!(revealed, Some((super::super::grid::RevealKind::Scrolled { down: true }, 0, 0)));
     }
 
     #[test]

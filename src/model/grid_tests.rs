@@ -813,7 +813,7 @@
         // the cube spins just far enough to bring it on screen, so it enters from
         // the edge it was hiding behind.
         let mut mon = four_by_three();
-        assert!(matches!(mon.reveal_window(10), Some(RevealKind::Rotated)));
+        assert!(matches!(mon.reveal_window(10), Some(RevealKind::Rotated { .. })));
         assert_eq!(mon.locate(10), Some((2, 0)));
         assert_eq!(mon.locate(1), Some((3, 0)), "the leftmost active group wraps to the end");
         assert_eq!(mon.locate(4), Some((0, 0)), "every other active group shifts one column left");
@@ -827,7 +827,7 @@
         // window 12 sits at (3, 2), whose column is parked on row 0 -- without
         // it, column 3 would arrive showing 10.
         let mut mon = four_by_three();
-        assert!(matches!(mon.reveal_window(12), Some(RevealKind::Rotated)));
+        assert!(matches!(mon.reveal_window(12), Some(RevealKind::Rotated { .. })));
         assert_eq!(mon.locate(12), Some((2, 2)));
         assert_eq!(mon.columns[2].active_row, 2);
         assert!(laid_out_ids(&mon).contains(&12));
@@ -840,9 +840,24 @@
         // the group ENDED, not where it was asked for.
         let mut mon = four_by_three();
         let (kind, col, row) = mon.reveal_slot(3, 2, Some(Direction::Right)).expect("slot exists");
-        assert!(matches!(kind, RevealKind::Rotated));
+        assert!(matches!(kind, RevealKind::Rotated { .. }));
         assert_eq!((col, row), (2, 2));
         assert_eq!(mon.locate(12), Some((col, row)));
+    }
+
+    #[test]
+    fn reveal_in_band_scroll_follows_travel_not_index_order() {
+        // Wrapping down from the last group to the first: indices say "up", the
+        // press said down.
+        let mut mon = monitor_from(&[&[1, 2]], &[1]);
+        assert_eq!(mon.reveal_slot(0, 0, Some(Direction::Down)), Some((RevealKind::Scrolled { down: true }, 0, 0)));
+        let mut mon = monitor_from(&[&[1, 2]], &[0]);
+        assert_eq!(mon.reveal_slot(0, 1, Some(Direction::Up)), Some((RevealKind::Scrolled { down: false }, 0, 1)));
+        // No travel: index comparison.
+        let mut mon = monitor_from(&[&[1, 2]], &[1]);
+        assert_eq!(mon.reveal_slot(0, 0, None), Some((RevealKind::Scrolled { down: false }, 0, 0)));
+        let mut mon = monitor_from(&[&[1, 2]], &[0]);
+        assert_eq!(mon.reveal_slot(0, 1, None), Some((RevealKind::Scrolled { down: true }, 0, 1)));
     }
 
     #[test]
@@ -850,7 +865,7 @@
         // A rightward step should slide the target in from the side it was
         // hiding behind, so it lands in the LAST visible column.
         let mut mon = four_by_three();
-        assert_eq!(mon.reveal_slot(3, 0, Some(Direction::Right)), Some((RevealKind::Rotated, 2, 0)));
+        assert_eq!(mon.reveal_slot(3, 0, Some(Direction::Right)), Some((RevealKind::Rotated { right: false }, 2, 0)));
         assert_eq!(mon.locate(10), Some((2, 0)));
     }
 
@@ -861,30 +876,35 @@
         // back across the cube -- and it enters at slot 0, the edge the user
         // was travelling toward.
         let mut mon = four_by_three();
-        assert_eq!(mon.reveal_slot(3, 0, Some(Direction::Left)), Some((RevealKind::Rotated, 0, 0)));
+        assert_eq!(mon.reveal_slot(3, 0, Some(Direction::Left)), Some((RevealKind::Rotated { right: true }, 0, 0)));
         assert_eq!(mon.locate(10), Some((0, 0)));
     }
 
     #[test]
     fn reveal_without_a_direction_takes_the_cheaper_rotation() {
-        // Activation requests and clicks carry no sense of travel. Column 3 with
-        // two visible is two steps left but only one right, so it wraps in.
+        // Activation requests and clicks carry no sense of travel. Four columns
+        // with two visible: the band is 1..3, so column 3 is one step left from
+        // the right edge, and column 0 is one step right from the left edge.
         let mut mon = monitor_with_visible(&[&[1], &[2], &[3], &[4]], 2);
-        assert_eq!(mon.reveal_slot(3, 0, None), Some((RevealKind::Rotated, 0, 0)));
-        assert_eq!(mon.locate(4), Some((0, 0)));
+        assert_eq!(mon.reveal_slot(3, 0, None), Some((RevealKind::Rotated { right: false }, 2, 0)));
+        assert_eq!(mon.locate(4), Some((2, 0)));
+        let mut mon = monitor_with_visible(&[&[1], &[2], &[3], &[4]], 2);
+        assert_eq!(mon.reveal_slot(0, 0, None), Some((RevealKind::Rotated { right: true }, 1, 0)));
+        assert_eq!(mon.locate(1), Some((1, 0)));
     }
 
     #[test]
     fn a_distant_column_swaps_instead_of_spinning() {
-        // Six columns, two visible: column 3 is two steps left and three right,
-        // so the cheapest rotation is still more than one. Spinning that far
-        // drags every other column across the screen for what the user
-        // experienced as a jump to one window, so it trades places instead.
+        // Six columns, two visible: the band is 2..4. Column 0 is two steps
+        // right of the left edge and three left of the right edge, so the
+        // cheapest rotation is still more than one. Spinning that far drags
+        // every other column across the screen for what the user experienced as
+        // a jump to one window, so it trades places instead.
         let mut mon = monitor_with_visible(&[&[1], &[2], &[3], &[4], &[5], &[6]], 2);
-        assert_eq!(mon.reveal_slot(3, 0, None), Some((RevealKind::Swapped, 0, 0)));
-        assert_eq!(mon.locate(4), Some((0, 0)));
-        assert_eq!(mon.locate(1), Some((3, 0)), "the displaced group takes the vacated slot");
-        assert!(laid_out_ids(&mon).contains(&4));
+        assert_eq!(mon.reveal_slot(0, 0, None), Some((RevealKind::Swapped, 2, 0)));
+        assert_eq!(mon.locate(1), Some((2, 0)));
+        assert_eq!(mon.locate(3), Some((0, 0)), "the displaced group takes the vacated slot");
+        assert!(laid_out_ids(&mon).contains(&1));
     }
 
     #[test]
@@ -893,9 +913,10 @@
         // whichever way you travel, the first off-screen column in that
         // direction is exactly one rotation away.
         let mut mon = monitor_with_visible(&[&[1], &[2], &[3], &[4], &[5], &[6]], 3);
-        assert!(matches!(mon.reveal_slot(3, 0, Some(Direction::Right)), Some((RevealKind::Rotated, ..))));
+        // Six columns, three visible: the band is 1..4.
+        assert!(matches!(mon.reveal_slot(4, 0, Some(Direction::Right)), Some((RevealKind::Rotated { .. }, ..))));
         let mut mon = monitor_with_visible(&[&[1], &[2], &[3], &[4], &[5], &[6]], 3);
-        assert!(matches!(mon.reveal_slot(5, 0, Some(Direction::Left)), Some((RevealKind::Rotated, ..))));
+        assert!(matches!(mon.reveal_slot(0, 0, Some(Direction::Left)), Some((RevealKind::Rotated { .. }, ..))));
     }
 
     #[test]
@@ -912,7 +933,7 @@
         // without stealing the cursor.
         let mut mon = four_by_three();
         assert!(mon.focus_window(2));
-        assert!(matches!(mon.reveal_window(10), Some(RevealKind::Rotated)));
+        assert!(matches!(mon.reveal_window(10), Some(RevealKind::Rotated { .. })));
         assert_eq!(mon.active_column, 0, "reveal must not move the cursor");
     }
 
@@ -941,7 +962,7 @@
         // which only touched two columns. seed_empty_columns is what keeps it safe.
         let mut mon = four_by_three();
         mon.columns[0].groups.clear();
-        assert!(matches!(mon.reveal_window(10), Some(RevealKind::Rotated)));
+        assert!(matches!(mon.reveal_window(10), Some(RevealKind::Rotated { .. })));
         assert_eq!(mon.locate(10), Some((2, 0)));
         assert!(!mon.columns[0].groups.is_empty(), "the empty column is seeded, not skipped");
     }
@@ -961,7 +982,7 @@
         // pre-rotation column and leave the cursor pointing at whatever spun into
         // its place.
         let mut mon = four_by_three();
-        assert!(matches!(mon.reveal_window(10), Some(RevealKind::Rotated)));
+        assert!(matches!(mon.reveal_window(10), Some(RevealKind::Rotated { .. })));
         assert!(mon.focus_window(10));
         assert_eq!(mon.active_column, 2);
         assert_eq!(mon.active_window(), Some(10));
@@ -992,10 +1013,10 @@
         // with no bound at all. Rotation is immune -- it never reads
         // active_column -- but the case is worth keeping pinned.
         let mut mon = four_by_three();
-        mon.visible_columns = 2;   // as DecrementVisibleColumns leaves it
-        mon.active_column = 2;     // still pointing at a now-off-screen column
-        assert!(matches!(mon.reveal_window(7), Some(RevealKind::Rotated)));
-        assert!(laid_out_ids(&mon).contains(&7), "revealed window must be on screen");
+        mon.visible_columns = 2;   // band is now 1..3
+        mon.active_column = 0;     // pointing at a column outside it
+        assert!(matches!(mon.reveal_window(10), Some(RevealKind::Rotated { .. })));
+        assert!(laid_out_ids(&mon).contains(&10), "revealed window must be on screen");
     }
 
     #[test]
@@ -1004,10 +1025,10 @@
         // just the source and destination is not enough.
         let mut mon = four_by_three();
         mon.visible_columns = 2;
-        mon.active_column = 2;
+        mon.active_column = 0;
         mon.columns[1].groups.clear();
-        assert!(matches!(mon.reveal_window(7), Some(RevealKind::Rotated)));
-        assert!(laid_out_ids(&mon).contains(&7));
+        assert!(matches!(mon.reveal_window(10), Some(RevealKind::Rotated { .. })));
+        assert!(laid_out_ids(&mon).contains(&10));
     }
 
     // ---- visible-band cursor clamping ----
@@ -1038,11 +1059,11 @@
     fn growing_the_visible_band_never_moves_the_cursor() {
         let mut mon = monitor_from(&[&[1], &[2], &[3]], &[0, 0, 0]);
         mon.increment_visible_columns(-2);
-        assert_eq!(mon.active_column, 0);
+        assert_eq!(mon.active_column, 1, "band is 1..2, so the cursor was pulled to column 1");
         mon.increment_visible_columns(2);
         assert_eq!(mon.visible_columns, 3);
         assert_eq!(
-            mon.active_column, 0,
+            mon.active_column, 1,
             "widening reveals columns; it does not chase the cursor"
         );
     }
@@ -1053,10 +1074,10 @@
         mon.active_column = 2;
         mon.increment_visible_columns(-5);
         assert_eq!(mon.visible_columns, 1, "band clamps to 1, never 0");
-        assert_eq!(mon.active_column, 0);
+        assert_eq!(mon.active_column, 1, "the band is 1..2");
         assert_eq!(
             mon.active_window(),
-            Some(1),
+            Some(2),
             "the cursor must address the one visible column"
         );
     }
@@ -1173,6 +1194,96 @@
         mon.move_window_to_new_column(1, false);
         assert_eq!(mon.locate(2), Some((0, 1)));
         assert_eq!(mon.locate(3), Some((0, 2)));
+    }
+
+    // ---- zoom_visible_columns ----
+
+    fn seven_singles(visible: usize) -> Monitor {
+        monitor_with_visible(&[&[1], &[2], &[3], &[4], &[5], &[6], &[7]], visible)
+    }
+
+    #[test]
+    fn zooming_in_rotates_an_edge_column_just_back_on_screen() {
+        let mut mon = seven_singles(3);          // band 2..5
+        assert!(mon.focus_window(5));            // column 4, right edge
+        mon.zoom_visible_columns(-1);            // band 2..4
+        assert_eq!(mon.band(), 2..4);
+        assert_eq!(mon.locate(5), Some((3, 0)), "one step, to the new right edge");
+        assert_eq!(mon.active_column, 3);
+        assert_eq!(mon.active_window(), Some(5));
+    }
+
+    #[test]
+    fn zooming_in_leaves_a_column_that_stays_on_screen_alone() {
+        let mut mon = seven_singles(3);
+        assert!(mon.focus_window(3));            // column 2, still in band 2..4
+        mon.zoom_visible_columns(-1);
+        assert_eq!(mon.locate(1), Some((0, 0)), "no rotation");
+        assert_eq!(mon.active_window(), Some(3));
+    }
+
+    #[test]
+    fn zooming_out_centers_the_cursor_column() {
+        let mut mon = seven_singles(2);          // band 2..4
+        assert!(mon.focus_window(4));            // column 3
+        mon.zoom_visible_columns(1);             // band 2..5, middle slot 3
+        assert_eq!(mon.locate(4), Some((3, 0)));
+        assert_eq!(mon.active_window(), Some(4));
+
+        mon.zoom_visible_columns(1);             // band 1..5, even: left of center = 2
+        assert_eq!(mon.band(), 1..5);
+        assert_eq!(mon.locate(4), Some((2, 0)));
+        assert_eq!(mon.active_column, 2);
+        assert_eq!(mon.active_window(), Some(4));
+    }
+
+    #[test]
+    fn zooming_past_the_limits_changes_nothing() {
+        let mut mon = seven_singles(7);
+        assert!(mon.focus_window(7));
+        mon.zoom_visible_columns(1);
+        assert_eq!(mon.locate(7), Some((6, 0)));
+        let mut mon = seven_singles(1);
+        assert!(mon.focus_window(4));
+        mon.zoom_visible_columns(-1);
+        assert_eq!(mon.locate(4), Some((3, 0)));
+    }
+
+    // ---- moving a window out of the band ----
+
+    // The sequence move_focused_window_by_direction runs: carry the window into
+    // an off-band column, then reveal it with the travel direction.
+    #[test]
+    fn a_window_moved_off_the_band_is_rotated_back_into_view() {
+        // 5 columns, 3 visible: band 1..4, column 4 hidden on the right.
+        let mut mon = monitor_with_visible(&[&[1], &[2], &[3], &[4], &[5]], 3);
+        assert_eq!(mon.band(), 1..4);
+        assert!(mon.focus_window(4));
+        mon.move_window_to_group(4, 4, 0, SplitDirection::Horizontal);
+        let (col, row) = mon.locate(4).unwrap();
+        assert!(!mon.band().contains(&col), "precondition: the move lands off screen");
+
+        let kind = mon.reveal_slot(col, row, Some(Direction::Right)).map(|(k, _, _)| k);
+        assert!(mon.focus_window(4));
+        assert_eq!(kind, Some(RevealKind::Rotated { right: false }));
+        let (col, _) = mon.locate(4).unwrap();
+        assert_eq!(col, mon.band().end - 1, "lands at the band's right edge");
+        assert_eq!(mon.active_column, col);
+        assert_eq!(mon.active_window(), Some(4));
+        assert!(laid_out_ids(&mon).contains(&4));
+    }
+
+    #[test]
+    fn a_window_moved_off_the_left_of_the_band_lands_at_its_left_edge() {
+        let mut mon = monitor_with_visible(&[&[1], &[2], &[3], &[4], &[5]], 3);
+        assert!(mon.focus_window(2));
+        mon.move_window_to_group(2, 0, 0, SplitDirection::Horizontal);
+        let (col, row) = mon.locate(2).unwrap();
+        let kind = mon.reveal_slot(col, row, Some(Direction::Left)).map(|(k, _, _)| k);
+        assert!(mon.focus_window(2));
+        assert_eq!(kind, Some(RevealKind::Rotated { right: true }));
+        assert_eq!(mon.locate(2).unwrap().0, mon.band().start);
+        assert_eq!(mon.active_window(), Some(2));
     }
 
     // ---- move_window_to_new_group ----
@@ -1437,4 +1548,152 @@
         let mut ws = two_head_workspace();
         assert!(ws.migrate_monitor_windows(1, 9, None).is_empty());
         assert_eq!(ws.monitors[1].count_windows(), 1);
+    }
+
+    // ---- centered band ----
+
+    fn numbered(n: usize, visible: usize) -> Monitor {
+        let cols: Vec<Vec<u32>> = (0..n).map(|i| vec![i as u32 + 1]).collect();
+        let refs: Vec<&[u32]> = cols.iter().map(|c| c.as_slice()).collect();
+        let mut mon = monitor_with_visible(&refs, visible);
+        mon.active_column = mon.band().start;
+        mon
+    }
+
+    fn in_band(mon: &Monitor) -> bool {
+        mon.band().contains(&mon.active_column)
+    }
+
+    #[test]
+    fn band_is_centered_with_the_extra_column_on_the_right() {
+        for (n, v, expect) in [(5, 3, 1..4), (4, 3, 0..3), (6, 3, 1..4), (3, 3, 0..3), (7, 1, 3..4), (7, 2, 2..4)] {
+            assert_eq!(numbered(n, v).band(), expect, "{n} columns, {v} visible");
+        }
+    }
+
+    #[test]
+    fn band_is_defensive_when_visible_exceeds_the_column_count() {
+        assert_eq!(numbered(2, 5).band(), 0..2);
+        assert_eq!(numbered(0, 3).band(), 0..0);
+    }
+
+    #[test]
+    fn compute_layout_draws_exactly_the_band_in_slot_order() {
+        let mon = numbered(5, 3);
+        let layout = mon.compute_layout(rect(0, 0, 900, 600), 0, 0);
+        let ids: Vec<u32> = layout.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![2, 3, 4]);
+        let xs: Vec<u32> = layout.iter().map(|(_, r)| r.x).collect();
+        assert_eq!(xs, vec![0, 300, 600], "leftmost slot is band.start");
+    }
+
+    #[test]
+    fn edge_insets_follow_slots_not_column_indices() {
+        let mon = numbered(5, 3);
+        let layout = mon.compute_layout(rect(0, 0, 900, 600), 20, 0);
+        assert_eq!(layout[0].1.x, 20, "first slot takes the outer gap");
+        assert_eq!(layout[2].1.x + layout[2].1.width, 900 - 20, "last slot takes the outer gap");
+    }
+
+    #[test]
+    fn cursor_stays_in_band_after_growing_and_pruning_columns() {
+        let mut mon = numbered(5, 3);
+        mon.active_column = 3;
+        mon.grow_columns(0);
+        assert!(in_band(&mon));
+        mon.grow_columns(0);
+        assert!(in_band(&mon));
+        // Prune the empty seeded columns by parking the cursor on them.
+        while mon.columns.len() > 5 {
+            mon.active_column = mon.columns.iter().position(|c| c.groups[0].layout.is_none()).unwrap();
+            mon.columns[mon.active_column].active_row = 0;
+            assert!(mon.remove_active_group());
+            assert!(in_band(&mon));
+        }
+    }
+
+    #[test]
+    fn cursor_stays_in_band_across_increment_and_decrement() {
+        let mut mon = numbered(7, 5);
+        for change in [-1, -1, -1, 1, 1, 2, -3] {
+            mon.increment_visible_columns(change);
+            assert!(in_band(&mon), "after {change}: cursor {} band {:?}", mon.active_column, mon.band());
+        }
+    }
+
+    #[test]
+    fn moving_a_window_to_a_new_column_lands_it_in_the_band_under_the_cursor() {
+        for to_left in [true, false] {
+            for cursor in 1..4 {
+                let mut mon = numbered(5, 3);
+                mon.active_column = cursor;
+                let id = mon.columns[cursor].groups[0].window_ids()[0];
+                mon.columns[cursor].groups[0].add_window(SplitDirection::Horizontal, 99, id);
+                mon.move_window_to_new_column(99, to_left);
+                assert!(in_band(&mon));
+                assert_eq!(mon.active_window(), Some(99));
+                assert_eq!(mon.visible_columns(), 4);
+            }
+        }
+    }
+
+    #[test]
+    fn move_active_column_wraps_within_a_centered_band() {
+        let mut mon = numbered(5, 3);
+        mon.active_column = 3;
+        mon.move_active_column(1);
+        assert_eq!(mon.active_column, 1, "wraps past the right edge to band.start");
+        mon.move_active_column(-1);
+        assert_eq!(mon.active_column, 3, "wraps past the left edge to band.end - 1");
+        mon.move_active_column(1);
+        mon.move_active_column(1);
+        assert_eq!(mon.active_column, 2);
+    }
+
+    #[test]
+    fn horizontal_swap_is_refused_at_both_band_edges() {
+        let mut mon = numbered(5, 3);
+        mon.active_column = 1;
+        assert!(!mon.swap_active_group(Direction::Left), "column 0 is offscreen");
+        assert_eq!(mon.locate(1), Some((0, 0)));
+        mon.active_column = 3;
+        assert!(!mon.swap_active_group(Direction::Right), "column 4 is offscreen");
+        assert_eq!(mon.locate(5), Some((4, 0)));
+        mon.active_column = 2;
+        assert!(mon.swap_active_group(Direction::Left));
+        assert_eq!(mon.locate(3), Some((1, 0)));
+    }
+
+    #[test]
+    fn reveal_of_a_column_left_of_the_band_rotates_it_to_the_left_edge() {
+        let mut mon = numbered(5, 3);
+        assert_eq!(mon.reveal_slot(0, 0, Some(Direction::Left)), Some((RevealKind::Rotated { right: true }, 1, 0)));
+        assert_eq!(mon.locate(1), Some((1, 0)));
+        assert!(laid_out_ids(&mon).contains(&1));
+    }
+
+    #[test]
+    fn reveal_of_a_column_right_of_the_band_rotates_it_to_the_right_edge() {
+        let mut mon = numbered(5, 3);
+        assert_eq!(mon.reveal_slot(4, 0, Some(Direction::Right)), Some((RevealKind::Rotated { right: false }, 3, 0)));
+        assert_eq!(mon.locate(5), Some((3, 0)));
+        assert!(laid_out_ids(&mon).contains(&5));
+    }
+
+    #[test]
+    fn reveal_of_a_column_inside_the_band_is_already_visible() {
+        let mut mon = numbered(5, 3);
+        assert_eq!(mon.reveal_slot(1, 0, None), Some((RevealKind::AlreadyVisible, 1, 0)));
+    }
+
+    #[test]
+    fn a_far_reveal_swaps_into_the_band_from_either_side() {
+        let mut mon = numbered(7, 3);
+        let (kind, dest, _) = mon.reveal_slot(0, 0, None).unwrap();
+        assert_eq!(kind, RevealKind::Swapped);
+        assert!(mon.band().contains(&dest));
+        let mut mon = numbered(7, 3);
+        let (kind, dest, _) = mon.reveal_slot(6, 0, None).unwrap();
+        assert_eq!(kind, RevealKind::Swapped);
+        assert!(mon.band().contains(&dest));
     }
