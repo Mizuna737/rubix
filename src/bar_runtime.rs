@@ -41,6 +41,7 @@ const MIN_WAKE: Duration = Duration::from_millis(1);
 const FALLBACK_TEXT: Rgba = [0.9, 0.9, 0.92, 1.0];
 const FALLBACK_ACCENT: Rgba = [0.55, 0.7, 1.0, 1.0];
 const FALLBACK_MUTED: Rgba = [0.6, 0.6, 0.65, 1.0];
+const FALLBACK_GLOW: Rgba = [1.0, 0.49, 0.27, 1.0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
@@ -173,6 +174,7 @@ pub(crate) fn bar_palette(theme: Option<&Theme>, style: &BarStyle, sdr_white_nit
         text: over(style.text_color, themed(|t| t.foreground.abs10k, FALLBACK_TEXT)),
         accent: over(style.accent, themed(|t| t.accent.abs10k, FALLBACK_ACCENT)),
         muted: themed(|t| t.muted.abs10k, FALLBACK_MUTED),
+        glow: themed(|t| t.glow.abs10k, FALLBACK_GLOW),
         white_nits: sdr_white_nits,
     }
 }

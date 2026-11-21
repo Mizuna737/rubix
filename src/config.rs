@@ -373,6 +373,34 @@ pub struct BarMinimapConfig {
     /// HDR luminance of the focused cell; `None` keeps the bar's white.
     pub focus_nits: Option<f32>,
     pub glow: bool,
+    pub focus_color: BarPaletteColor,
+    /// Opacity of the unfocused cells on the center row of the visible band.
+    pub on_screen_opacity: f32,
+    /// Opacity of every other cell.
+    pub offscreen_opacity: f32,
+}
+
+/// A color named from the theme palette, so it follows wallpaper changes, or a
+/// fixed one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BarPaletteColor {
+    Foreground,
+    Accent,
+    Muted,
+    Glow,
+    Fixed(Color32F),
+}
+
+impl BarPaletteColor {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "foreground" => Some(Self::Foreground),
+            "accent" => Some(Self::Accent),
+            "muted" => Some(Self::Muted),
+            "glow" => Some(Self::Glow),
+            _ => parse_color(text).map(Self::Fixed),
+        }
+    }
 }
 
 /// The per-module `[bar.<name>]` tables. Shared by every output.
@@ -963,6 +991,9 @@ struct RawBarMinimap {
     band_nits: Option<f32>,
     focus_nits: Option<f32>,
     glow: Option<bool>,
+    focus_color: Option<String>,
+    on_screen_opacity: Option<f32>,
+    offscreen_opacity: Option<f32>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -2249,6 +2280,7 @@ fn resolve_bar_module_configs(
             },
         );
     }
+    let opacity = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).clamp(0.0, 1.0);
     BarModuleConfigs {
         custom: custom_out,
         minimap: BarMinimapConfig {
@@ -2259,6 +2291,16 @@ fn resolve_bar_module_configs(
             band_nits: resolve_luminance(Some(minimap.band_nits.unwrap_or(400.0))),
             focus_nits: resolve_luminance(Some(minimap.focus_nits.unwrap_or(600.0))),
             glow: minimap.glow.unwrap_or(true),
+            focus_color: match minimap.focus_color.as_deref().map(|t| (t, BarPaletteColor::parse(t))) {
+                Some((_, Some(color))) => color,
+                Some((text, None)) => {
+                    tracing::warn!("bar.minimap.focus_color {text:?} is not a theme color name or a hex color; using glow");
+                    BarPaletteColor::Glow
+                }
+                None => BarPaletteColor::Glow,
+            },
+            on_screen_opacity: opacity(minimap.on_screen_opacity, 0.7),
+            offscreen_opacity: opacity(minimap.offscreen_opacity, 0.5),
         },
         clock: BarClockConfig {
             format: clock.format.unwrap_or_else(|| "%A, %B %-d%o   %-I:%M %p".to_string()),

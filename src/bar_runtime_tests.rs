@@ -31,13 +31,14 @@ font_size = 10
 padding = 0
 spacing = 4
 edge_padding = 10
+edge_glow = false
 modules = { top = { start = [], center = ["clock"], end = [] } }
 [clock]
 format = "%H:%M"
 "#;
 
 fn palette() -> BarPalette {
-    BarPalette { text: [1.0; 4], accent: [0.0, 1.0, 0.0, 1.0], muted: [0.5; 4], white_nits: 203.0 }
+    BarPalette { text: [1.0; 4], accent: [0.0, 1.0, 0.0, 1.0], muted: [0.5; 4], glow: [1.0, 0.5, 0.0, 1.0], white_nits: 203.0 }
 }
 
 fn inputs<'a>(

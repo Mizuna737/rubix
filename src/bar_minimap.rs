@@ -14,7 +14,7 @@ use std::time::Instant;
 use crate::bar_layout::Orientation;
 use crate::bar_modules::{BarModule, EdgeInfo, ModuleContext};
 use crate::bar_scene::{AnimHint, BarScene, ItemKind, LocalRect, Rgba};
-use crate::config::BarMinimapConfig;
+use crate::config::{BarMinimapConfig, BarPaletteColor};
 use crate::model::grid::Monitor;
 use crate::model::traits::CountWindows;
 use crate::state::Transition;
@@ -26,7 +26,6 @@ const FRAME_PAD: f32 = 2.0;
 const TIP_MARGIN: f32 = 1.0;
 const FRAME_WIDTH: f32 = 1.0;
 const GLOW_SOFTNESS: f32 = 3.0;
-const DIM_ALPHA: f32 = 0.5;
 const TIP_ALPHA: f32 = 0.4;
 
 const KEY_FRAME: u64 = 1 << 61;
@@ -198,13 +197,23 @@ impl MinimapModule {
         }
     }
 
+    fn focus_color(&self, ctx: &ModuleContext) -> Rgba {
+        match self.cfg.focus_color {
+            BarPaletteColor::Foreground => ctx.palette.text,
+            BarPaletteColor::Accent => ctx.palette.accent,
+            BarPaletteColor::Muted => ctx.palette.muted,
+            BarPaletteColor::Glow => ctx.palette.glow,
+            BarPaletteColor::Fixed(c) => [c.r(), c.g(), c.b(), c.a()],
+        }
+    }
+
     fn cell_kind(&self, cell: &Cell, snap: &Snapshot, ctx: &ModuleContext, m: &Metrics) -> ItemKind {
         let focused = cell.col == snap.focus_col && cell.offset == 0;
         let in_band = snap.band.contains(&cell.col);
         let lit = cell.offset == 0 && in_band;
-        let mut color: Rgba = if focused { ctx.palette.accent } else { ctx.palette.text };
-        if !focused && !lit {
-            color[3] *= DIM_ALPHA;
+        let mut color: Rgba = if focused { self.focus_color(ctx) } else { ctx.palette.text };
+        if !focused {
+            color[3] *= if lit { self.cfg.on_screen_opacity } else { self.cfg.offscreen_opacity };
         }
         if cell.tip {
             color[3] *= TIP_ALPHA;

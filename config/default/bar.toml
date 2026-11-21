@@ -201,6 +201,13 @@ band_nits = 400
 focus_nits = 600
 # A soft light behind the band frame (HDR outputs only).
 glow = true
+# The focused cell's color: a theme color name (foreground, accent, muted,
+# glow), which follows the wallpaper, or a hex color.
+focus_color = "glow"
+# How strongly the other cells show. On-screen cells are the rest of the
+# center row inside the visible band; off-screen cells are everything else.
+on_screen_opacity = 0.7
+offscreen_opacity = 0.5
 
 # ---- Custom command modules ----
 # Each [bar.custom.<name>] runs a long-lived command and shows its latest

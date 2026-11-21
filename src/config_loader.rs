@@ -429,6 +429,9 @@ const BAR_MINIMAP_SCHEMA: &[(&str, Schema)] = &[
     ("band_nits", Schema::Leaf),
     ("focus_nits", Schema::Leaf),
     ("glow", Schema::Leaf),
+    ("focus_color", Schema::Leaf),
+    ("on_screen_opacity", Schema::Leaf),
+    ("offscreen_opacity", Schema::Leaf),
 ];
 
 const BAR_SCHEMA: &[(&str, Schema)] = &[

@@ -32,6 +32,8 @@ pub(crate) struct BarPalette {
     pub text: Rgba,
     pub accent: Rgba,
     pub muted: Rgba,
+    /// The theme's glow color, which contrasts with the rest of the palette.
+    pub glow: Rgba,
     /// The bar's fixed reference white, in nits.
     pub white_nits: f32,
 }

@@ -125,7 +125,7 @@ fn ctx<'a>(wall: &'a WallTime, font: &'a FontStyle) -> ModuleContext<'a> {
         now: Instant::now(),
         wall,
         output: "DP-3",
-        palette: BarPalette { text: [1.0; 4], accent: [0.0, 1.0, 0.0, 1.0], muted: [0.5; 4], white_nits: 203.0 },
+        palette: BarPalette { text: [1.0; 4], accent: [0.0, 1.0, 0.0, 1.0], muted: [0.5; 4], glow: [1.0, 0.5, 0.0, 1.0], white_nits: 203.0 },
         font,
         grid: None,
         transition: None,
@@ -140,7 +140,7 @@ fn configs() -> BarModuleConfigs {
         clock: BarClockConfig { format: "%H:%M".into() },
         cpu: BarCpuConfig { interval_ms: 2000, format: "cpu {usage}%".into(), level_bar: true, level_bar_nits: None, level_bar_nits_track: true, emphasis_above: None, emphasis_color: None },
         memory: BarMemoryConfig { interval_ms: 2000, format: "{used}G".into(), level_bar: false, level_bar_nits: None, level_bar_nits_track: true, emphasis_above: None, emphasis_color: None },
-        minimap: crate::config::BarMinimapConfig { max_depth: None, cell_width: 8.0, cell_height: 4.0, cell_gap: 2.0, band_nits: Some(400.0), focus_nits: Some(600.0), glow: true },
+        minimap: crate::config::BarMinimapConfig { max_depth: None, cell_width: 8.0, cell_height: 4.0, cell_gap: 2.0, band_nits: Some(400.0), focus_nits: Some(600.0), glow: true, focus_color: crate::config::BarPaletteColor::Glow, on_screen_opacity: 0.7, offscreen_opacity: 0.5 },
         custom: Default::default(),
     }
 }
