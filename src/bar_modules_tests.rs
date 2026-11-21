@@ -131,16 +131,22 @@ fn ctx<'a>(wall: &'a WallTime, font: &'a FontStyle) -> ModuleContext<'a> {
         transition: None,
         anim_duration: Duration::from_millis(100),
         text: &Mono,
+        custom: Box::leak(Box::new(CustomFeeds::default())),
     }
 }
 
 fn configs() -> BarModuleConfigs {
     BarModuleConfigs {
         clock: BarClockConfig { format: "%H:%M".into() },
-        cpu: BarCpuConfig { interval_ms: 2000, format: "cpu {usage}%".into(), level_bar: true, level_bar_nits: None, level_bar_nits_track: true },
-        memory: BarMemoryConfig { interval_ms: 2000, format: "{used}G".into(), level_bar: false, level_bar_nits: None, level_bar_nits_track: true },
+        cpu: BarCpuConfig { interval_ms: 2000, format: "cpu {usage}%".into(), level_bar: true, level_bar_nits: None, level_bar_nits_track: true, emphasis_above: None, emphasis_color: None },
+        memory: BarMemoryConfig { interval_ms: 2000, format: "{used}G".into(), level_bar: false, level_bar_nits: None, level_bar_nits_track: true, emphasis_above: None, emphasis_color: None },
         minimap: crate::config::BarMinimapConfig { max_depth: None, cell_width: 8.0, cell_height: 4.0, cell_gap: 2.0, band_nits: Some(400.0), focus_nits: Some(600.0), glow: true },
+        custom: Default::default(),
     }
+}
+
+fn plain_look(level_bar: bool) -> PercentLook {
+    PercentLook { level_bar, glow: LevelBarGlow::new(None, true), emphasis: Emphasis { above: None, color: None }, override_color: None }
 }
 
 fn texts(scene: &BarScene) -> Vec<String> {
@@ -213,12 +219,12 @@ fn level_bar_fill_width_follows_the_percentage() {
     let font = FontStyle { family: None, size: 10.0 };
     let c = ctx(&wall, &font);
     let edge = EdgeInfo { orientation: Orientation::Horizontal, thickness: 30.0 };
-    let scene = percent_scene(&c, &edge, 80.0, "x".into(), 25.0, true, LevelBarGlow::new(None, true));
+    let scene = percent_scene(&c, &edge, 80.0, "x".into(), Some(25.0), &plain_look(true));
     let fill = scene.items.iter().find(|i| i.key == KEY_FILL).unwrap();
     let track = scene.items.iter().find(|i| i.key == KEY_TRACK).unwrap();
     assert_eq!(fill.rect.w, 20.0);
     assert_eq!(track.rect.w, 80.0);
-    assert!(percent_scene(&c, &edge, 80.0, "x".into(), 25.0, false, LevelBarGlow::new(None, true)).items.iter().all(|i| i.key == KEY_TEXT));
+    assert!(percent_scene(&c, &edge, 80.0, "x".into(), Some(25.0), &plain_look(false)).items.iter().all(|i| i.key == KEY_TEXT));
 }
 
 #[test]

@@ -332,6 +332,8 @@ pub struct BarCpuConfig {
     pub level_bar: bool,
     pub level_bar_nits: Option<f32>,
     pub level_bar_nits_track: bool,
+    pub emphasis_above: Option<f32>,
+    pub emphasis_color: Option<Color32F>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -341,6 +343,22 @@ pub struct BarMemoryConfig {
     pub level_bar: bool,
     pub level_bar_nits: Option<f32>,
     pub level_bar_nits_track: bool,
+    pub emphasis_above: Option<f32>,
+    pub emphasis_color: Option<Color32F>,
+}
+
+/// One `[bar.custom.<name>]` instance: a long-lived command whose JSON lines
+/// feed a module that is referenced in module lists as `custom.<name>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarCustomConfig {
+    pub exec: String,
+    pub level_bar: bool,
+    pub level_bar_nits: Option<f32>,
+    pub level_bar_nits_track: bool,
+    pub emphasis_above: Option<f32>,
+    pub emphasis_color: Option<Color32F>,
+    /// Text and level-bar color per `class` the command reports.
+    pub classes: std::collections::BTreeMap<String, Color32F>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -364,6 +382,7 @@ pub struct BarModuleConfigs {
     pub cpu: BarCpuConfig,
     pub memory: BarMemoryConfig,
     pub minimap: BarMinimapConfig,
+    pub custom: std::collections::BTreeMap<String, BarCustomConfig>,
 }
 
 /// Everything about the cap on one output.
@@ -950,6 +969,19 @@ struct RawBarCpu {
     level_bar: Option<bool>,
     level_bar_nits: Option<f32>,
     level_bar_nits_track: Option<bool>,
+    emphasis_above: Option<f32>,
+    emphasis_color: Option<String>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarCustom {
+    exec: Option<String>,
+    level_bar: Option<bool>,
+    level_bar_nits: Option<f32>,
+    level_bar_nits_track: Option<bool>,
+    emphasis_above: Option<f32>,
+    emphasis_color: Option<String>,
+    classes: Option<HashMap<String, String>>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -959,6 +991,8 @@ struct RawBarMemory {
     level_bar: Option<bool>,
     level_bar_nits: Option<f32>,
     level_bar_nits_track: Option<bool>,
+    emphasis_above: Option<f32>,
+    emphasis_color: Option<String>,
 }
 
 // Optional section: a config omitting `[bar]` parses fine, taking the
@@ -1099,6 +1133,8 @@ struct RawBar {
     cpu: Option<RawBarCpu>,
     memory: Option<RawBarMemory>,
     minimap: Option<RawBarMinimap>,
+    #[serde(default)]
+    custom: HashMap<String, RawBarCustom>,
     // Singular to match the `[bar.output."<name>"]` header, same convention as
     // `[[output]]`.
     #[serde(default)]
@@ -2141,7 +2177,13 @@ fn resolve_bar(raw: RawBar) -> BarConfig {
             (name, resolved)
         })
         .collect();
-    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap);
+    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.custom);
+    let mut defaults = defaults;
+    let mut outputs: HashMap<String, BarOutputConfig> = outputs;
+    prune_undefined_custom(&mut defaults.modules, &module_configs.custom, "");
+    for (name, cfg) in outputs.iter_mut() {
+        prune_undefined_custom(&mut cfg.modules, &module_configs.custom, &format!(" for output {name}"));
+    }
     BarConfig { enabled: raw.enabled, defaults, outputs, module_configs }
 }
 
@@ -2153,6 +2195,7 @@ fn resolve_bar_module_configs(
     cpu: &Option<RawBarCpu>,
     memory: &Option<RawBarMemory>,
     minimap: &Option<RawBarMinimap>,
+    custom: &HashMap<String, RawBarCustom>,
 ) -> BarModuleConfigs {
     let interval = |ms: Option<u64>| ms.unwrap_or(DEFAULT_MODULE_INTERVAL_MS).max(100);
     let clock = clock.clone().unwrap_or_default();
@@ -2160,7 +2203,47 @@ fn resolve_bar_module_configs(
     let memory = memory.clone().unwrap_or_default();
     let minimap = minimap.clone().unwrap_or_default();
     let size = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(1.0);
+    let emphasis_above = |v: Option<f32>| v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+    let emphasis_color = |name: &str, text: &Option<String>| {
+        text.as_deref().and_then(|t| {
+            let parsed = parse_color(t);
+            if parsed.is_none() {
+                note_config_problem(format!("unparseable bar {name} emphasis_color {t:?}; using the accent"));
+            }
+            parsed
+        })
+    };
+    let mut custom_out = std::collections::BTreeMap::new();
+    for (name, raw) in custom {
+        let exec = raw.exec.clone().unwrap_or_default();
+        if exec.trim().is_empty() {
+            note_config_problem(format!("bar.custom.{name} has no exec; ignoring it"));
+            continue;
+        }
+        let mut classes = std::collections::BTreeMap::new();
+        for (class, text) in raw.classes.iter().flatten() {
+            match parse_color(text) {
+                Some(c) => {
+                    classes.insert(class.clone(), c);
+                }
+                None => note_config_problem(format!("unparseable color {text:?} for class {class:?} in bar.custom.{name}; skipping it")),
+            }
+        }
+        custom_out.insert(
+            name.clone(),
+            BarCustomConfig {
+                exec,
+                level_bar: raw.level_bar.unwrap_or(false),
+                level_bar_nits: resolve_luminance(raw.level_bar_nits),
+                level_bar_nits_track: raw.level_bar_nits_track.unwrap_or(true),
+                emphasis_above: emphasis_above(raw.emphasis_above),
+                emphasis_color: emphasis_color(&format!("custom.{name}"), &raw.emphasis_color),
+                classes,
+            },
+        );
+    }
     BarModuleConfigs {
+        custom: custom_out,
         minimap: BarMinimapConfig {
             max_depth: minimap.max_depth,
             cell_width: size(minimap.cell_width, 8.0),
@@ -2179,6 +2262,8 @@ fn resolve_bar_module_configs(
             level_bar: cpu.level_bar.unwrap_or(true),
             level_bar_nits: resolve_luminance(cpu.level_bar_nits),
             level_bar_nits_track: cpu.level_bar_nits_track.unwrap_or(true),
+            emphasis_above: emphasis_above(cpu.emphasis_above),
+            emphasis_color: emphasis_color("cpu", &cpu.emphasis_color),
         },
         memory: BarMemoryConfig {
             interval_ms: interval(memory.interval_ms),
@@ -2186,6 +2271,8 @@ fn resolve_bar_module_configs(
             level_bar: memory.level_bar.unwrap_or(true),
             level_bar_nits: resolve_luminance(memory.level_bar_nits),
             level_bar_nits_track: memory.level_bar_nits_track.unwrap_or(true),
+            emphasis_above: emphasis_above(memory.emphasis_above),
+            emphasis_color: emphasis_color("memory", &memory.emphasis_color),
         },
     }
 }
@@ -2196,7 +2283,8 @@ fn resolve_bar_slots(raw: Option<&RawBarSlots>, default: BarSlots, edge: &str, s
         names
             .iter()
             .filter(|n| {
-                let known = crate::bar_modules::KNOWN_MODULES.contains(&n.as_str());
+                let known = crate::bar_modules::KNOWN_MODULES.contains(&n.as_str())
+                    || n.strip_prefix(crate::bar_custom::CUSTOM_PREFIX).is_some_and(|r| !r.is_empty());
                 if !known {
                     note_config_problem(format!("bar{scope}: unknown module {n:?} in {edge}; skipping it"));
                 }
@@ -2206,6 +2294,22 @@ fn resolve_bar_slots(raw: Option<&RawBarSlots>, default: BarSlots, edge: &str, s
             .collect()
     };
     BarSlots { start: keep(&raw.start), center: keep(&raw.center), end: keep(&raw.end) }
+}
+
+/// Drops `custom.<name>` references that no `[bar.custom.<name>]` defines.
+fn prune_undefined_custom(lists: &mut BarModuleLists, custom: &std::collections::BTreeMap<String, BarCustomConfig>, scope: &str) {
+    for slots in [&mut lists.top, &mut lists.bottom, &mut lists.left, &mut lists.right] {
+        for names in [&mut slots.start, &mut slots.center, &mut slots.end] {
+            names.retain(|n| {
+                let Some(instance) = n.strip_prefix(crate::bar_custom::CUSTOM_PREFIX) else { return true };
+                let defined = custom.contains_key(instance);
+                if !defined {
+                    note_config_problem(format!("bar{scope}: {n:?} has no [bar.custom.{instance}] table with an exec; skipping it"));
+                }
+                defined
+            });
+        }
+    }
 }
 
 fn resolve_bar_modules(raw: &Option<RawBarModules>, scope: &str) -> BarModuleLists {

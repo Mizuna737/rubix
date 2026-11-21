@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::bar_layout::Orientation;
 use crate::bar_scene::{BarScene, FontStyle, ItemKind, LocalRect, Rgba};
-use crate::config::{BarClockConfig, BarCpuConfig, BarMemoryConfig, BarModuleConfigs};
+use crate::bar_custom::{CustomFeeds, CustomOutput};
+use crate::config::{BarClockConfig, BarCpuConfig, BarCustomConfig, BarMemoryConfig, BarModuleConfigs};
 use crate::state::Transition;
 use crate::model::grid::Monitor;
 
@@ -50,6 +51,8 @@ pub(crate) struct ModuleContext<'a> {
     /// The global `[animation]` duration, for motion that must match the windows.
     pub anim_duration: Duration,
     pub text: &'a dyn TextMetrics,
+    /// The latest output of each custom-command instance.
+    pub custom: &'a CustomFeeds,
 }
 
 /// Declared for phase 4 (hit-testing); nothing sends these yet.
@@ -69,6 +72,11 @@ pub(crate) trait BarModule {
     /// changes (window open/close/move, focus, rotate, scroll, zoom).
     fn wants_grid(&self) -> bool {
         false
+    }
+    /// The custom-command instance this module shows. The runtime re-ticks the
+    /// module whenever that instance prints a new line.
+    fn custom_instance(&self) -> Option<&str> {
+        None
     }
     /// Extent along the bar's axis, logical px.
     fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32;
@@ -90,7 +98,11 @@ pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn
         "cpu" => Some(Box::new(CpuModule::new(cfg.cpu.clone()))),
         "memory" => Some(Box::new(MemoryModule::new(cfg.memory.clone()))),
         "minimap" => Some(Box::new(crate::bar_minimap::MinimapModule::new(cfg.minimap.clone()))),
-        _ => None,
+        _ => {
+            let instance = name.strip_prefix(crate::bar_custom::CUSTOM_PREFIX)?;
+            let custom = cfg.custom.get(instance)?;
+            Some(Box::new(CustomModule { instance: instance.to_owned(), cfg: custom.clone(), output: CustomOutput::default() }))
+        }
     }
 }
 
@@ -340,10 +352,15 @@ const LEVEL_BAR_HEIGHT: f32 = 2.0;
 const LEVEL_BAR_MARGIN: f32 = 3.0;
 
 fn text_item(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32, f32), text: String, ctx: &ModuleContext) {
+    text_item_colored(scene, key, x, y, size, text, ctx, ctx.palette.text);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_item_colored(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32, f32), text: String, ctx: &ModuleContext, color: Rgba) {
     scene.push(
         key,
         LocalRect::new(x, y, size.0, size.1),
-        ItemKind::Text { text, font: ctx.font.clone(), color: ctx.palette.text },
+        ItemKind::Text { text, font: ctx.font.clone(), color },
     );
 }
 
@@ -371,24 +388,63 @@ impl LevelBarGlow {
     }
 }
 
+/// When a level-bar module's value crosses a threshold, its text and bar take
+/// a different color.
+#[derive(Clone, Copy)]
+struct Emphasis {
+    above: Option<f32>,
+    color: Option<Rgba>,
+}
+
+impl Emphasis {
+    fn new(above: Option<f32>, color: Option<smithay::backend::renderer::Color32F>) -> Self {
+        Self { above, color: color.map(color32_to_rgba) }
+    }
+
+    /// The emphasis color if `percent` is above the threshold.
+    fn color_at(self, percent: Option<f32>, ctx: &ModuleContext) -> Option<Rgba> {
+        let (above, percent) = (self.above?, percent?);
+        (percent > above).then(|| self.color.unwrap_or(ctx.palette.accent))
+    }
+}
+
+fn color32_to_rgba(c: smithay::backend::renderer::Color32F) -> Rgba {
+    [c.r(), c.g(), c.b(), c.a()]
+}
+
+/// How a level-bar module is drawn, shared by cpu, memory and custom modules.
+struct PercentLook {
+    level_bar: bool,
+    glow: LevelBarGlow,
+    emphasis: Emphasis,
+    /// A color that outranks emphasis (a custom module's `class` color).
+    override_color: Option<Rgba>,
+}
+
 /// A percentage read-out: a single line of text and, optionally, a thin level
-/// bar under it whose fill width tweens as the percentage moves.
+/// bar under it whose fill width tweens as the percentage moves. The text and
+/// bar share one color: the override, else the emphasis color while `percent`
+/// is above the threshold, else the bar's text and accent colors.
 fn percent_scene(
     ctx: &ModuleContext,
     edge: &EdgeInfo,
     length: f32,
     text: String,
-    percent: f32,
-    level_bar: bool,
-    glow: LevelBarGlow,
+    percent: Option<f32>,
+    look: &PercentLook,
 ) -> BarScene {
+    let (level_bar, glow) = (look.level_bar, look.glow);
+    let tint = look.override_color.or_else(|| look.emphasis.color_at(percent, ctx));
+    let percent = percent.unwrap_or(0.0);
     let mut scene = BarScene::default();
     let size = ctx.text.measure(&text, ctx.font);
     let (x, y) = match edge.orientation {
         Orientation::Horizontal => (0.0, (edge.thickness - size.1) / 2.0),
         Orientation::Vertical => ((edge.thickness - size.0) / 2.0, (length - size.1) / 2.0),
     };
-    text_item(&mut scene, KEY_TEXT, x, y, size, text, ctx);
+    if !text.is_empty() {
+        text_item_colored(&mut scene, KEY_TEXT, x, y, size, text, ctx, tint.unwrap_or(ctx.palette.text));
+    }
     if level_bar {
         let (bx, bw) = match edge.orientation {
             Orientation::Horizontal => (0.0, length),
@@ -406,7 +462,7 @@ fn percent_scene(
         scene.push(
             KEY_FILL,
             LocalRect::new(bx, by, bw * level, LEVEL_BAR_HEIGHT),
-            ItemKind::Shape { radii, color: ctx.palette.accent, nits: glow.nits_at(level, ctx.palette.white_nits) },
+            ItemKind::Shape { radii, color: tint.unwrap_or(ctx.palette.accent), nits: glow.nits_at(level, ctx.palette.white_nits) },
         );
     }
     scene
@@ -515,7 +571,7 @@ impl BarModule for CpuModule {
     }
 
     fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene {
-        percent_scene(ctx, edge, length, self.label(edge.orientation), self.usage, self.cfg.level_bar, LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track))
+        percent_scene(ctx, edge, length, self.label(edge.orientation), Some(self.usage), &PercentLook { level_bar: self.cfg.level_bar, glow: LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track), emphasis: Emphasis::new(self.cfg.emphasis_above, self.cfg.emphasis_color), override_color: None })
     }
 
     fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
@@ -570,11 +626,66 @@ impl BarModule for MemoryModule {
     }
 
     fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene {
-        percent_scene(ctx, edge, length, self.label(edge.orientation), self.percent(), self.cfg.level_bar, LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track))
+        percent_scene(ctx, edge, length, self.label(edge.orientation), Some(self.percent()), &PercentLook { level_bar: self.cfg.level_bar, glow: LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track), emphasis: Emphasis::new(self.cfg.emphasis_above, self.cfg.emphasis_color), override_color: None })
     }
 
     fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
         self.due
+    }
+}
+
+// ---- custom command ----
+
+struct CustomModule {
+    instance: String,
+    cfg: BarCustomConfig,
+    /// The last output the command printed, including the tooltip phase 4 will draw.
+    output: CustomOutput,
+}
+
+impl CustomModule {
+    /// The `classes` color for the reported class; `stale` outranks the others.
+    fn class_color(&self) -> Option<Rgba> {
+        let classes = &self.output.classes;
+        let stale = classes.iter().find(|c| *c == "stale");
+        stale
+            .into_iter()
+            .chain(classes.iter())
+            .find_map(|c| self.cfg.classes.get(c))
+            .map(|c| color32_to_rgba(*c))
+    }
+
+    fn look(&self) -> PercentLook {
+        PercentLook {
+            level_bar: self.cfg.level_bar,
+            glow: LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track),
+            emphasis: Emphasis::new(self.cfg.emphasis_above, self.cfg.emphasis_color),
+            override_color: self.class_color(),
+        }
+    }
+}
+
+impl BarModule for CustomModule {
+    fn tick(&mut self, ctx: &ModuleContext) {
+        if let Some(output) = ctx.custom.latest(&self.instance) {
+            self.output = output.clone();
+        }
+    }
+
+    fn custom_instance(&self) -> Option<&str> {
+        Some(&self.instance)
+    }
+
+    fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {
+        percent_request(ctx, edge, &self.output.text, self.cfg.level_bar)
+    }
+
+    fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene {
+        percent_scene(ctx, edge, length, self.output.text.clone(), self.output.percentage, &self.look())
+    }
+
+    fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
+        None
     }
 }
 

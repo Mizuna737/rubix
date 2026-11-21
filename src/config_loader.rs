@@ -264,6 +264,8 @@ enum Schema {
     /// `[keybinds]`: a user-defined map (chord -> action), not a fixed set
     /// of keys -- its contents must never be reported as unknown.
     FreeForm,
+    /// A table of named tables that all share one shape (`[bar.custom.<name>]`).
+    Keyed(&'static [(&'static str, Schema)]),
     Leaf,
 }
 
@@ -405,6 +407,18 @@ const BAR_PERCENT_SCHEMA: &[(&str, Schema)] =
     ("level_bar", Schema::Leaf),
     ("level_bar_nits", Schema::Leaf),
     ("level_bar_nits_track", Schema::Leaf),
+    ("emphasis_above", Schema::Leaf),
+    ("emphasis_color", Schema::Leaf),
+];
+
+const BAR_CUSTOM_SCHEMA: &[(&str, Schema)] = &[
+    ("exec", Schema::Leaf),
+    ("level_bar", Schema::Leaf),
+    ("level_bar_nits", Schema::Leaf),
+    ("level_bar_nits_track", Schema::Leaf),
+    ("emphasis_above", Schema::Leaf),
+    ("emphasis_color", Schema::Leaf),
+    ("classes", Schema::Leaf),
 ];
 
 const BAR_MINIMAP_SCHEMA: &[(&str, Schema)] = &[
@@ -454,6 +468,7 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("cpu", Schema::Table(BAR_PERCENT_SCHEMA)),
     ("memory", Schema::Table(BAR_PERCENT_SCHEMA)),
     ("minimap", Schema::Table(BAR_MINIMAP_SCHEMA)),
+    ("custom", Schema::Keyed(BAR_CUSTOM_SCHEMA)),
     // Keyed by connector name, so the keys cannot be listed.
     ("output", Schema::FreeForm),
 ];
@@ -513,6 +528,17 @@ fn check_table(
             Some((_, Schema::Table(sub))) => {
                 if let toml::Value::Table(t) = v {
                     check_table(t, sub, path, prov, out);
+                }
+            }
+            Some((_, Schema::Keyed(sub))) => {
+                if let toml::Value::Table(entries) = v {
+                    for (name, entry) in entries {
+                        if let toml::Value::Table(t) = entry {
+                            path.push(name.clone());
+                            check_table(t, sub, path, prov, out);
+                            path.pop();
+                        }
+                    }
                 }
             }
             Some((_, Schema::ArrayOfTables(sub))) => {

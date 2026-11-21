@@ -54,6 +54,8 @@ struct PlacedModule {
     module: Box<dyn BarModule>,
     next_tick: Option<Instant>,
     tween: SceneTween,
+    /// The custom-command feed version this module last ticked at.
+    custom_version: u64,
 }
 
 /// Everything that decides which modules exist. A change rebuilds them.
@@ -117,6 +119,7 @@ pub(crate) struct OutputInputs<'a> {
     pub palette: BarPalette,
     pub grid: Option<&'a Monitor>,
     pub text: &'a dyn TextMetrics,
+    pub custom: &'a crate::bar_custom::CustomFeeds,
     pub default_duration: Duration,
     pub now: Instant,
     pub wall: WallTime,
@@ -214,6 +217,7 @@ impl BarRuntime {
                 palette: bar_palette(state.theme(), &cfg.style, state.config.theme.sdr_white_nits),
                 grid,
                 text: &metrics,
+                custom: &state.bar_custom.feeds,
                 default_duration: state.config.animation_duration,
                 now,
                 wall,
@@ -238,6 +242,7 @@ impl BarRuntime {
             transition: inp.transition,
             anim_duration: inp.default_duration,
             text: inp.text,
+            custom: inp.custom,
         };
         let mut dirty = false;
 
@@ -261,6 +266,13 @@ impl BarRuntime {
         }
 
         for placed in &mut bar.modules {
+            let feed = placed.module.custom_instance().map(|n| ctx.custom.version(n));
+            if let Some(version) = feed.filter(|v| *v != placed.custom_version) {
+                placed.custom_version = version;
+                placed.module.tick(&ctx);
+                placed.next_tick = placed.module.next_tick(&ctx);
+                dirty = true;
+            }
             if placed.next_tick.is_some_and(|t| t <= inp.now) {
                 placed.module.tick(&ctx);
                 placed.next_tick = placed.module.next_tick(&ctx);
@@ -452,7 +464,8 @@ fn build_modules(setup: &Setup, ctx: &ModuleContext) -> Vec<PlacedModule> {
                 let Some(mut module) = build_module(name, &setup.configs) else { continue };
                 module.tick(ctx);
                 let next_tick = module.next_tick(ctx);
-                out.push(PlacedModule { side, slot, module, next_tick, tween: SceneTween::default() });
+                let custom_version = module.custom_instance().map_or(0, |n| ctx.custom.version(n));
+                out.push(PlacedModule { side, slot, module, next_tick, tween: SceneTween::default(), custom_version });
             }
         }
     }

@@ -139,6 +139,13 @@ level_bar = true
 # level_bar_nits as the percentage rises, so it visibly heats up under load.
 # false: the bar is a constant level_bar_nits regardless of the percentage.
 level_bar_nits_track = true
+# Emphasis: when the value rises above emphasis_above (a percentage, 0 to 100),
+# the text and the level bar switch to emphasis_color, fading over the usual
+# animation duration. Left out, nothing is emphasized. emphasis_color defaults
+# to the bar's accent color. Brightness tracking above is unaffected and keeps
+# rising with the fill.
+# emphasis_above = 80
+# emphasis_color = "#f38ba8"
 
 [bar.memory]
 interval_ms = 2000
@@ -153,6 +160,13 @@ level_bar = true
 # level_bar_nits as the percentage rises, so it visibly heats up under load.
 # false: the bar is a constant level_bar_nits regardless of the percentage.
 level_bar_nits_track = true
+# Emphasis: when the value rises above emphasis_above (a percentage, 0 to 100),
+# the text and the level bar switch to emphasis_color, fading over the usual
+# animation duration. Left out, nothing is emphasized. emphasis_color defaults
+# to the bar's accent color. Brightness tracking above is unaffected and keeps
+# rising with the fill.
+# emphasis_above = 80
+# emphasis_color = "#f38ba8"
 
 [bar.minimap]
 # Shows every column as a vertical stack of cells, one per group, in the
@@ -183,3 +197,33 @@ band_nits = 400
 focus_nits = 600
 # A soft light behind the band frame (HDR outputs only).
 glow = true
+
+# ---- Custom command modules ----
+# Each [bar.custom.<name>] runs a long-lived command and shows its latest
+# output. List it in a module list as "custom.<name>", for example
+# end = ["custom.claude_5h", "cpu"]. One process runs per instance however many
+# outputs list it, and it stops when no output lists it any more or the config
+# no longer defines it.
+#
+# The command (run through sh -c, with a leading ~ expanded) prints one line at
+# a time. A line that is a JSON object is read for these fields, ignoring any
+# others: text, tooltip, class (a name, or a list of names), percentage (0 to
+# 100) and alt. Any other line is shown as plain text. Each new line updates the
+# bar, fading between texts. If the command exits it is restarted after 1 second,
+# doubling up to 60 seconds, and the last output stays on screen meanwhile. Its
+# stderr goes to the compositor log, a few lines per ten seconds at most.
+# [bar.custom.claude_5h]
+# The command to run. Required.
+# exec = "~/Scripts/claudeUsageBar.py --window five_hour"
+# A thin bar under the text filled to the reported percentage, like cpu and
+# memory. Off by default.
+# level_bar = true
+# level_bar_nits, level_bar_nits_track, emphasis_above and emphasis_color work
+# exactly as under [bar.cpu]. Emphasis compares the reported percentage and is
+# skipped when the command reports none.
+# level_bar_nits = 600
+# level_bar_nits_track = true
+# Text and level-bar color for each class the command reports. A class color
+# takes precedence over emphasis; when several classes are reported, "stale"
+# wins over the others.
+# classes = { warning = "#f9e2af", critical = "#f38ba8", stale = "#6c7086" }

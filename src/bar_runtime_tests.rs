@@ -55,6 +55,7 @@ fn inputs<'a>(
         palette: palette(),
         grid: None,
         text: &Mono,
+        custom: Box::leak(Box::new(crate::bar_custom::CustomFeeds::default())),
         default_duration: Duration::from_millis(100),
         now,
         wall,

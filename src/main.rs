@@ -2,6 +2,7 @@
 
 mod handlers;
 mod bar;
+mod bar_custom;
 mod bar_geometry;
 mod bar_layout;
 mod bar_minimap;

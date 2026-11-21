@@ -376,6 +376,8 @@ pub struct RubixState {
     /// Built-in bar modules and their animated draw lists, stepped alongside
     /// the line tweens.
     pub(crate) bar_runtime: crate::bar_runtime::BarRuntime,
+    /// The shared custom-command processes behind `custom.<name>` bar modules.
+    pub(crate) bar_custom: crate::bar_custom::CustomHost,
 
     // wlr-foreign-toplevel-management: bound managers plus what each window's
     // handles were last told, so `foreign_toplevel::refresh` can send deltas.
@@ -763,6 +765,7 @@ impl RubixState {
             line_laid: HashMap::new(),
             line_tweens: HashMap::new(),
             bar_runtime: Default::default(),
+            bar_custom: crate::bar_custom::CustomHost::new(loop_handle.clone()),
             line_draw: Vec::new(),
             wallpaper_timer: None,
             config_reload_timer: None,
@@ -2000,6 +2003,8 @@ impl RubixState {
     fn step_bar(&mut self) -> bool {
         // Taken out so the runtime can read the rest of the state while it mutates itself.
         let transition = self.bar_transition.take();
+        let wanted = crate::bar_custom::wanted_instances(self);
+        self.bar_custom.reconcile(&wanted);
         let mut runtime = std::mem::take(&mut self.bar_runtime);
         let live = runtime.step_all(self, transition);
         self.bar_runtime = runtime;

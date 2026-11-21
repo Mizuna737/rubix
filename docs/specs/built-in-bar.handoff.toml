@@ -8,6 +8,11 @@ tests = "770 passed, 1 ignored (763 + 7 minimap layout tests). Debug build and t
 build = "cargo build clean; only warning is cube.rs center_x/center_y"
 never_run = "Phases 1-3 were never run on a live compositor. Shaders validated offline with glslangValidator only; minimap look, edge-glow placement and wrap motion are unverified visually."
 
+[status.custom_modules]
+done = "Custom command modules (phase 5, without the menu) are in. Reference a [bar.custom.<name>] instance in module lists as \"custom.<name>\"."
+stubbed = "tooltip and alt are stored on CustomOutput/CustomModule but not drawn (phase 4). No menu field. Not run live: process spawn, pipes and restart are unverified outside unit tests of parse_line."
+reconcile = "RubixState::step_bar calls bar_custom::wanted_instances + CustomHost::reconcile each frame (Full edges of live outputs only); instances not wanted or with a changed exec are killed."
+
 [status.phase4_gaps]
 hit_testing = "Cap does not intercept input. Minimap cells should focus their group on click (cell key = (column id << 20) | row; Cell has col/offset); needs a per-module hit rect list and BarModule::event wiring."
 tooltips = "Minimap tooltip (window counts, app names) not built; needs hover events and a compositor-drawn popup."
@@ -50,6 +55,16 @@ motion = "Rotate: columns moving against the rotation wrap (ghost slides out one
 keys = "cell = (column id << 20) | row index; frame 1<<61; glow (1<<61)+1; ghost = key | 1<<62. Row index is the group identity: the model has no group ids, so inserting a row re-keys the rows below it."
 dirty = "bar_runtime::grid_signature hashed per frame in step_output; a change ticks BarModule::wants_grid modules and relayouts. (Not hooked to ipc_dirty, which is consumed in main.rs.)"
 
+[files.bar_custom]
+path = "src/bar_custom.rs"
+role = "Custom command modules: parse_line (waybar JSON line -> CustomOutput), CustomFeeds (what modules read via ModuleContext.custom), CustomHost (one sh -c child per instance, shared across outputs)"
+tests = "src/bar_custom_tests.rs (parse_line only)"
+lifecycle = "spawn: sh -c with ~ expanded, own process group, PR_SET_PDEATHSIG; stdout/stderr are non-blocking OwnedFd in calloop Generic sources (state.bar_custom.on_lines / on_stderr). A changed line bumps the feed version and calls nudge_render. stdout EOF: kill group, reap on a throwaway thread (SIGTERM then SIGKILL after 2s), restart via calloop Timer with backoff 1s doubling to 60s (reset when the run lasted 60s). Removal/exec change: tokens removed, group killed and reaped. Drop of CustomHost SIGKILLs and waits."
+module = "bar_modules.rs CustomModule: tick copies ctx.custom.latest; BarModule::custom_instance lets bar_runtime re-tick it when the feed version changes (PlacedModule.custom_version) and relayout"
+state = "RubixState.bar_custom: CustomHost (feeds are state.bar_custom.feeds, passed as OutputInputs.custom -> ModuleContext.custom)"
+stderr = "rate limited: 5 lines per 10s per instance, then a suppressed count"
+config = "config.rs BarCustomConfig, RawBarCustom, RawBar.custom (HashMap), BarModuleConfigs.custom (BTreeMap); prune_undefined_custom drops custom.<name> references without a defined instance; config_loader.rs Schema::Keyed(BAR_CUSTOM_SCHEMA) validates each instance's keys"
+
 [files.bar_layout]
 path = "src/bar_layout.rs"
 role = "Axis-agnostic slot layout: center placed first and fixed, start/end flush, collisions shrink"
@@ -66,6 +81,7 @@ build_module = "src/bar_modules.rs:75; KNOWN_MODULES beside it (add new module n
 format_clock = "src/bar_modules.rs:165 (%o = ordinal suffix, %-x = no padding)"
 proc = "parse_cpu_stat:256, parse_meminfo:283 (pure)"
 level_bar_glow = "bar_modules.rs LevelBarGlow::nits_at(level): fill nits from cpu/memory level_bar_nits + level_bar_nits_track (bar white at 0% -> peak at 100%, or flat; base = ctx.palette.white_nits)"
+shared_draw = "percent_scene(ctx, edge, length, text, Option<percent>, &PercentLook{level_bar, glow, emphasis, override_color}) draws cpu, memory and custom. Color: override_color (custom class color, stale first) > Emphasis (emphasis_above/emphasis_color, default accent) > palette text/accent. Emphasis keys exist on [bar.cpu], [bar.memory], [bar.custom.<name>]."
 modules = "MinimapModule (bar_minimap.rs) ClockModule:387, CpuModule:440, MemoryModule:489; shared percent_scene:339"
 
 [files.bar_runtime]
