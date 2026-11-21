@@ -464,6 +464,7 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("pill_padding", Schema::Leaf),
     ("edge_glow", Schema::Leaf),
     ("edge_glow_nits", Schema::Leaf),
+    ("edge_glow_length", Schema::Leaf),
     ("clock", Schema::Table(BAR_CLOCK_SCHEMA)),
     ("cpu", Schema::Table(BAR_PERCENT_SCHEMA)),
     ("memory", Schema::Table(BAR_PERCENT_SCHEMA)),

@@ -119,15 +119,15 @@ tests = "src/config_tests.rs (bar_* at end; bar_reference_file_matches_the_built
 reference = "config/default/bar.toml"
 
 [files.edge_glow]
-path = "src/bar_runtime.rs (update_edge_glow, glow SceneTween per output), src/bar_geometry.rs (glow_coverage, CapGeometry.lips)"
-role = "Side glows light the left/right lips when columns are offscreen; row glows are strips under columns with groups above/below, inside a Full or Corner top/bottom edge"
-keys = "row strip key = IndicatorKey::line_code (+ coverage index << 34); side glow 1<<40 + side*8 + i; ghost 1<<62"
+path = "src/bar_runtime.rs (update_edge_glow, glow SceneTween per output); taper shader in src/bar.rs (rubix_taper uniform), ItemKind::Glow.taper in bar_scene.rs"
+role = "Every glow is a tapered lens (half-ellipse thickness profile, taper 1.0), length = edge_glow_length (0.75) of its span, centered, never reaching corners. Side glows (columns offscreen): centered on the screen side, inside a Full side edge else in the outer gap (bounds + outer_gap/2). Row glows: centered on the column line x-range, inside a Full (inner side) or Corner (screen side) top/bottom edge, else at the outer-gap line y. No lip clipping; glow_coverage removed."
+keys = "side glow 1<<40 + side*8 (side 2 left, 3 right); row key = line_code; ghost 1<<62"
 motion = "Rotate wraps reuse bar_minimap::wrap_delta with the window-area width; fade uses the global animation duration"
 lines = "compose.rs indicator_elements skips Top/Bottom/LeftEdge/RightEdge lines when BarRuntime::edge_glow_active says that side glows"
 transition = "state.rs: apply_layout stores the animated transition in bar_transition; step_bar takes it once and passes it to step_all -> OutputInputs.transition -> ModuleContext.transition"
 scene_additions = "bar_scene.rs: ItemKind::Outline {radii,color,width,nits}; AnimHint.from_rect/from_alpha/to_alpha; BarScene::push_hinted. bar.rs shader gains rubix_stroke."
-config = "[bar] edge_glow, edge_glow_nits (per-output overridable); [bar.minimap] max_depth, cell_width, cell_height, cell_gap, band_nits, focus_nits, glow"
-gaps = "Glow strip placement inside Corner lips (sits on the screen-edge side, inset 1px) and the side-glow pill (30% of lip width) are guesses; the lip box is partly eaten by the inner curve. Wrap ghosts may overshoot the module span by one cell pitch."
+config = "[bar] edge_glow, edge_glow_nits, edge_glow_length (per-output overridable); [bar.minimap] max_depth, cell_width, cell_height, cell_gap, band_nits, focus_nits, glow"
+gaps = "Glow thickness is a fixed 3px (GLOW_STRIP); lens placement and the fade-out near the tips (fade = clamp(lens*4)) are unverified visually. Wrap ghosts may overshoot the module span by one cell pitch."
 
 [files.state_hooks]
 path = "src/state.rs"

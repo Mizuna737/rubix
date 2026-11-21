@@ -269,7 +269,7 @@ impl BarModule for MinimapModule {
                 scene.push(
                     KEY_GLOW,
                     to_local(o, along + GLOW_SOFTNESS, across + GLOW_SOFTNESS, (a_len - 2.0 * GLOW_SOFTNESS).max(1.0), (c_len - 2.0 * GLOW_SOFTNESS).max(1.0)),
-                    ItemKind::Glow { radii, color, softness: GLOW_SOFTNESS, nits: self.cfg.band_nits },
+                    ItemKind::Glow { radii, color, softness: GLOW_SOFTNESS, taper: 0.0, nits: self.cfg.band_nits },
                 );
             }
             scene.push(

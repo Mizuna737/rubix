@@ -55,16 +55,20 @@ backdrop_blur = false
 # Bend the wallpaper behind the cap like crystal. Needs opacity below 1.0.
 refract = false
 
-# The offscreen signals glow inside the cap instead of drawing as thin lines in
-# the outer gap. A column with groups above or below its active one glows as a
-# strip along the top or bottom edge, under that column, where that edge is
-# Full or a Corner lip; columns offscreen to the left or right glow inside the
-# side lips. Where the cap has no room (an edge that is None, a Full side edge)
-# the thin lines stay. Glows fade in and out with the same timing as the lines.
+# The offscreen signals glow as tapered lenses instead of thin lines in the
+# outer gap: thickest at the center, fading to nothing at the ends, and never
+# reaching the corners. A column with groups above or below its active one glows
+# along the top or bottom edge, centered on that column, inside a Full or Corner
+# edge (else in the outer gap). Columns offscreen to the left or right glow
+# centered along that side of the screen, inside a Full side edge (else in the
+# outer gap). Glows fade in and out with the same timing as the lines.
 edge_glow = true
 # On HDR outputs, how bright the glows get in nits; they stay at the bar's white
 # on SDR outputs. Zero or less keeps them at the bar's white.
 edge_glow_nits = 500
+# How long each glow is, as a fraction of its span: the screen's side for side
+# glows, the column's width for top and bottom glows.
+edge_glow_length = 0.75
 
 # Per-output overrides. Any key above can be repeated under the connector name,
 # and keys left out inherit from [bar]. This puts a full-width bar on the

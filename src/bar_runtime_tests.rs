@@ -61,6 +61,7 @@ fn inputs<'a>(
         wall,
         transition: None,
         inner_radius: 16,
+        outer_gap: 0,
         indicators_visible: true,
         bounds: None,
         lines: None,

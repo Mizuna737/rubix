@@ -231,33 +231,6 @@ pub(crate) fn cap_geometry(
     Some(CapGeometry { hole, radii, pieces, lips })
 }
 
-/// Where the offscreen signals can glow inside the cap: output-local rects per
-/// edge, in `[top, bottom, left, right]` order. A `Full` top or bottom edge
-/// covers its whole width; a left or right edge only glows in its lips (a
-/// `Full` side edge is module space), and a `Corner` edge only in its lips.
-pub(crate) fn glow_coverage(width: i32, height: i32, edges: &CapEdges, inner_radius: u32) -> [Vec<Rectangle<i32, Logical>>; 4] {
-    let mut out: [Vec<Rectangle<i32, Logical>>; 4] = Default::default();
-    let Some(geometry) = cap_geometry(width, height, edges, inner_radius) else { return out };
-    let ins = reserved_insets(edges);
-    let slot = |side: EdgeSide| match side {
-        EdgeSide::Top => 0,
-        EdgeSide::Bottom => 1,
-        EdgeSide::Left => 2,
-        EdgeSide::Right => 3,
-    };
-    for (side, r) in &geometry.lips {
-        out[slot(*side)].push(*r);
-    }
-    if edges.top.mode == BarEdgeMode::Full && ins.top > 0 {
-        out[0].push(rect(0, 0, width, (ins.top as i32).min(height)));
-    }
-    if edges.bottom.mode == BarEdgeMode::Full && ins.bottom > 0 {
-        let b = (ins.bottom as i32).min(height);
-        out[1].push(rect(0, height - b, width, b));
-    }
-    out
-}
-
 #[cfg(test)]
 #[path = "bar_geometry_tests.rs"]
 mod tests;

@@ -74,6 +74,7 @@ uniform vec4 rubix_rect;
 uniform vec4 rubix_radii;
 uniform float rubix_soft;
 uniform float rubix_stroke;
+uniform float rubix_taper;
 
 void main() {
     vec2 p = v_coords * size;
@@ -86,12 +87,26 @@ void main() {
     r = min(r, min(half_size.x, half_size.y));
     vec2 q = abs(q0) - half_size + r;
     float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    float fade = 1.0;
+    if (rubix_taper > 0.0) {
+        bool horizontal = half_size.x >= half_size.y;
+        float along = horizontal ? q0.x : q0.y;
+        float across = horizontal ? q0.y : q0.x;
+        float long_half = horizontal ? half_size.x : half_size.y;
+        float short_half = horizontal ? half_size.y : half_size.x;
+        float s = clamp(abs(along) / max(long_half, 0.001), 0.0, 1.0);
+        float lens = sqrt(1.0 - s * s);
+        float k = mix(1.0, lens, clamp(rubix_taper, 0.0, 1.0));
+        d = abs(across) - short_half * k;
+        fade = clamp(lens * 4.0, 0.0, 1.0);
+    }
     float a = rubix_soft > 0.0
         ? 1.0 - smoothstep(-rubix_soft, rubix_soft, d)
         : clamp(0.5 - d, 0.0, 1.0);
     if (rubix_stroke > 0.0) {
         a *= 1.0 - clamp(0.5 - (d + rubix_stroke), 0.0, 1.0);
     }
+    a *= fade;
     gl_FragColor = vec4(rubix_color.rgb * rubix_color.a * a, rubix_color.a * a) * alpha;
 }
 "#;
@@ -105,6 +120,7 @@ struct ShapeInputs {
     radii: (f32, f32, f32, f32),
     soft: f32,
     stroke: f32,
+    taper: f32,
 }
 
 thread_local! {
@@ -190,6 +206,7 @@ fn shape_program(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
                         UniformName::new("rubix_radii", UniformType::_4f),
                         UniformName::new("rubix_soft", UniformType::_1f),
                         UniformName::new("rubix_stroke", UniformType::_1f),
+                        UniformName::new("rubix_taper", UniformType::_1f),
                     ],
                 ) {
                     Ok(program) => Some(program),
@@ -207,10 +224,10 @@ fn shape_program(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
 /// The element's area is the rect grown to whole pixels (plus the glow's reach);
 /// the exact rect goes to the shader so a tween moves smoothly between pixels.
 fn shape_inputs(visual: &Visual, color: Color32F, scale: f64) -> Option<ShapeInputs> {
-    let (radii, soft, stroke) = match &visual.kind {
-        ItemKind::Shape { radii, .. } => (*radii, 0.0, 0.0),
-        ItemKind::Glow { radii, softness, .. } => (*radii, softness.max(0.0), 0.0),
-        ItemKind::Outline { radii, width, .. } => (*radii, 0.0, width.max(0.0)),
+    let (radii, soft, stroke, taper) = match &visual.kind {
+        ItemKind::Shape { radii, .. } => (*radii, 0.0, 0.0, 0.0),
+        ItemKind::Glow { radii, softness, taper, .. } => (*radii, softness.max(0.0), 0.0, *taper),
+        ItemKind::Outline { radii, width, .. } => (*radii, 0.0, width.max(0.0), 0.0),
         _ => return None,
     };
     let r = visual.rect;
@@ -231,6 +248,7 @@ fn shape_inputs(visual: &Visual, color: Color32F, scale: f64) -> Option<ShapeInp
         radii: (radii[0] * s, radii[1] * s, radii[2] * s, radii[3] * s),
         soft: soft * s,
         stroke: stroke * s,
+        taper,
     })
 }
 
@@ -293,6 +311,7 @@ where
                                 Uniform::new("rubix_radii", inputs.radii),
                                 Uniform::new("rubix_soft", inputs.soft),
                                 Uniform::new("rubix_stroke", inputs.stroke),
+                                Uniform::new("rubix_taper", inputs.taper),
                             ],
                             Kind::Unspecified,
                         );
@@ -635,7 +654,7 @@ mod tests {
         use crate::bar_scene::LocalRect;
         let v = Visual {
             rect: LocalRect::new(10.0, 10.0, 4.0, 4.0),
-            kind: ItemKind::Glow { radii: [0.0; 4], color: [1.0; 4], softness: 6.0, nits: None },
+            kind: ItemKind::Glow { radii: [0.0; 4], color: [1.0; 4], softness: 6.0, taper: 0.0, nits: None },
             alpha: 1.0,
         };
         let i = shape_inputs(&v, Color32F::new(1.0, 1.0, 1.0, 1.0), 1.0).expect("drawn");

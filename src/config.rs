@@ -405,6 +405,9 @@ pub struct BarOutputConfig {
     pub edge_glow: bool,
     /// HDR luminance of those glows; `None` keeps the bar's white.
     pub edge_glow_nits: Option<f32>,
+    /// Fraction of its span (the screen side, or a column's width) each glow
+    /// tapers over, centered on the span.
+    pub edge_glow_length: f32,
 }
 
 impl BarOutputConfig {
@@ -1034,6 +1037,7 @@ struct RawBarSettings {
     pill_padding: Option<f32>,
     edge_glow: Option<bool>,
     edge_glow_nits: Option<f32>,
+    edge_glow_length: Option<f32>,
 }
 
 impl RawBarSettings {
@@ -1071,6 +1075,7 @@ impl RawBarSettings {
             pill_padding: over.pill_padding.or(self.pill_padding),
             edge_glow: over.edge_glow.or(self.edge_glow),
             edge_glow_nits: over.edge_glow_nits.or(self.edge_glow_nits),
+            edge_glow_length: over.edge_glow_length.or(self.edge_glow_length),
         }
     }
 }
@@ -1129,6 +1134,7 @@ struct RawBar {
     pill_padding: Option<f32>,
     edge_glow: Option<bool>,
     edge_glow_nits: Option<f32>,
+    edge_glow_length: Option<f32>,
     clock: Option<RawBarClock>,
     cpu: Option<RawBarCpu>,
     memory: Option<RawBarMemory>,
@@ -1175,6 +1181,7 @@ impl RawBar {
             pill_padding: self.pill_padding.clone(),
             edge_glow: self.edge_glow.clone(),
             edge_glow_nits: self.edge_glow_nits.clone(),
+            edge_glow_length: self.edge_glow_length.clone(),
         }
     }
 }
@@ -2402,6 +2409,7 @@ fn resolve_bar_settings(raw: &RawBarSettings, scope: &str) -> BarOutputConfig {
         style: resolve_bar_style(raw, scope),
         edge_glow: raw.edge_glow.unwrap_or(true),
         edge_glow_nits: resolve_luminance(Some(raw.edge_glow_nits.unwrap_or(500.0))),
+        edge_glow_length: raw.edge_glow_length.unwrap_or(0.75).clamp(0.05, 1.0),
     }
 }
 

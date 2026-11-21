@@ -104,7 +104,9 @@ pub(crate) enum ItemKind {
     /// of the rect's edge, so it lights up to `softness` px outside `rect`.
     /// Drawn and tweened already; the first user is phase 3's edge signals.
     #[allow(dead_code)]
-    Glow { radii: [f32; 4], color: Rgba, softness: f32, nits: Option<f32> },
+    /// `taper` > 0 turns the rect into a lens: full thickness at the center of
+    /// its long axis, shrinking smoothly to nothing at both ends.
+    Glow { radii: [f32; 4], color: Rgba, softness: f32, taper: f32, nits: Option<f32> },
     /// A hollow rounded rect: only the ring `width` px thick inside `rect`.
     Outline { radii: [f32; 4], color: Rgba, width: f32, nits: Option<f32> },
     Text { text: String, font: FontStyle, color: Rgba },
@@ -146,12 +148,13 @@ impl ItemKind {
                 ItemKind::Shape { radii: rb, color: cb, nits: nb },
             ) => ItemKind::Shape { radii: radii(*ra, *rb), color: color(*ca, *cb), nits: nits(*na, *nb) },
             (
-                ItemKind::Glow { radii: ra, color: ca, softness: sa, nits: na },
-                ItemKind::Glow { radii: rb, color: cb, softness: sb, nits: nb },
+                ItemKind::Glow { radii: ra, color: ca, softness: sa, taper: ta, nits: na },
+                ItemKind::Glow { radii: rb, color: cb, softness: sb, taper: tb, nits: nb },
             ) => ItemKind::Glow {
                 radii: radii(*ra, *rb),
                 color: color(*ca, *cb),
                 softness: sa + (sb - sa) * e,
+                taper: ta + (tb - ta) * e,
                 nits: nits(*na, *nb),
             },
             (
