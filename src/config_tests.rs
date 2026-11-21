@@ -1583,3 +1583,35 @@
         assert_eq!((unlocked.r(), unlocked.g(), unlocked.b()), (themed.r(), themed.g(), themed.b()));
         assert_eq!(unlocked.a(), deco.active.color.a());
     }
+
+    #[test]
+    fn indicators_default_when_section_absent() {
+        let text = r#"
+            [layout]
+            visible_columns = 3
+            [keybinds]
+        "#;
+        let raw: RawConfig = toml::from_str(text).expect("parses without [indicators]");
+        let cfg = Config::resolve(raw);
+        assert!(cfg.indicators.enabled);
+        assert_eq!(cfg.indicators.width, 2);
+        assert_eq!(cfg.indicators.color, Color32F::new(1.0, 1.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn indicators_custom_values_parse() {
+        let text = r##"
+            [layout]
+            visible_columns = 3
+            [keybinds]
+            [indicators]
+            enabled = false
+            width = 4
+            color = "#ff0000"
+        "##;
+        let raw: RawConfig = toml::from_str(text).expect("parses [indicators]");
+        let cfg = Config::resolve(raw);
+        assert!(!cfg.indicators.enabled);
+        assert_eq!(cfg.indicators.width, 4);
+        assert_eq!(cfg.indicators.color, Color32F::new(1.0, 0.0, 0.0, 1.0));
+    }

@@ -194,6 +194,17 @@ pub struct Config {
 
     /// Compositor-drawn status bar. Off by default -- see `BarConfig::enabled`.
     pub bar: BarConfig,
+    /// Offscreen-content lines drawn in the outer gap. On by default.
+    pub indicators: IndicatorsConfig,
+}
+
+/// Resolved `[indicators]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IndicatorsConfig {
+    pub enabled: bool,
+    /// Line thickness in logical pixels.
+    pub width: u32,
+    pub color: Color32F,
 }
 
 /// Which screen edge the bar occupies.
@@ -551,6 +562,40 @@ struct RawConfig {
     // what the user sees until they opt in.
     #[serde(default)]
     bar: RawBar,
+    #[serde(default)]
+    indicators: RawIndicators,
+}
+
+#[derive(Deserialize)]
+struct RawIndicators {
+    #[serde(default = "default_indicators_enabled")]
+    enabled: bool,
+    #[serde(default = "default_indicators_width")]
+    width: u32,
+    #[serde(default = "default_indicators_color")]
+    color: String,
+}
+
+impl Default for RawIndicators {
+    fn default() -> Self {
+        RawIndicators {
+            enabled: default_indicators_enabled(),
+            width: default_indicators_width(),
+            color: default_indicators_color(),
+        }
+    }
+}
+
+fn default_indicators_enabled() -> bool {
+    true
+}
+
+fn default_indicators_width() -> u32 {
+    2
+}
+
+fn default_indicators_color() -> String {
+    "#ffffff".to_string()
 }
 
 #[derive(Deserialize, Default)]
@@ -828,6 +873,11 @@ impl Config {
                 height: raw.bar.height.max(1),
                 font_size: raw.bar.font_size.max(1.0),
                 label: raw.bar.label,
+            },
+            indicators: IndicatorsConfig {
+                enabled: raw.indicators.enabled,
+                width: raw.indicators.width,
+                color: resolve_indicator_color(&raw.indicators.color),
             },
         }
     }
@@ -1698,6 +1748,13 @@ fn resolve_effect_depth(v: f32) -> f32 {
 
 fn resolve_effect_fps(v: u32) -> u32 {
     v.clamp(1, 240)
+}
+
+fn resolve_indicator_color(text: &str) -> Color32F {
+    parse_color(text).unwrap_or_else(|| {
+        note_config_problem(format!("unparseable indicators color {text:?}; falling back to white"));
+        Color32F::new(1.0, 1.0, 1.0, 1.0)
+    })
 }
 
 fn resolve_color(text: &str, fallback: Color32F) -> Color32F {

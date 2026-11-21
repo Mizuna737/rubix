@@ -1,0 +1,12 @@
+# Thin lines in the outer gap that say content exists offscreen: above or
+# below a column (other rows in the same column) and at the left or right
+# screen edge (columns that don't fit on screen on that side).
+
+[indicators]
+enabled = true
+
+# Line thickness in logical pixels.
+width = 2
+
+# Line color, "#rgb", "#rrggbb" or "#rrggbbaa".
+color = "#ffffff"

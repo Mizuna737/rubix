@@ -161,6 +161,25 @@ impl FeedbackPulse {
     }
 }
 
+/// One indicator-line tween: the shared `Tween` plus the line's size, which a
+/// position-only tween does not carry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LineTween {
+    tween: Tween,
+    size: (u32, u32),
+}
+
+/// A column line to draw this frame, produced by `step_animations`. `ghost` is
+/// the wrapped copy leaving the near edge.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LineDraw {
+    pub monitor: u32,
+    pub key: crate::indicators::IndicatorKey,
+    pub pos: Pos,
+    pub size: (u32, u32),
+    pub ghost: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tween {
     kind: TweenKind,
@@ -334,6 +353,25 @@ pub struct RubixState {
     /// `&mut` for one cache insert. Single-threaded: the compositor's event
     /// loop is the only borrower, and the only borrow site is the bar.
     pub(crate) text: std::cell::RefCell<crate::text::TextRenderer>,
+
+    /// Persistent per-output line buffers for the offscreen indicators. Reused
+    /// by index so element ids stay stable and damage tracking only sees real
+    /// changes. `RefCell` for the same reason as `text`: compose takes `&self`.
+    pub(crate) indicator_buffers: std::cell::RefCell<
+        HashMap<
+            String,
+            HashMap<(crate::indicators::IndicatorKey, bool), smithay::backend::renderer::element::solid::SolidColorBuffer>,
+        >,
+    >,
+    /// Top/Bottom indicator lines as last laid out, per monitor id, keyed by
+    /// `IndicatorKey::line_code`. The "current" side when a Rotate plans line tweens.
+    line_laid: HashMap<u32, HashMap<u32, Rect>>,
+    /// In-flight line tweens keyed by (monitor id, line code). Separate from
+    /// window `animations`: line codes are not window ids.
+    line_tweens: HashMap<(u32, u32), LineTween>,
+    /// Lines to draw this frame while `line_tweens` is non-empty; rebuilt by
+    /// `step_animations`.
+    pub(crate) line_draw: Vec<LineDraw>,
 
     // wlr-foreign-toplevel-management: bound managers plus what each window's
     // handles were last told, so `foreign_toplevel::refresh` can send deltas.
@@ -714,6 +752,10 @@ impl RubixState {
             theme: None,
             theme_border_colors: None,
             text: std::cell::RefCell::new(crate::text::TextRenderer::new()),
+            indicator_buffers: std::cell::RefCell::new(HashMap::new()),
+            line_laid: HashMap::new(),
+            line_tweens: HashMap::new(),
+            line_draw: Vec::new(),
             wallpaper_timer: None,
             config_reload_timer: None,
             foreign_toplevel: Default::default(),
@@ -1556,6 +1598,7 @@ impl RubixState {
         // needs no re-layout -- the next frame simply draws a different ring.
         // Covers colors, rules and per-rule luminance in one go.
         self.config.decoration = new.decoration;
+        self.config.indicators = new.indicators;
         self.config.focus_follows_mouse = new.focus_follows_mouse;
         self.config.mouse_follows_focus = new.mouse_follows_focus;
         // Swapped before the report below, so an edit that changes the sink is
@@ -1837,6 +1880,10 @@ impl RubixState {
     /// still owned in `self.windows` mapped at their final rect; unmapping only
     /// for Leave tweens (windows that fell out of the visible set).
     fn settle_tweens(&mut self) {
+        // Lines settle like windows: straight to their final spot, which is what
+        // `line_laid` already holds.
+        self.line_tweens.clear();
+        self.line_draw.clear();
         let done: Vec<u32> = self.animations.keys().copied().collect();
         for id in done {
             if let Some(tween) = self.animations.remove(&id) {
@@ -1906,7 +1953,8 @@ impl RubixState {
         self.active_ghosts.clear();
         self.active_scales.clear();
         let pulse_live = self.step_feedback_pulse(Instant::now());
-        if self.animations.is_empty() { return pulse_live; }
+        let lines_live = self.step_line_tweens();
+        if self.animations.is_empty() { return pulse_live || lines_live; }
         let duration_secs = self.config.animation_duration.as_secs_f32();
         let now = Instant::now();
         let mut done: Vec<u32> = Vec::new();
@@ -1947,7 +1995,63 @@ impl RubixState {
                 }
             }
         }
-        !self.animations.is_empty() || pulse_live
+        !self.animations.is_empty() || pulse_live || lines_live
+    }
+
+    /// Rebuild `line_draw` for this frame and drop finished line tweens. True
+    /// while any is live.
+    fn step_line_tweens(&mut self) -> bool {
+        self.line_draw.clear();
+        if self.line_tweens.is_empty() { return false; }
+        let duration_secs = self.config.animation_duration.as_secs_f32();
+        let now = Instant::now();
+        let mut done: Vec<(u32, u32)> = Vec::new();
+        let mut draw: Vec<LineDraw> = Vec::new();
+        for (&(monitor, code), lt) in self.line_tweens.iter() {
+            let t = (now - lt.tween.start).as_secs_f32() / duration_secs;
+            let e = Self::ease(t);
+            let key = crate::indicators::IndicatorKey::from_line_code(code);
+            draw.push(LineDraw { monitor, key, pos: Self::lerp_pos(lt.tween.from, lt.tween.to, e), size: lt.size, ghost: false });
+            if let Some(g) = lt.tween.ghost {
+                draw.push(LineDraw { monitor, key, pos: Self::lerp_pos(g.from, g.to, e), size: lt.size, ghost: true });
+            }
+            if t >= 1.0 { done.push((monitor, code)); }
+        }
+        for k in done {
+            self.line_tweens.remove(&k);
+        }
+        // Finished tweens fall back to the static rect, which is exactly their
+        // end position; only still-live ones keep a drawn entry.
+        if self.line_tweens.is_empty() {
+            draw.clear();
+        }
+        self.line_draw = draw;
+        !self.line_tweens.is_empty()
+    }
+
+    /// Plan line tweens for a Rotate on `monitor_id`. PURE over its inputs:
+    /// `old` is what was laid out before, `new` what the layout now says. Reuses
+    /// `plan_transition`, so lines wrap, enter and leave exactly like windows.
+    fn plan_line_tweens(
+        old: &HashMap<u32, Rect>,
+        new: &HashMap<u32, Rect>,
+        transition: Transition,
+        bounds: Rect,
+        now: Instant,
+    ) -> HashMap<u32, LineTween> {
+        if !matches!(transition, Transition::Rotate { .. }) {
+            return HashMap::new();
+        }
+        let current: HashMap<u32, Pos> = old.iter().map(|(c, r)| (*c, Pos { x: r.x as i32, y: r.y as i32 })).collect();
+        let mut targets: Vec<(u32, Rect)> = new.iter().map(|(c, r)| (*c, *r)).collect();
+        targets.sort_by_key(|(c, _)| *c);
+        Self::plan_transition(&current, &targets, transition, bounds, now)
+            .into_iter()
+            .map(|(code, tween)| {
+                let r = new.get(&code).or_else(|| old.get(&code)).copied().unwrap_or(Rect { x: 0, y: 0, width: 1, height: 1 });
+                (code, LineTween { tween, size: (r.width, r.height) })
+            })
+            .collect()
     }
 
     /// Drops the pulse once expired; true while it is still live.
@@ -2587,11 +2691,24 @@ impl RubixState {
 
     pub fn apply_layout(&mut self) {
         let mut targets: Vec<(u32, Rect)> = Vec::new();
+        let mut new_lines: HashMap<u32, HashMap<u32, Rect>> = HashMap::new();
         for monitor in &self.workspace.monitors {
             if let Some(bounds) = self.output_bounds_for(monitor.id) {
                 targets.extend(monitor.compute_layout(bounds, self.config.outer_gap, self.config.inner_gap));
+                let lines = crate::indicators::indicator_rects(
+                    monitor,
+                    monitor.band(),
+                    bounds,
+                    self.config.outer_gap,
+                    self.config.indicators.width,
+                );
+                new_lines.insert(
+                    monitor.id,
+                    lines.into_iter().filter_map(|(k, r)| k.line_code().map(|c| (c, r))).collect(),
+                );
             }
         }
+        let old_lines = std::mem::replace(&mut self.line_laid, new_lines.clone());
 
         // Maximize: keep the grid slot, take a bigger rect. Only applies while
         // the window is actually on screen -- a maximized window scrolled out of
@@ -2763,6 +2880,7 @@ impl RubixState {
                     self.settle_tweens();
                     return;
                 };
+                let active_monitor_id = self.workspace.active_monitor().map(|m| m.id);
 
                 // 1. Settle in-flight tweens first so Space is a clean baseline.
                 self.settle_tweens();
@@ -2840,6 +2958,19 @@ impl RubixState {
                     }
                 }
                 self.animations = plan;
+
+                // Column lines of the active monitor ride the same transition.
+                if let Some(mid) = active_monitor_id {
+                    let empty = HashMap::new();
+                    let line_plan = Self::plan_line_tweens(
+                        old_lines.get(&mid).unwrap_or(&empty),
+                        new_lines.get(&mid).unwrap_or(&empty),
+                        transition,
+                        bounds,
+                        Instant::now(),
+                    );
+                    self.line_tweens = line_plan.into_iter().map(|(c, lt)| ((mid, c), lt)).collect();
+                }
             }
         }
 

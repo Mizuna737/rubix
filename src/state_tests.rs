@@ -1228,3 +1228,59 @@ fn migration_falls_back_to_any_remaining_output_when_primary_is_gone() {
 fn migration_has_no_target_when_nothing_remains() {
     assert_eq!(crate::state::select_migration_target(Some("DP-3"), &[]), None);
 }
+
+// ---- plan_line_tweens ----
+
+fn line_map(entries: &[(u32, i32)]) -> HashMap<u32, Rect> {
+    entries.iter().map(|(c, x)| (*c, make_rect(*x as u32, 5, 900, 2))).collect()
+}
+
+fn plan_lines(
+    old: &HashMap<u32, Rect>,
+    new: &HashMap<u32, Rect>,
+    transition: crate::state::Transition,
+) -> HashMap<u32, crate::state::LineTween> {
+    RubixState::plan_line_tweens(old, new, transition, make_rect(0, 0, 1920, 1080), Instant::now())
+}
+
+#[test]
+fn line_rotate_right_wraps_one_and_slides_other() {
+    // Two columns swap: code 2 at left goes right (slides), code 4 at right wraps to left.
+    let old = line_map(&[(2, 10), (4, 970)]);
+    let new = line_map(&[(2, 970), (4, 10)]);
+    let t = plan_lines(&old, &new, crate::state::Transition::Rotate { right: true });
+    assert_eq!(t.len(), 2);
+    let slide = t[&2].tween;
+    assert!(slide.ghost.is_none());
+    assert_eq!(slide.from, pos(10, 5));
+    assert_eq!(slide.to, pos(970, 5));
+    let wrap = t[&4].tween;
+    assert!(wrap.ghost.is_some());
+    assert_eq!(wrap.to, pos(10, 5));
+    assert_eq!(t[&4].size, (900, 2));
+}
+
+#[test]
+fn line_new_key_enters_from_trailing_side() {
+    let old = line_map(&[]);
+    let new = line_map(&[(2, 500)]);
+    let t = plan_lines(&old, &new, crate::state::Transition::Rotate { right: true });
+    assert_eq!(t[&2].tween.kind, crate::state::TweenKind::Enter);
+    assert_eq!(t[&2].tween.from, pos(500 - 1920, 5));
+}
+
+#[test]
+fn line_gone_key_leaves() {
+    let old = line_map(&[(2, 500)]);
+    let t = plan_lines(&old, &line_map(&[]), crate::state::Transition::Rotate { right: true });
+    assert_eq!(t[&2].tween.kind, crate::state::TweenKind::Leave);
+    assert_eq!(t[&2].tween.to, pos(500 + 1920, 5));
+}
+
+#[test]
+fn line_scroll_and_reveal_plan_nothing() {
+    let old = line_map(&[(2, 10)]);
+    let new = line_map(&[(2, 20), (4, 30)]);
+    assert!(plan_lines(&old, &new, crate::state::Transition::Scroll { down: true }).is_empty());
+    assert!(plan_lines(&old, &new, crate::state::Transition::Reveal).is_empty());
+}

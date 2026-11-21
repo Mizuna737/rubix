@@ -345,6 +345,16 @@ where
         WrapMode::Sdr { .. } => pulse_elements,
     };
 
+    // Offscreen indicators: lines in the outer gap, just above the windows.
+    let indicator_elements = indicator_elements::<R>(state, output, &opts);
+    let indicator_elements: Vec<RubixRenderElement<R>> = match opts.wrap {
+        WrapMode::HdrComposite { round, .. } => indicator_elements
+            .into_iter()
+            .map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, state.sdr_white_nits))
+            .collect(),
+        WrapMode::Sdr { .. } => indicator_elements,
+    };
+
     // Cursor prepended -- front of the Vec is topmost, and it must draw above
     // everything else, including overlay layers. The DnD icon goes directly
     // after it (under the cursor, above everything else) and is never merged
@@ -358,6 +368,7 @@ where
     elements.extend(bar);
     elements.extend(tweens);
     elements.extend(tween_backdrops);
+    elements.extend(indicator_elements);
     elements.extend(space_elements);
     // Per-window backdrop quads (see src/wallpaper.rs). Deliberately below
     // every window rather than interleaved per-window: the quad is opaque
@@ -392,6 +403,84 @@ where
         elements.push(wallpaper);
     }
     elements
+}
+
+fn indicator_elements<R>(
+    state: &RubixState,
+    output: &smithay::output::Output,
+    opts: &ComposeOptions<'_>,
+) -> Vec<RubixRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem + GlesAccess,
+    R::TextureId: Texture + Clone + Send + 'static,
+{
+    use crate::indicators::IndicatorKey;
+    use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
+    use smithay::backend::renderer::element::Kind;
+    use smithay::backend::renderer::Color32F;
+    use smithay::utils::{Physical, Point};
+
+    let cfg = &state.config.indicators;
+    // A maximized window hides the grid entirely.
+    if !cfg.enabled || opts.suppress_chrome || state.maximized.window().is_some() {
+        return Vec::new();
+    }
+    let Some(monitor_id) = output.user_data().get::<crate::state::MonitorId>().map(|m| m.0) else {
+        return Vec::new();
+    };
+    let (Some(monitor), Some(bounds), Some(geo)) = (
+        state.workspace.monitor(monitor_id),
+        state.output_bounds_for(monitor_id),
+        state.space.output_geometry(output),
+    ) else {
+        return Vec::new();
+    };
+
+    let rects = crate::indicators::indicator_rects(monitor, monitor.band(), bounds, state.config.outer_gap, cfg.width);
+    // (key, ghost, x, y, w, h) in logical coordinates; possibly off-screen.
+    let mut lines: Vec<(IndicatorKey, bool, i32, i32, u32, u32)> = Vec::new();
+    let tweened: Vec<&crate::state::LineDraw> =
+        state.line_draw.iter().filter(|d| d.monitor == monitor_id).collect();
+    for (key, r) in &rects {
+        let is_column_line = matches!(key, IndicatorKey::Top(_) | IndicatorKey::Bottom(_));
+        if is_column_line && !tweened.is_empty() {
+            continue;
+        }
+        lines.push((*key, false, r.x as i32, r.y as i32, r.width, r.height));
+    }
+    for d in &tweened {
+        lines.push((d.key, d.ghost, d.pos.x, d.pos.y, d.size.0, d.size.1));
+    }
+
+    let c = cfg.color;
+    let color = Color32F::new(c.r() * c.a(), c.g() * c.a(), c.b() * c.a(), c.a());
+
+    let mut all = state.indicator_buffers.borrow_mut();
+    let buffers = all.entry(output.name()).or_default();
+    // Prune buffers for lines no longer drawn; they are recreated on demand.
+    buffers.retain(|k, _| lines.iter().any(|l| (l.0, l.1) == *k));
+    let mut out = Vec::with_capacity(lines.len());
+    for (key, ghost, lx, ly, lw, lh) in lines {
+        let x0 = ((lx as f64 - geo.loc.x as f64) * opts.scale).round() as i32;
+        let y0 = ((ly as f64 - geo.loc.y as f64) * opts.scale).round() as i32;
+        let x1 = ((lx as f64 + lw as f64 - geo.loc.x as f64) * opts.scale).round() as i32;
+        let y1 = ((ly as f64 + lh as f64 - geo.loc.y as f64) * opts.scale).round() as i32;
+        let (w, h) = ((x1 - x0).max(1), (y1 - y0).max(1));
+        // Sized in physical pixels and drawn at scale 1.0 so the geometry is
+        // exactly what was rounded above.
+        let buffer = buffers
+            .entry((key, ghost))
+            .and_modify(|b| b.update((w, h), color))
+            .or_insert_with(|| SolidColorBuffer::new((w, h), color));
+        out.push(RubixRenderElement::Solid(SolidColorRenderElement::from_buffer(
+            buffer,
+            Point::<i32, Physical>::from((x0, y0)),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        )));
+    }
+    out
 }
 
 const PULSE_BANDS: i32 = 12;
