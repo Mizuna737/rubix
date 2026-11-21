@@ -145,7 +145,7 @@ where
         use smithay::wayland::shell::wlr_layer::Layer;
         let map = layer_map_for_output(output);
         for layer in map.layers() {
-            let Some(geo) = map.layer_geometry(layer) else { continue };
+            let Some(geo) = crate::bar::layer_geometry(state, output, &map, layer) else { continue };
             let loc = geo.loc.to_physical_precise_round(opts.scale);
             let elems = layer.render_elements::<WaylandSurfaceRenderElement<R>>(
                 renderer,
@@ -231,10 +231,11 @@ where
     // pixel shader in the destination's color space), so the wrap below is
     // a no-op for them.
     bar = match opts.wrap {
-        WrapMode::HdrComposite { round, .. } => bar
-            .into_iter()
-            .map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, state.sdr_white_nits))
-            .collect(),
+        WrapMode::HdrComposite { round, .. } => {
+            // Text decodes at the theme's fixed white, not the live SDR brightness.
+            let bar_white = state.config.theme.sdr_white_nits;
+            bar.into_iter().map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, bar_white)).collect()
+        }
         WrapMode::Sdr { .. } => bar,
     };
 

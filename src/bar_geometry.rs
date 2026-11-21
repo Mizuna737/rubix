@@ -32,6 +32,55 @@ pub(crate) struct CapEdges {
     pub right: BarEdge,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EdgeSide {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl EdgeSide {
+    pub(crate) const ALL: [EdgeSide; 4] = [EdgeSide::Top, EdgeSide::Bottom, EdgeSide::Left, EdgeSide::Right];
+
+    pub(crate) fn orientation(self) -> crate::bar_layout::Orientation {
+        match self {
+            EdgeSide::Top | EdgeSide::Bottom => crate::bar_layout::Orientation::Horizontal,
+            EdgeSide::Left | EdgeSide::Right => crate::bar_layout::Orientation::Vertical,
+        }
+    }
+}
+
+impl CapEdges {
+    pub(crate) fn get(&self, side: EdgeSide) -> &BarEdge {
+        match side {
+            EdgeSide::Top => &self.top,
+            EdgeSide::Bottom => &self.bottom,
+            EdgeSide::Left => &self.left,
+            EdgeSide::Right => &self.right,
+        }
+    }
+}
+
+/// Output-local rect a `Full` edge's modules lay out in: the edge's own band,
+/// minus the bands of perpendicular `Full` edges so nothing sits in a shared
+/// corner. Top and bottom own their whole width up to those side bands; left
+/// and right fit between top and bottom. `None` for an edge that is not `Full`.
+pub(crate) fn edge_rect(side: EdgeSide, width: i32, height: i32, edges: &CapEdges) -> Option<Rectangle<i32, Logical>> {
+    if edges.get(side).mode != BarEdgeMode::Full {
+        return None;
+    }
+    let ins = reserved_insets(edges);
+    let (l, r, t, b) = (ins.left as i32, ins.right as i32, ins.top as i32, ins.bottom as i32);
+    let rect = match side {
+        EdgeSide::Top => rect(l, 0, width - l - r, t),
+        EdgeSide::Bottom => rect(l, height - b, width - l - r, b),
+        EdgeSide::Left => rect(0, t, l, height - t - b),
+        EdgeSide::Right => rect(width - r, t, r, height - t - b),
+    };
+    (rect.size.w > 0 && rect.size.h > 0).then_some(rect)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CapGeometry {
     /// Everything inside this rect is outside the cap (modulo `radii`).

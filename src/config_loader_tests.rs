@@ -191,6 +191,43 @@ fn indicators_keys_are_known() {
 }
 
 #[test]
+fn bar_module_and_style_keys_are_known() {
+    let table: toml::Table = toml::from_str(
+        r##"
+        [bar]
+        enabled = true
+        font = "Inter"
+        font_size = 13
+        padding = 4
+        spacing = 6
+        edge_padding = 10
+        text_color = "#ffffff"
+        accent = "#00ff00"
+        pill_color = "#222222"
+        pill_radius = 8
+        pill_padding = 4
+        modules = { top = { start = [], center = ["clock"], end = ["cpu"] } }
+        [bar.clock]
+        format = "%H:%M"
+        [bar.cpu]
+        interval_ms = 1000
+        format = "{usage}"
+        level_bar = false
+        [bar.memory]
+        interval_ms = 1000
+        [bar.output."DP-3".modules]
+        top = { center = [] }
+        "##,
+    )
+    .unwrap();
+    let problems = check_unknown_keys(&table, &Provenance::new());
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let typo: toml::Table = toml::from_str("[bar.cpu]\nintervall = 1\n[bar.modules]\ntop = { midle = [] }").unwrap();
+    assert_eq!(check_unknown_keys(&typo, &Provenance::new()).len(), 2);
+}
+
+#[test]
 fn a_known_key_never_gets_reported() {
     let mut table = toml::Table::new();
     let mut layout = toml::Table::new();
@@ -247,6 +284,11 @@ fn the_schema_matches_the_raw_structs() {
         ("RawIdle", IDLE_SCHEMA),
         ("RawTheme", THEME_SCHEMA),
         ("RawBar", BAR_SCHEMA),
+        ("RawBarModules", BAR_MODULES_SCHEMA),
+        ("RawBarSlots", BAR_SLOTS_SCHEMA),
+        ("RawBarClock", BAR_CLOCK_SCHEMA),
+        ("RawBarCpu", BAR_PERCENT_SCHEMA),
+        ("RawBarMemory", BAR_PERCENT_SCHEMA),
     ];
 
     let mut problems = Vec::new();

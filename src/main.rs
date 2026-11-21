@@ -3,6 +3,10 @@
 mod handlers;
 mod bar;
 mod bar_geometry;
+mod bar_layout;
+mod bar_modules;
+mod bar_runtime;
+mod bar_scene;
 
 mod color_management;
 mod compose;
@@ -27,8 +31,6 @@ mod rounding;
 mod foreign_toplevel;
 mod screencopy;
 mod state;
-// Unused until the bar's modules draw text (phase 2).
-#[allow(dead_code)]
 mod text;
 mod udev;
 mod winit;

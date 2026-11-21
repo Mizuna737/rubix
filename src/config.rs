@@ -265,6 +265,92 @@ pub struct BarMaterial {
     pub refract: bool,
 }
 
+/// Module names in one edge's three slots, in draw order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BarSlots {
+    pub start: Vec<String>,
+    pub center: Vec<String>,
+    pub end: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BarModuleLists {
+    pub top: BarSlots,
+    pub bottom: BarSlots,
+    pub left: BarSlots,
+    pub right: BarSlots,
+}
+
+impl BarModuleLists {
+    pub(crate) fn for_edge(&self, edge: crate::bar_geometry::EdgeSide) -> &BarSlots {
+        use crate::bar_geometry::EdgeSide;
+        match edge {
+            EdgeSide::Top => &self.top,
+            EdgeSide::Bottom => &self.bottom,
+            EdgeSide::Left => &self.left,
+            EdgeSide::Right => &self.right,
+        }
+    }
+}
+
+/// The optional rounded backdrop behind each module.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarPill {
+    pub color: Color32F,
+    pub radius: f32,
+    /// Logical px between a module's content and its pill's edge, along the bar.
+    pub padding: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarStyle {
+    /// `None` is the system monospace face.
+    pub font: Option<String>,
+    pub font_size: f32,
+    /// Logical px kept clear around each module (outside its pill).
+    pub padding: f32,
+    /// Logical px between modules in a slot, and between slots.
+    pub spacing: f32,
+    /// Logical px between the ends of the edge and its outermost modules.
+    pub edge_padding: f32,
+    /// `None` takes the theme's foreground.
+    pub text_color: Option<Color32F>,
+    /// `None` takes the theme's accent.
+    pub accent: Option<Color32F>,
+    pub pill: Option<BarPill>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarClockConfig {
+    pub format: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarCpuConfig {
+    pub interval_ms: u64,
+    pub format: String,
+    pub level_bar: bool,
+    pub level_bar_nits: Option<f32>,
+    pub level_bar_nits_track: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarMemoryConfig {
+    pub interval_ms: u64,
+    pub format: String,
+    pub level_bar: bool,
+    pub level_bar_nits: Option<f32>,
+    pub level_bar_nits_track: bool,
+}
+
+/// The per-module `[bar.<name>]` tables. Shared by every output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarModuleConfigs {
+    pub clock: BarClockConfig,
+    pub cpu: BarCpuConfig,
+    pub memory: BarMemoryConfig,
+}
+
 /// Everything about the cap on one output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarOutputConfig {
@@ -278,6 +364,8 @@ pub struct BarOutputConfig {
     pub material: BarMaterial,
     /// `None` takes the theme's surface color, or a built-in dark fallback.
     pub color: Option<Color32F>,
+    pub modules: BarModuleLists,
+    pub style: BarStyle,
 }
 
 impl BarOutputConfig {
@@ -301,6 +389,7 @@ pub struct BarConfig {
     pub defaults: BarOutputConfig,
     /// `[bar.output."<name>"]` entries, already layered over the defaults.
     pub outputs: HashMap<String, BarOutputConfig>,
+    pub module_configs: BarModuleConfigs,
 }
 
 impl BarConfig {
@@ -800,6 +889,47 @@ fn default_inhibit_when_fullscreen() -> bool {
     true
 }
 
+#[derive(Deserialize, Default, Clone)]
+struct RawBarSlots {
+    #[serde(default)]
+    start: Vec<String>,
+    #[serde(default)]
+    center: Vec<String>,
+    #[serde(default)]
+    end: Vec<String>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarModules {
+    top: Option<RawBarSlots>,
+    bottom: Option<RawBarSlots>,
+    left: Option<RawBarSlots>,
+    right: Option<RawBarSlots>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarClock {
+    format: Option<String>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarCpu {
+    interval_ms: Option<u64>,
+    format: Option<String>,
+    level_bar: Option<bool>,
+    level_bar_nits: Option<f32>,
+    level_bar_nits_track: Option<bool>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarMemory {
+    interval_ms: Option<u64>,
+    format: Option<String>,
+    level_bar: Option<bool>,
+    level_bar_nits: Option<f32>,
+    level_bar_nits_track: Option<bool>,
+}
+
 // Optional section: a config omitting `[bar]` parses fine, taking the
 // defaults below -- `enabled = false`, so the cap is invisible until the user
 // opts in.
@@ -826,6 +956,17 @@ struct RawBarSettings {
     backdrop_tonemap: Option<bool>,
     backdrop_blur: Option<bool>,
     refract: Option<bool>,
+    modules: Option<RawBarModules>,
+    font: Option<String>,
+    font_size: Option<f32>,
+    padding: Option<f32>,
+    spacing: Option<f32>,
+    edge_padding: Option<f32>,
+    text_color: Option<String>,
+    accent: Option<String>,
+    pill_color: Option<String>,
+    pill_radius: Option<f32>,
+    pill_padding: Option<f32>,
 }
 
 impl RawBarSettings {
@@ -850,7 +991,34 @@ impl RawBarSettings {
             backdrop_tonemap: over.backdrop_tonemap.or(self.backdrop_tonemap),
             backdrop_blur: over.backdrop_blur.or(self.backdrop_blur),
             refract: over.refract.or(self.refract),
+            modules: layer_modules(&self.modules, &over.modules),
+            font: over.font.clone().or_else(|| self.font.clone()),
+            font_size: over.font_size.or(self.font_size),
+            padding: over.padding.or(self.padding),
+            spacing: over.spacing.or(self.spacing),
+            edge_padding: over.edge_padding.or(self.edge_padding),
+            text_color: over.text_color.clone().or_else(|| self.text_color.clone()),
+            accent: over.accent.clone().or_else(|| self.accent.clone()),
+            pill_color: over.pill_color.clone().or_else(|| self.pill_color.clone()),
+            pill_radius: over.pill_radius.or(self.pill_radius),
+            pill_padding: over.pill_padding.or(self.pill_padding),
         }
+    }
+}
+
+/// Per edge, an override's slot lists replace the base's wholesale: a half
+/// merged slot list (the base's `end` under the override's `center`) would be
+/// surprising.
+fn layer_modules(base: &Option<RawBarModules>, over: &Option<RawBarModules>) -> Option<RawBarModules> {
+    match (base, over) {
+        (None, None) => None,
+        (Some(m), None) | (None, Some(m)) => Some(m.clone()),
+        (Some(b), Some(o)) => Some(RawBarModules {
+            top: o.top.clone().or_else(|| b.top.clone()),
+            bottom: o.bottom.clone().or_else(|| b.bottom.clone()),
+            left: o.left.clone().or_else(|| b.left.clone()),
+            right: o.right.clone().or_else(|| b.right.clone()),
+        }),
     }
 }
 
@@ -879,6 +1047,20 @@ struct RawBar {
     backdrop_tonemap: Option<bool>,
     backdrop_blur: Option<bool>,
     refract: Option<bool>,
+    modules: Option<RawBarModules>,
+    font: Option<String>,
+    font_size: Option<f32>,
+    padding: Option<f32>,
+    spacing: Option<f32>,
+    edge_padding: Option<f32>,
+    text_color: Option<String>,
+    accent: Option<String>,
+    pill_color: Option<String>,
+    pill_radius: Option<f32>,
+    pill_padding: Option<f32>,
+    clock: Option<RawBarClock>,
+    cpu: Option<RawBarCpu>,
+    memory: Option<RawBarMemory>,
     // Singular to match the `[bar.output."<name>"]` header, same convention as
     // `[[output]]`.
     #[serde(default)]
@@ -906,6 +1088,17 @@ impl RawBar {
             backdrop_tonemap: self.backdrop_tonemap.clone(),
             backdrop_blur: self.backdrop_blur.clone(),
             refract: self.refract.clone(),
+            modules: self.modules.clone(),
+            font: self.font.clone(),
+            font_size: self.font_size.clone(),
+            padding: self.padding.clone(),
+            spacing: self.spacing.clone(),
+            edge_padding: self.edge_padding.clone(),
+            text_color: self.text_color.clone(),
+            accent: self.accent.clone(),
+            pill_color: self.pill_color.clone(),
+            pill_radius: self.pill_radius.clone(),
+            pill_padding: self.pill_padding.clone(),
         }
     }
 }
@@ -1890,6 +2083,13 @@ fn resolve_effect_fps(v: u32) -> u32 {
     v.clamp(1, 240)
 }
 
+/// A resolved `[bar]` from the table's body (no `[bar]` header), for tests in
+/// other modules that cannot see the private raw structs.
+#[cfg(test)]
+pub(crate) fn bar_config_from_toml(body: &str) -> BarConfig {
+    resolve_bar(toml::from_str(body).expect("bar body parses"))
+}
+
 fn resolve_bar(raw: RawBar) -> BarConfig {
     let base = raw.settings();
     let defaults = resolve_bar_settings(&base, "");
@@ -1901,7 +2101,102 @@ fn resolve_bar(raw: RawBar) -> BarConfig {
             (name, resolved)
         })
         .collect();
-    BarConfig { enabled: raw.enabled, defaults, outputs }
+    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory);
+    BarConfig { enabled: raw.enabled, defaults, outputs, module_configs }
+}
+
+const DEFAULT_BAR_FONT_SIZE: f32 = 14.0;
+const DEFAULT_MODULE_INTERVAL_MS: u64 = 2000;
+
+fn resolve_bar_module_configs(
+    clock: &Option<RawBarClock>,
+    cpu: &Option<RawBarCpu>,
+    memory: &Option<RawBarMemory>,
+) -> BarModuleConfigs {
+    let interval = |ms: Option<u64>| ms.unwrap_or(DEFAULT_MODULE_INTERVAL_MS).max(100);
+    let clock = clock.clone().unwrap_or_default();
+    let cpu = cpu.clone().unwrap_or_default();
+    let memory = memory.clone().unwrap_or_default();
+    BarModuleConfigs {
+        clock: BarClockConfig {
+            format: clock.format.unwrap_or_else(|| "%A, %B %-d%o   %-I:%M %p".to_string()),
+        },
+        cpu: BarCpuConfig {
+            interval_ms: interval(cpu.interval_ms),
+            format: cpu.format.unwrap_or_else(|| "\u{2699} {usage}%".to_string()),
+            level_bar: cpu.level_bar.unwrap_or(true),
+            level_bar_nits: resolve_luminance(cpu.level_bar_nits),
+            level_bar_nits_track: cpu.level_bar_nits_track.unwrap_or(true),
+        },
+        memory: BarMemoryConfig {
+            interval_ms: interval(memory.interval_ms),
+            format: memory.format.unwrap_or_else(|| "\u{25A6} {used}G".to_string()),
+            level_bar: memory.level_bar.unwrap_or(true),
+            level_bar_nits: resolve_luminance(memory.level_bar_nits),
+            level_bar_nits_track: memory.level_bar_nits_track.unwrap_or(true),
+        },
+    }
+}
+
+fn resolve_bar_slots(raw: Option<&RawBarSlots>, default: BarSlots, edge: &str, scope: &str) -> BarSlots {
+    let Some(raw) = raw else { return default };
+    let keep = |names: &[String]| -> Vec<String> {
+        names
+            .iter()
+            .filter(|n| {
+                let known = crate::bar_modules::KNOWN_MODULES.contains(&n.as_str());
+                if !known {
+                    note_config_problem(format!("bar{scope}: unknown module {n:?} in {edge}; skipping it"));
+                }
+                known
+            })
+            .cloned()
+            .collect()
+    };
+    BarSlots { start: keep(&raw.start), center: keep(&raw.center), end: keep(&raw.end) }
+}
+
+fn resolve_bar_modules(raw: &Option<RawBarModules>, scope: &str) -> BarModuleLists {
+    let raw = raw.clone().unwrap_or_default();
+    let top_default = BarSlots {
+        start: Vec::new(),
+        center: vec!["clock".to_string()],
+        end: vec!["cpu".to_string(), "memory".to_string()],
+    };
+    BarModuleLists {
+        top: resolve_bar_slots(raw.top.as_ref(), top_default, "top", scope),
+        bottom: resolve_bar_slots(raw.bottom.as_ref(), BarSlots::default(), "bottom", scope),
+        left: resolve_bar_slots(raw.left.as_ref(), BarSlots::default(), "left", scope),
+        right: resolve_bar_slots(raw.right.as_ref(), BarSlots::default(), "right", scope),
+    }
+}
+
+fn resolve_bar_style(raw: &RawBarSettings, scope: &str) -> BarStyle {
+    let color = |name: &str, text: &Option<String>| {
+        text.as_deref().and_then(|t| {
+            let parsed = parse_color(t);
+            if parsed.is_none() {
+                note_config_problem(format!("unparseable bar {name} {t:?}{scope}; using the default"));
+            }
+            parsed
+        })
+    };
+    let non_negative = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(0.0);
+    let pill = color("pill_color", &raw.pill_color).map(|color| BarPill {
+        color,
+        radius: non_negative(raw.pill_radius, 8.0),
+        padding: non_negative(raw.pill_padding, 4.0),
+    });
+    BarStyle {
+        font: raw.font.clone().filter(|f| !f.trim().is_empty()),
+        font_size: non_negative(raw.font_size, DEFAULT_BAR_FONT_SIZE).max(1.0),
+        padding: non_negative(raw.padding, 4.0),
+        spacing: non_negative(raw.spacing, 6.0),
+        edge_padding: non_negative(raw.edge_padding, 10.0),
+        text_color: color("text_color", &raw.text_color),
+        accent: color("accent", &raw.accent),
+        pill,
+    }
 }
 
 /// `scope` only decorates warnings (empty for the defaults).
@@ -1947,6 +2242,8 @@ fn resolve_bar_settings(raw: &RawBarSettings, scope: &str) -> BarOutputConfig {
             }
             parsed
         }),
+        modules: resolve_bar_modules(&raw.modules, scope),
+        style: resolve_bar_style(raw, scope),
     }
 }
 

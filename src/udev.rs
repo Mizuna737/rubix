@@ -1636,6 +1636,13 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
         };
         schedule_render(udev, node, crtc, delay);
     }
+
+    // Bar modules (the clock) change with no client committing, and an idle
+    // output renders nothing on its own: arm a render for the earliest module
+    // deadline. `bar_wake_delay` hands one out only when none is pending.
+    if let Some(delay) = data.bar_wake_delay(&output.name()) {
+        schedule_render(udev, node, crtc, delay);
+    }
 }
 
 /// The pure scan-out step, factored out so `render` can hold disjoint borrows of

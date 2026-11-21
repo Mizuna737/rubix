@@ -387,6 +387,26 @@ const THEME_SCHEMA: &[(&str, Schema)] = &[
     ("apply_to_borders", Schema::Leaf),
 ];
 
+const BAR_SLOTS_SCHEMA: &[(&str, Schema)] =
+    &[("start", Schema::Leaf), ("center", Schema::Leaf), ("end", Schema::Leaf)];
+
+const BAR_MODULES_SCHEMA: &[(&str, Schema)] = &[
+    ("top", Schema::Table(BAR_SLOTS_SCHEMA)),
+    ("bottom", Schema::Table(BAR_SLOTS_SCHEMA)),
+    ("left", Schema::Table(BAR_SLOTS_SCHEMA)),
+    ("right", Schema::Table(BAR_SLOTS_SCHEMA)),
+];
+
+const BAR_CLOCK_SCHEMA: &[(&str, Schema)] = &[("format", Schema::Leaf)];
+const BAR_PERCENT_SCHEMA: &[(&str, Schema)] =
+    &[
+    ("interval_ms", Schema::Leaf),
+    ("format", Schema::Leaf),
+    ("level_bar", Schema::Leaf),
+    ("level_bar_nits", Schema::Leaf),
+    ("level_bar_nits_track", Schema::Leaf),
+];
+
 const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("enabled", Schema::Leaf),
     ("top", Schema::Leaf),
@@ -407,6 +427,20 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("backdrop_tonemap", Schema::Leaf),
     ("backdrop_blur", Schema::Leaf),
     ("refract", Schema::Leaf),
+    ("modules", Schema::Table(BAR_MODULES_SCHEMA)),
+    ("font", Schema::Leaf),
+    ("font_size", Schema::Leaf),
+    ("padding", Schema::Leaf),
+    ("spacing", Schema::Leaf),
+    ("edge_padding", Schema::Leaf),
+    ("text_color", Schema::Leaf),
+    ("accent", Schema::Leaf),
+    ("pill_color", Schema::Leaf),
+    ("pill_radius", Schema::Leaf),
+    ("pill_padding", Schema::Leaf),
+    ("clock", Schema::Table(BAR_CLOCK_SCHEMA)),
+    ("cpu", Schema::Table(BAR_PERCENT_SCHEMA)),
+    ("memory", Schema::Table(BAR_PERCENT_SCHEMA)),
     // Keyed by connector name, so the keys cannot be listed.
     ("output", Schema::FreeForm),
 ];

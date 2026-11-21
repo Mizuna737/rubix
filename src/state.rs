@@ -352,7 +352,6 @@ pub struct RubixState {
     /// own cache -- the alternative is widening every compose signature to
     /// `&mut` for one cache insert. Single-threaded: the compositor's event
     /// loop is the only borrower, and the only borrow site is the bar.
-    #[allow(dead_code)]
     pub(crate) text: std::cell::RefCell<crate::text::TextRenderer>,
 
     /// Persistent per-output line buffers for the offscreen indicators. Reused
@@ -373,6 +372,10 @@ pub struct RubixState {
     /// Lines to draw this frame while `line_tweens` is non-empty; rebuilt by
     /// `step_animations`.
     pub(crate) line_draw: Vec<LineDraw>,
+
+    /// Built-in bar modules and their animated draw lists, stepped alongside
+    /// the line tweens.
+    pub(crate) bar_runtime: crate::bar_runtime::BarRuntime,
 
     // wlr-foreign-toplevel-management: bound managers plus what each window's
     // handles were last told, so `foreign_toplevel::refresh` can send deltas.
@@ -756,6 +759,7 @@ impl RubixState {
             indicator_buffers: std::cell::RefCell::new(HashMap::new()),
             line_laid: HashMap::new(),
             line_tweens: HashMap::new(),
+            bar_runtime: Default::default(),
             line_draw: Vec::new(),
             wallpaper_timer: None,
             config_reload_timer: None,
@@ -1245,16 +1249,15 @@ impl RubixState {
         let local = pos - output_loc.to_f64();
 
         let hit_layer = |layer: &LayerSurface| -> Option<(WlSurface, Point<f64, Logical>)> {
-            let base = layers.layer_geometry(layer)?.loc.to_f64() + output_loc.to_f64();
+            let base = crate::bar::layer_geometry(self, output, &layers, layer)?.loc.to_f64() + output_loc.to_f64();
             layer
                 .surface_under(pos - base, WindowSurfaceType::ALL)
                 .map(|(s, p)| (s, p.to_f64() + base))
         };
 
         // Above the tiled windows.
-        if let Some(layer) = layers
-            .layer_under(WlrLayer::Overlay, local)
-            .or_else(|| layers.layer_under(WlrLayer::Top, local))
+        let layer_under = |kind: WlrLayer| crate::bar::layer_under(self, output, &layers, kind, local);
+        if let Some(layer) = layer_under(WlrLayer::Overlay).or_else(|| layer_under(WlrLayer::Top))
         {
             if let Some(hit) = hit_layer(layer) {
                 return Some(hit);
@@ -1272,9 +1275,7 @@ impl RubixState {
         }
 
         // Below the tiled windows.
-        if let Some(layer) = layers
-            .layer_under(WlrLayer::Bottom, local)
-            .or_else(|| layers.layer_under(WlrLayer::Background, local))
+        if let Some(layer) = layer_under(WlrLayer::Bottom).or_else(|| layer_under(WlrLayer::Background))
         {
             if let Some(hit) = hit_layer(layer) {
                 return Some(hit);
@@ -1946,7 +1947,7 @@ impl RubixState {
         self.active_ghosts.clear();
         self.active_scales.clear();
         let pulse_live = self.step_feedback_pulse(Instant::now());
-        let lines_live = self.step_line_tweens();
+        let lines_live = self.step_line_tweens() | self.step_bar();
         if self.animations.is_empty() { return pulse_live || lines_live; }
         let duration_secs = self.config.animation_duration.as_secs_f32();
         let now = Instant::now();
@@ -1989,6 +1990,22 @@ impl RubixState {
             }
         }
         !self.animations.is_empty() || pulse_live || lines_live
+    }
+
+    /// Tick due bar modules and advance their tweens. True while any runs.
+    fn step_bar(&mut self) -> bool {
+        // Taken out so the runtime can read the rest of the state while it mutates itself.
+        let mut runtime = std::mem::take(&mut self.bar_runtime);
+        let live = runtime.step_all(self);
+        self.bar_runtime = runtime;
+        live
+    }
+
+    /// How long until `output`'s bar modules next need a render with no client
+    /// committing, when no timer for that is already pending. The udev render
+    /// loop arms one calloop timer from this after each frame.
+    pub(crate) fn bar_wake_delay(&mut self, output: &str) -> Option<Duration> {
+        self.bar_runtime.wake_delay(output, Instant::now())
     }
 
     /// Rebuild `line_draw` for this frame and drop finished line tweens. True

@@ -1,5 +1,5 @@
 # The cap: one continuous frame the compositor draws along the screen edges.
-# Windows tile inside it. No modules yet -- this is the shape and material only.
+# Windows tile inside it. A Full edge also carries modules (clock, cpu, memory).
 #
 # Each edge is configured on its own as "None", "Corner" or "Full". Only a Full
 # edge takes screen space; Corner lips sit in the outer gap.
@@ -62,3 +62,83 @@ refract = false
 # top = "None"
 # bottom = "Full"
 # bottom_thickness = 28
+
+# ---- Modules ----
+# Each Full edge has a start, center and end slot: left/center/right on a top
+# or bottom edge, top/center/bottom on a left or right edge. The center slot
+# stays centered on the edge however wide its neighbors get. When slots run
+# out of room the side slots shrink, and a module that no longer fits loses its
+# text instead of overlapping the next one. On a left or right edge text stays
+# upright and modules switch to a compact form: the clock stacks hours over
+# minutes, cpu and memory show only the number.
+#
+# Naming an edge replaces that edge's whole list; edges not named keep the
+# defaults below (top as shown, every other edge empty). Modules on an edge that
+# is not Full are not drawn.
+modules = { top = { start = [], center = ["clock"], end = ["cpu", "memory"] } }
+
+# Per-output module lists work the same way and only replace the edges named:
+# [bar.output."HDMI-A-1".modules]
+# top = { start = [], center = [], end = ["clock"] }
+
+# Text and spacing, in logical pixels. Each can be repeated under
+# [bar.output."<name>"].
+# Font family; left out, the system monospace face.
+# font = "Inter"
+font_size = 14
+# Space kept clear around each module, outside its pill.
+padding = 4
+# Gap between modules in a slot, and between slots.
+spacing = 6
+# Gap between the ends of the edge and the outermost modules.
+edge_padding = 10
+# Text and level-bar fill colors. Left out, they follow the theme's foreground
+# and accent.
+# text_color = "#cdd6f4"
+# accent = "#89b4fa"
+
+# A rounded backdrop behind each module. It appears when pill_color is set.
+# pill_color = "#ffffff20"
+# How round the pill's corners are.
+# pill_radius = 8
+# Space between a module's content and the pill's edge along the bar.
+# pill_padding = 4
+
+# Per-module settings.
+[bar.clock]
+# strftime-style: %A %a weekday, %B %b month, %d %e day, %H %I %M %S, %p %P
+# AM/PM, %Y %y year, %m month number, %j day of year, %% a literal percent.
+# A "-" before the letter drops the zero padding (%-d, %-I). %o is the day's
+# ordinal suffix: st, nd, rd or th. The clock redraws every second when the
+# format shows seconds (%S), and every minute otherwise.
+format = "%A, %B %-d%o   %-I:%M %p"
+
+[bar.cpu]
+# How often usage is sampled, in milliseconds (at least 100).
+interval_ms = 2000
+# {usage} is the busy percentage since the last sample, as a whole number.
+format = "\u2699 {usage}%"
+# A thin bar under the text whose fill grows and shrinks with the percentage.
+level_bar = true
+# On HDR outputs, the level bar's brightness can rise above the bar's white
+# (the theme's sdr_white_nits, unaffected by the SDR brightness keys). Unset
+# keeps the bar at that white; ignored on SDR outputs.
+# level_bar_nits = 600
+# true: the bar sits at the bar's white when empty and brightens toward
+# level_bar_nits as the percentage rises, so it visibly heats up under load.
+# false: the bar is a constant level_bar_nits regardless of the percentage.
+level_bar_nits_track = true
+
+[bar.memory]
+interval_ms = 2000
+# {used} is memory in use in GiB with one decimal (total minus available);
+# {percentage} is the same as a whole-number percentage.
+format = "\u25A6 {used}G"
+level_bar = true
+# On HDR outputs, the level bar's brightness can rise above SDR white. Unset
+# keeps the bar at normal white level; ignored on SDR outputs.
+# level_bar_nits = 600
+# true: the bar sits at SDR white when empty and brightens toward
+# level_bar_nits as the percentage rises, so it visibly heats up under load.
+# false: the bar is a constant level_bar_nits regardless of the percentage.
+level_bar_nits_track = true

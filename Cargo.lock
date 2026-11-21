@@ -1987,6 +1987,7 @@ dependencies = [
  "image",
  "kmeans_colors",
  "libavif-sys",
+ "libc",
  "pipewire",
  "rand",
  "serde",

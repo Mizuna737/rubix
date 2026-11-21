@@ -11,14 +11,18 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::{Kind, RenderElement};
 use smithay::backend::renderer::gles::element::PixelShaderElement;
 use smithay::backend::renderer::gles::{GlesPixelProgram, GlesRenderer, Uniform, UniformName, UniformType};
 use smithay::backend::renderer::{Color32F, ImportAll, ImportMem, Renderer, Texture};
+use smithay::desktop::{LayerMap, LayerSurface};
 use smithay::output::Output;
-use smithay::utils::{Logical, Rectangle};
+use smithay::wayland::shell::wlr_layer::{Anchor, ExclusiveZone};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Size};
 
-use crate::bar_geometry::{cap_geometry, CapGeometry};
+use crate::bar_geometry::{cap_geometry, BarInsets, CapGeometry};
+use crate::bar_scene::{ItemKind, Rgba, Visual};
 use crate::config::BarMaterial;
 use crate::cursor::RubixRenderElement;
 use crate::decoration::BorderRingElement;
@@ -55,6 +59,49 @@ struct FillInputs {
     mask: CapMask,
 }
 
+
+const SHAPE_MAIN: &str = r#"
+varying vec2 v_coords;
+uniform vec2 size;
+uniform float alpha;
+
+#if defined(DEBUG_FLAGS)
+uniform float tint;
+#endif
+
+uniform vec4 rubix_color;
+uniform vec4 rubix_rect;
+uniform vec4 rubix_radii;
+uniform float rubix_soft;
+
+void main() {
+    vec2 p = v_coords * size;
+    vec2 center = (rubix_rect.xy + rubix_rect.zw) * 0.5;
+    vec2 half_size = (rubix_rect.zw - rubix_rect.xy) * 0.5;
+    vec2 q0 = p - center;
+    float r = q0.x < 0.0
+        ? (q0.y < 0.0 ? rubix_radii.x : rubix_radii.w)
+        : (q0.y < 0.0 ? rubix_radii.y : rubix_radii.z);
+    r = min(r, min(half_size.x, half_size.y));
+    vec2 q = abs(q0) - half_size + r;
+    float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    float a = rubix_soft > 0.0
+        ? 1.0 - smoothstep(-rubix_soft, rubix_soft, d)
+        : clamp(0.5 - d, 0.0, 1.0);
+    gl_FragColor = vec4(rubix_color.rgb * rubix_color.a * a, rubix_color.a * a) * alpha;
+}
+"#;
+
+#[derive(PartialEq, Clone, Copy)]
+struct ShapeInputs {
+    area: Rectangle<i32, Logical>,
+    color: (f32, f32, f32, f32),
+    alpha: f32,
+    rect: (f32, f32, f32, f32),
+    radii: (f32, f32, f32, f32),
+    soft: f32,
+}
+
 thread_local! {
     // One fill element per (output, piece), reused while its inputs are
     // unchanged: `PixelShaderElement::new` mints a fresh `Id`, and an id that
@@ -62,6 +109,14 @@ thread_local! {
     // as the border ring cache in decoration.rs.
     static FILL_CACHE: RefCell<HashMap<(String, usize), (FillInputs, PixelShaderElement)>> =
         RefCell::new(HashMap::new());
+
+    // Module shapes and glows, keyed by (output, module index, drawn id). Same
+    // reasoning as FILL_CACHE: an element that keeps its inputs keeps its Id, so
+    // a static bar adds no damage.
+    static SHAPE_CACHE: RefCell<HashMap<(String, usize, u64), (ShapeInputs, PixelShaderElement)>> =
+        RefCell::new(HashMap::new());
+    static SHAPE_PROGRAM: RefCell<Option<Option<GlesPixelProgram>>> = const { RefCell::new(None) };
+    static ICON_WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
     // Compiled once; a failure is remembered so it warns once, not per frame.
     static FILL_PROGRAM: RefCell<Option<Option<GlesPixelProgram>>> = const { RefCell::new(None) };
@@ -116,6 +171,237 @@ fn wants_backdrop(material: &BarMaterial) -> bool {
     material.opacity < 1.0 && (material.backdrop_tonemap || material.backdrop_blur || material.refract)
 }
 
+
+fn shape_program(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
+    SHAPE_PROGRAM.with_borrow_mut(|cache| {
+        cache
+            .get_or_insert_with(|| {
+                let source = format!("precision highp float;\n{SHAPE_MAIN}");
+                match renderer.compile_custom_pixel_shader(
+                    source,
+                    &[
+                        UniformName::new("rubix_color", UniformType::_4f),
+                        UniformName::new("rubix_rect", UniformType::_4f),
+                        UniformName::new("rubix_radii", UniformType::_4f),
+                        UniformName::new("rubix_soft", UniformType::_1f),
+                    ],
+                ) {
+                    Ok(program) => Some(program),
+                    Err(e) => {
+                        tracing::warn!("bar shape shader compile failed, module shapes are not drawn: {e:?}");
+                        None
+                    }
+                }
+            })
+            .clone()
+    })
+}
+
+/// Pixel-shader inputs for a shape or glow, or `None` when it would draw nothing.
+/// The element's area is the rect grown to whole pixels (plus the glow's reach);
+/// the exact rect goes to the shader so a tween moves smoothly between pixels.
+fn shape_inputs(visual: &Visual, color: Color32F, scale: f64) -> Option<ShapeInputs> {
+    let (radii, soft) = match &visual.kind {
+        ItemKind::Shape { radii, .. } => (*radii, 0.0),
+        ItemKind::Glow { radii, softness, .. } => (*radii, softness.max(0.0)),
+        _ => return None,
+    };
+    let r = visual.rect;
+    let alpha = visual.alpha.clamp(0.0, 1.0);
+    if r.w <= 0.0 || r.h <= 0.0 || alpha <= 0.0 || color.a() <= 0.0 {
+        return None;
+    }
+    let margin = soft.ceil() + 1.0;
+    let (x0, y0) = ((r.x - margin).floor() as i32, (r.y - margin).floor() as i32);
+    let (x1, y1) = (((r.x + r.w + margin).ceil()) as i32, ((r.y + r.h + margin).ceil()) as i32);
+    let s = scale as f32;
+    let local = |v: f32, origin: i32| (v - origin as f32) * s;
+    Some(ShapeInputs {
+        area: Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()),
+        color: (color.r(), color.g(), color.b(), color.a()),
+        alpha,
+        rect: (local(r.x, x0), local(r.y, y0), local(r.x + r.w, x0), local(r.y + r.h, y0)),
+        radii: (radii[0] * s, radii[1] * s, radii[2] * s, radii[3] * s),
+        soft: soft * s,
+    })
+}
+
+/// Colors sit at the theme's fixed white (config.theme.sdr_white_nits), never the live SDR brightness.
+/// `nits` lifts the color's peak channel from that white to that luminance on
+/// an HDR output (never below it); it is ignored on SDR.
+fn rgba_to_color(c: Rgba, nits: Option<f32>, hdr: bool, bar_white_nits: f32) -> Color32F {
+    let base = Color32F::new(c[0], c[1], c[2], c[3]);
+    if hdr {
+        let white = nits.map_or(bar_white_nits, |n| n.clamp(bar_white_nits, 10000.0));
+        crate::hdr_shaders::srgb_to_bt2020_abs10k(base, white)
+    } else {
+        base
+    }
+}
+
+/// The modules' render elements for one output, front of the Vec topmost.
+fn module_elements<R>(
+    state: &RubixState,
+    renderer: &mut R,
+    output_name: &str,
+    scale: f64,
+    hdr: bool,
+    bar_white_nits: f32,
+) -> Vec<RubixRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem + GlesAccess,
+    R::TextureId: Texture + Clone + Send + 'static,
+    RubixRenderElement<R>: RenderElement<R>,
+{
+    let mut out: Vec<RubixRenderElement<R>> = Vec::new();
+    let mut live_shapes: Vec<(usize, u64)> = Vec::new();
+    let program = shape_program(renderer.gles_renderer());
+    for (module, drawn) in state.bar_runtime.drawn(output_name) {
+        for d in drawn {
+            let v = &d.visual;
+            match &v.kind {
+                ItemKind::Shape { color, nits, .. } | ItemKind::Glow { color, nits, .. } => {
+                    let Some(program) = program.as_ref() else { continue };
+                    let dest = rgba_to_color(*color, *nits, hdr, bar_white_nits);
+                    let Some(inputs) = shape_inputs(v, dest, scale) else { continue };
+                    live_shapes.push((module, d.id));
+                    let element = SHAPE_CACHE.with_borrow_mut(|cache| {
+                        let key = (output_name.to_owned(), module, d.id);
+                        if let Some((cached, element)) = cache.get(&key) {
+                            if *cached == inputs {
+                                return element.clone();
+                            }
+                        }
+                        let element = PixelShaderElement::new(
+                            program.clone(),
+                            inputs.area,
+                            None,
+                            inputs.alpha,
+                            vec![
+                                Uniform::new("rubix_color", inputs.color),
+                                Uniform::new("rubix_rect", inputs.rect),
+                                Uniform::new("rubix_radii", inputs.radii),
+                                Uniform::new("rubix_soft", inputs.soft),
+                            ],
+                            Kind::Unspecified,
+                        );
+                        cache.insert(key, (inputs, element.clone()));
+                        element
+                    });
+                    out.push(RubixRenderElement::BorderRing(BorderRingElement::new(element)));
+                }
+                ItemKind::Text { text, font, color } => {
+                    let alpha = v.alpha.clamp(0.0, 1.0) * color[3];
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    let rgb = [color[0], color[1], color[2]].map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                    let Some(run) = state.text.borrow_mut().render(
+                        text,
+                        font.family.as_deref(),
+                        font.size * scale as f32,
+                        [rgb[0], rgb[1], rgb[2], 255],
+                    ) else {
+                        continue;
+                    };
+                    let loc = Point::<f64, Physical>::from((
+                        (v.rect.x as f64 * scale + run.ink_offset.0 as f64).round(),
+                        (v.rect.y as f64 * scale + run.ink_offset.1 as f64).round(),
+                    ));
+                    let logical = Size::<i32, Logical>::from((
+                        (run.ink_size.0 as f64 / scale).round().max(1.0) as i32,
+                        (run.ink_size.1 as f64 / scale).round().max(1.0) as i32,
+                    ));
+                    match MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        loc,
+                        &run.buffer,
+                        Some(alpha),
+                        None,
+                        Some(logical),
+                        Kind::Unspecified,
+                    ) {
+                        Ok(element) => out.push(RubixRenderElement::Memory(element)),
+                        Err(e) => tracing::warn!("bar text import failed: {e:?}"),
+                    }
+                }
+                ItemKind::Icon { .. } => {
+                    if !ICON_WARNED.replace(true) {
+                        tracing::warn!("bar icons are not drawn yet; the tray lands in a later phase");
+                    }
+                }
+            }
+        }
+    }
+    SHAPE_CACHE.with_borrow_mut(|cache| {
+        cache.retain(|(o, m, id), _| o != output_name || live_shapes.contains(&(*m, *id)));
+    });
+    out.reverse();
+    out
+}
+
+/// Where a layer surface moves to stay inside the cap's reserved band. smithay
+/// arranges layers against the whole output, with no notion of the cap, so a
+/// surface anchored to an edge the cap reserves is pushed inward by that
+/// edge's thickness, the same way tiled windows are kept clear of it.
+///
+/// A surface that asks for exclusive zone -1 ignores other surfaces' zones and
+/// stays where it asked. One anchored to both ends of an axis spans it, so it
+/// does not move along that axis.
+pub(crate) fn layer_offset(anchor: Anchor, zone: ExclusiveZone, insets: BarInsets) -> (i32, i32) {
+    if matches!(zone, ExclusiveZone::DontCare) {
+        return (0, 0);
+    }
+    let axis = |near: bool, far: bool, near_inset: u32, far_inset: u32| match (near, far) {
+        (true, false) => near_inset as i32,
+        (false, true) => -(far_inset as i32),
+        _ => 0,
+    };
+    (
+        axis(anchor.contains(Anchor::LEFT), anchor.contains(Anchor::RIGHT), insets.left, insets.right),
+        axis(anchor.contains(Anchor::TOP), anchor.contains(Anchor::BOTTOM), insets.top, insets.bottom),
+    )
+}
+
+/// Offset for `layer` on `output`, from its own anchor and zone.
+pub(crate) fn layer_shift(state: &RubixState, output: &Output, layer: &LayerSurface) -> Point<i32, Logical> {
+    let insets = state.config.bar.insets_for(&output.name());
+    if insets == BarInsets::default() {
+        return Point::default();
+    }
+    let data = layer.cached_state();
+    let (x, y) = layer_offset(data.anchor, data.exclusive_zone, insets);
+    Point::from((x, y))
+}
+
+/// `LayerMap::layer_geometry`, moved clear of the cap. Output-local.
+pub(crate) fn layer_geometry(
+    state: &RubixState,
+    output: &Output,
+    map: &LayerMap,
+    layer: &LayerSurface,
+) -> Option<Rectangle<i32, Logical>> {
+    let mut geo = map.layer_geometry(layer)?;
+    geo.loc += layer_shift(state, output, layer);
+    Some(geo)
+}
+
+/// `LayerMap::layer_under`, honoring the same shift. `point` is output-local.
+pub(crate) fn layer_under<'a>(
+    state: &RubixState,
+    output: &Output,
+    map: &'a LayerMap,
+    kind: smithay::wayland::shell::wlr_layer::Layer,
+    point: Point<f64, Logical>,
+) -> Option<&'a LayerSurface> {
+    map.layers_on(kind).rev().find(|layer| {
+        let Some(placed) = map.layer_geometry(layer) else { return false };
+        let mut bbox = layer.bbox_with_popups();
+        bbox.loc += placed.loc - layer.geometry().loc + layer_shift(state, output, layer);
+        bbox.to_f64().contains(point)
+    })
+}
+
 /// The cap's render elements for one output; empty when it is disabled, draws
 /// nothing on this output, or has no usable geometry. Front of the Vec is
 /// topmost: the color fill, then the backdrop it sits over.
@@ -157,7 +443,7 @@ where
     let material = cfg.material;
     let base = cfg.color.unwrap_or_else(|| {
         let [r, g, b] = match state.theme() {
-            Some(theme) => abs10k_to_display_srgb(theme.surface.abs10k, state.sdr_white_nits),
+            Some(theme) => abs10k_to_display_srgb(theme.surface.abs10k, state.config.theme.sdr_white_nits),
             None => FALLBACK_COLOR,
         };
         Color32F::new(r, g, b, 1.0)
@@ -166,7 +452,7 @@ where
     // border ring: linear BT.2020 at absolute nits on the HDR pass, sRGB
     // elsewhere.
     let color = if hdr {
-        crate::hdr_shaders::srgb_to_bt2020_abs10k(base, state.sdr_white_nits)
+        crate::hdr_shaders::srgb_to_bt2020_abs10k(base, state.config.theme.sdr_white_nits)
     } else {
         base
     };
@@ -177,7 +463,7 @@ where
         CapMask { hole, radii, origin: (origin.x as f32, origin.y as f32) }
     };
 
-    let mut elements: Vec<RubixRenderElement<R>> = Vec::new();
+    let mut elements: Vec<RubixRenderElement<R>> = module_elements(state, renderer, &name, scale, hdr, state.config.theme.sdr_white_nits);
 
     if material.opacity > 0.0 && color.a() > 0.0 {
         if let Some(program) = fill_program(renderer.gles_renderer()) {
@@ -275,6 +561,35 @@ mod tests {
         assert!(!wants_backdrop(&m), "no backdrop knob on means the plain wallpaper shows through");
     }
 
+    const TOP_BAR: BarInsets = BarInsets { top: 32, bottom: 0, left: 0, right: 0 };
+
+    #[test]
+    fn top_anchored_layers_move_below_the_cap() {
+        let notification = Anchor::TOP | Anchor::RIGHT;
+        assert_eq!(layer_offset(notification, ExclusiveZone::Neutral, TOP_BAR), (0, 32));
+        assert_eq!(layer_offset(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, ExclusiveZone::Exclusive(20), TOP_BAR), (0, 32));
+    }
+
+    #[test]
+    fn exclusive_zone_minus_one_ignores_the_cap() {
+        assert_eq!(layer_offset(Anchor::TOP, ExclusiveZone::DontCare, TOP_BAR), (0, 0));
+    }
+
+    #[test]
+    fn layers_on_unreserved_or_spanned_axes_stay_put() {
+        assert_eq!(layer_offset(Anchor::BOTTOM | Anchor::RIGHT, ExclusiveZone::Neutral, TOP_BAR), (0, 0));
+        assert_eq!(layer_offset(Anchor::empty(), ExclusiveZone::Neutral, TOP_BAR), (0, 0), "centered");
+        assert_eq!(layer_offset(Anchor::TOP | Anchor::BOTTOM, ExclusiveZone::Neutral, TOP_BAR), (0, 0), "spans the axis");
+    }
+
+    #[test]
+    fn layers_follow_every_reserving_edge() {
+        let all = BarInsets { top: 32, bottom: 28, left: 40, right: 50 };
+        assert_eq!(layer_offset(Anchor::BOTTOM | Anchor::LEFT, ExclusiveZone::Neutral, all), (40, -28));
+        assert_eq!(layer_offset(Anchor::RIGHT, ExclusiveZone::Exclusive(5), all), (-50, 0));
+        assert_eq!(layer_offset(Anchor::TOP | Anchor::LEFT, ExclusiveZone::Neutral, BarInsets::default()), (0, 0));
+    }
+
     #[test]
     fn physical_mask_scales_hole_and_radii() {
         let geometry = CapGeometry {
@@ -285,5 +600,50 @@ mod tests {
         let (hole, radii) = physical_mask(&geometry, 2.0);
         assert_eq!(hole, [0.0, 60.0, 2000.0, 1200.0]);
         assert_eq!(radii, [32.0, 32.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn shape_inputs_grow_the_area_to_whole_pixels_and_keep_the_exact_rect() {
+        use crate::bar_scene::LocalRect;
+        let v = Visual {
+            rect: LocalRect::new(10.5, 4.25, 20.0, 6.0),
+            kind: ItemKind::Shape { radii: [3.0; 4], color: [1.0; 4], nits: None },
+            alpha: 0.5,
+        };
+        let i = shape_inputs(&v, Color32F::new(1.0, 1.0, 1.0, 1.0), 2.0).expect("drawn");
+        assert_eq!(i.area, Rectangle::<i32, Logical>::new((9, 3).into(), (23, 9).into()));
+        assert_eq!(i.rect, (3.0, 2.5, 43.0, 14.5));
+        assert_eq!(i.radii.0, 6.0);
+        assert_eq!(i.soft, 0.0);
+        assert_eq!(i.alpha, 0.5);
+    }
+
+    #[test]
+    fn glow_reaches_its_softness_beyond_the_rect() {
+        use crate::bar_scene::LocalRect;
+        let v = Visual {
+            rect: LocalRect::new(10.0, 10.0, 4.0, 4.0),
+            kind: ItemKind::Glow { radii: [0.0; 4], color: [1.0; 4], softness: 6.0, nits: None },
+            alpha: 1.0,
+        };
+        let i = shape_inputs(&v, Color32F::new(1.0, 1.0, 1.0, 1.0), 1.0).expect("drawn");
+        assert!(i.area.loc.x <= 10 - 6 && i.area.loc.y <= 10 - 6);
+        assert!(i.area.loc.x + i.area.size.w >= 14 + 6);
+        assert_eq!(i.soft, 6.0);
+    }
+
+    #[test]
+    fn invisible_shapes_make_no_element() {
+        use crate::bar_scene::LocalRect;
+        let mut v = Visual {
+            rect: LocalRect::new(0.0, 0.0, 4.0, 4.0),
+            kind: ItemKind::Shape { radii: [0.0; 4], color: [1.0; 4], nits: None },
+            alpha: 0.0,
+        };
+        let white = Color32F::new(1.0, 1.0, 1.0, 1.0);
+        assert!(shape_inputs(&v, white, 1.0).is_none());
+        v.alpha = 1.0;
+        v.rect.w = 0.0;
+        assert!(shape_inputs(&v, white, 1.0).is_none());
     }
 }

@@ -193,3 +193,32 @@ fn apply_insets_shrinks_each_side_and_saturates() {
     let r = apply_insets(bounds, BarInsets { top: 700, bottom: 700, left: 2000, right: 2000 });
     assert_eq!((r.width, r.height), (0, 0));
 }
+
+#[test]
+fn edge_rect_is_none_unless_full() {
+    let e = edges(edge(BarEdgeMode::Full, 30), none(), edge(BarEdgeMode::Corner, 30), none());
+    assert_eq!(edge_rect(EdgeSide::Top, 1000, 600, &e), Some(rect(0, 0, 1000, 30)));
+    assert_eq!(edge_rect(EdgeSide::Left, 1000, 600, &e), None, "corner lips carry no modules");
+    assert_eq!(edge_rect(EdgeSide::Bottom, 1000, 600, &e), None);
+}
+
+#[test]
+fn edge_rects_leave_shared_corners_to_the_horizontal_edges_width() {
+    let e = edges(
+        edge(BarEdgeMode::Full, 30),
+        edge(BarEdgeMode::Full, 20),
+        edge(BarEdgeMode::Full, 40),
+        edge(BarEdgeMode::Full, 50),
+    );
+    assert_eq!(edge_rect(EdgeSide::Top, 1000, 600, &e), Some(rect(40, 0, 910, 30)));
+    assert_eq!(edge_rect(EdgeSide::Bottom, 1000, 600, &e), Some(rect(40, 580, 910, 20)));
+    assert_eq!(edge_rect(EdgeSide::Left, 1000, 600, &e), Some(rect(0, 30, 40, 550)));
+    assert_eq!(edge_rect(EdgeSide::Right, 1000, 600, &e), Some(rect(950, 30, 50, 550)));
+}
+
+#[test]
+fn edge_orientation_follows_the_side() {
+    use crate::bar_layout::Orientation::*;
+    assert_eq!([EdgeSide::Top, EdgeSide::Bottom].map(|s| s.orientation()), [Horizontal, Horizontal]);
+    assert_eq!([EdgeSide::Left, EdgeSide::Right].map(|s| s.orientation()), [Vertical, Vertical]);
+}

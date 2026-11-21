@@ -1,0 +1,572 @@
+//! Bar modules: the trait the runtime drives, the context they read, and the
+//! first three native modules (clock, cpu, memory).
+//!
+//! A module never touches the renderer. It answers four questions: how much
+//! room it wants along the bar's axis, what its scene is right now, when it
+//! next needs to be asked again, and (from phase 4) what to do with an event.
+
+use std::time::{Duration, Instant};
+
+use crate::bar_layout::Orientation;
+use crate::bar_scene::{BarScene, FontStyle, ItemKind, LocalRect, Rgba};
+use crate::config::{BarClockConfig, BarCpuConfig, BarMemoryConfig, BarModuleConfigs};
+use crate::model::grid::Monitor;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EdgeInfo {
+    pub orientation: Orientation,
+    /// Cross-axis extent of the bar, logical px.
+    pub thickness: f32,
+}
+
+/// Measures text the way the renderer will draw it.
+pub(crate) trait TextMetrics {
+    /// `(advance_width, line_height)`, logical px.
+    fn measure(&self, text: &str, font: &FontStyle) -> (f32, f32);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BarPalette {
+    pub text: Rgba,
+    pub accent: Rgba,
+    pub muted: Rgba,
+    /// The bar's fixed reference white, in nits.
+    pub white_nits: f32,
+}
+
+/// What a module may read. Read-only by construction.
+pub(crate) struct ModuleContext<'a> {
+    pub now: Instant,
+    pub wall: &'a WallTime,
+    #[allow(dead_code)] // for output-specific modules (network, volume, minimap)
+    pub output: &'a str,
+    pub palette: BarPalette,
+    pub font: &'a FontStyle,
+    #[allow(dead_code)] // the minimap reads this in phase 3
+    pub grid: Option<&'a Monitor>,
+    pub text: &'a dyn TextMetrics,
+}
+
+/// Declared for phase 4 (hit-testing); nothing sends these yet.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ModuleEvent {
+    Click { button: u32 },
+    Scroll { delta: f32 },
+    Hover { entered: bool },
+}
+
+pub(crate) trait BarModule {
+    /// Called once at creation and again whenever `next_tick` comes due:
+    /// refresh whatever the module samples.
+    fn tick(&mut self, _ctx: &ModuleContext) {}
+    /// Extent along the bar's axis, logical px.
+    fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32;
+    /// The module's scene in local coordinates (x right, y down) inside
+    /// `length` along the axis by `edge.thickness` across it.
+    fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene;
+    fn next_tick(&self, ctx: &ModuleContext) -> Option<Instant>;
+    #[allow(dead_code)] // phase 4
+    fn event(&mut self, _event: &ModuleEvent) -> bool {
+        false
+    }
+}
+
+pub(crate) const KNOWN_MODULES: &[&str] = &["clock", "cpu", "memory"];
+
+pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn BarModule>> {
+    match name {
+        "clock" => Some(Box::new(ClockModule { cfg: cfg.clock.clone() })),
+        "cpu" => Some(Box::new(CpuModule::new(cfg.cpu.clone()))),
+        "memory" => Some(Box::new(MemoryModule::new(cfg.memory.clone()))),
+        _ => None,
+    }
+}
+
+// ---- time ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LocalTime {
+    pub year: i32,
+    /// 1..=12
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    /// 0 = Sunday
+    pub weekday: u32,
+    /// 1-based
+    pub yday: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WallTime {
+    pub local: LocalTime,
+    pub nanos: u32,
+}
+
+impl WallTime {
+    pub(crate) fn now() -> Self {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = since.as_secs() as libc::time_t;
+        // SAFETY: `tm` is plain data that localtime_r fully overwrites on success.
+        let tm = unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&secs, &mut tm).is_null() {
+                return Self { local: LocalTime::default(), nanos: since.subsec_nanos() };
+            }
+            tm
+        };
+        Self {
+            local: LocalTime {
+                year: tm.tm_year + 1900,
+                month: (tm.tm_mon + 1) as u32,
+                day: tm.tm_mday as u32,
+                hour: tm.tm_hour as u32,
+                minute: tm.tm_min as u32,
+                second: tm.tm_sec.min(59) as u32,
+                weekday: tm.tm_wday as u32,
+                yday: (tm.tm_yday + 1) as u32,
+            },
+            nanos: since.subsec_nanos(),
+        }
+    }
+}
+
+const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+    "November", "December",
+];
+
+pub(crate) fn ordinal_suffix(day: u32) -> &'static str {
+    if (11..=13).contains(&(day % 100)) {
+        return "th";
+    }
+    match day % 10 {
+        1 => "st",
+        2 => "nd",
+        3 => "rd",
+        _ => "th",
+    }
+}
+
+fn hour12(hour: u32) -> u32 {
+    match hour % 12 {
+        0 => 12,
+        h => h,
+    }
+}
+
+/// strftime subset: `%A %a %B %b %d %e %H %I %M %S %p %P %Y %y %m %j %%`, with
+/// a `-` flag (`%-d`) dropping the zero padding, plus `%o` for the day's
+/// ordinal suffix (st/nd/rd/th). An unknown specifier is kept literally.
+pub(crate) fn format_clock(format: &str, t: &LocalTime) -> String {
+    let mut out = String::with_capacity(format.len() + 8);
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let mut bare = false;
+        if chars.peek() == Some(&'-') {
+            bare = true;
+            chars.next();
+        }
+        let Some(spec) = chars.next() else {
+            out.push('%');
+            break;
+        };
+        let num = |v: u32, width: usize| {
+            if bare { v.to_string() } else { format!("{v:0width$}") }
+        };
+        let weekday = WEEKDAYS[(t.weekday % 7) as usize];
+        let month = MONTHS[(t.month.clamp(1, 12) - 1) as usize];
+        match spec {
+            'A' => out.push_str(weekday),
+            'a' => out.push_str(&weekday[..3]),
+            'B' => out.push_str(month),
+            'b' => out.push_str(&month[..3]),
+            'd' => out.push_str(&num(t.day, 2)),
+            'e' => out.push_str(&if bare { t.day.to_string() } else { format!("{:>2}", t.day) }),
+            'H' => out.push_str(&num(t.hour, 2)),
+            'I' => out.push_str(&num(hour12(t.hour), 2)),
+            'M' => out.push_str(&num(t.minute, 2)),
+            'S' => out.push_str(&num(t.second, 2)),
+            'm' => out.push_str(&num(t.month, 2)),
+            'j' => out.push_str(&num(t.yday, 3)),
+            'p' => out.push_str(if t.hour < 12 { "AM" } else { "PM" }),
+            'P' => out.push_str(if t.hour < 12 { "am" } else { "pm" }),
+            'Y' => out.push_str(&t.year.to_string()),
+            'y' => out.push_str(&num(t.year.rem_euclid(100) as u32, 2)),
+            'o' => out.push_str(ordinal_suffix(t.day)),
+            '%' => out.push('%'),
+            other => {
+                out.push('%');
+                if bare {
+                    out.push('-');
+                }
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// Whether the format changes every second rather than every minute.
+pub(crate) fn shows_seconds(format: &str) -> bool {
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        match chars.next() {
+            Some('-') => {
+                if chars.next() == Some('S') {
+                    return true;
+                }
+            }
+            Some('S') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Time until the clock's text next changes. A hair past the boundary so the
+/// timer never lands just before it and shows the old second again.
+pub(crate) fn clock_delay(second: u32, nanos: u32, per_second: bool) -> Duration {
+    let into_second = Duration::from_nanos(nanos as u64);
+    let whole = if per_second { 1 } else { 60 - second.min(59) as u64 };
+    Duration::from_secs(whole).saturating_sub(into_second) + Duration::from_millis(2)
+}
+
+// ---- /proc ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CpuTimes {
+    pub idle: u64,
+    pub total: u64,
+}
+
+/// The aggregate `cpu ` line of `/proc/stat`. Idle counts iowait as idle; the
+/// guest columns are already inside user/nice, so only the first eight count.
+pub(crate) fn parse_cpu_stat(text: &str) -> Option<CpuTimes> {
+    let line = text.lines().find(|l| l.starts_with("cpu "))?;
+    let fields: Vec<u64> = line.split_whitespace().skip(1).take(8).map(|f| f.parse().ok()).collect::<Option<_>>()?;
+    if fields.len() < 4 {
+        return None;
+    }
+    let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
+    Some(CpuTimes { idle, total: fields.iter().sum() })
+}
+
+/// Percent busy between two samples; 0 when no time passed or a counter went backwards.
+pub(crate) fn cpu_usage_percent(prev: CpuTimes, cur: CpuTimes) -> f32 {
+    let (Some(total), Some(idle)) = (cur.total.checked_sub(prev.total), cur.idle.checked_sub(prev.idle)) else {
+        return 0.0;
+    };
+    if total == 0 {
+        return 0.0;
+    }
+    (total.saturating_sub(idle) as f32 / total as f32 * 100.0).clamp(0.0, 100.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MemInfo {
+    pub total_kib: u64,
+    pub available_kib: u64,
+}
+
+pub(crate) fn parse_meminfo(text: &str) -> Option<MemInfo> {
+    let field = |name: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))?
+            .trim_start_matches(':')
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    let total_kib = field("MemTotal")?;
+    let available_kib = field("MemAvailable")?;
+    (total_kib > 0).then_some(MemInfo { total_kib, available_kib })
+}
+
+impl MemInfo {
+    pub(crate) fn used_kib(&self) -> u64 {
+        self.total_kib.saturating_sub(self.available_kib)
+    }
+
+    pub(crate) fn used_percent(&self) -> f32 {
+        (self.used_kib() as f32 / self.total_kib as f32 * 100.0).clamp(0.0, 100.0)
+    }
+
+    pub(crate) fn used_gib(&self) -> f32 {
+        self.used_kib() as f32 / (1024.0 * 1024.0)
+    }
+}
+
+/// Replaces each `{name}` with its value; unknown placeholders stay as written.
+pub(crate) fn fill_template(format: &str, values: &[(&str, String)]) -> String {
+    let mut out = format.to_owned();
+    for (name, value) in values {
+        out = out.replace(&format!("{{{name}}}"), value);
+    }
+    out
+}
+
+// ---- shared scene pieces ----
+
+const KEY_TEXT: u64 = 1;
+const KEY_TRACK: u64 = 2;
+const KEY_FILL: u64 = 3;
+const LEVEL_BAR_HEIGHT: f32 = 2.0;
+const LEVEL_BAR_MARGIN: f32 = 3.0;
+
+fn text_item(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32, f32), text: String, ctx: &ModuleContext) {
+    scene.push(
+        key,
+        LocalRect::new(x, y, size.0, size.1),
+        ItemKind::Text { text, font: ctx.font.clone(), color: ctx.palette.text },
+    );
+}
+
+/// The HDR peak luminance of a level bar's fill, from `level_bar_nits` and
+/// `level_bar_nits_track`.
+#[derive(Clone, Copy)]
+struct LevelBarGlow {
+    nits: Option<f32>,
+    track: bool,
+}
+
+impl LevelBarGlow {
+    fn new(nits: Option<f32>, track: bool) -> Self {
+        Self { nits, track }
+    }
+
+    /// `level` is 0..=1. Tracking runs from the bar's white at 0 up to the peak
+    /// at 1.
+    fn nits_at(self, level: f32, white: f32) -> Option<f32> {
+        let peak = self.nits?;
+        if !self.track {
+            return Some(peak);
+        }
+        Some(white + (peak - white).max(0.0) * level)
+    }
+}
+
+/// A percentage read-out: a single line of text and, optionally, a thin level
+/// bar under it whose fill width tweens as the percentage moves.
+fn percent_scene(
+    ctx: &ModuleContext,
+    edge: &EdgeInfo,
+    length: f32,
+    text: String,
+    percent: f32,
+    level_bar: bool,
+    glow: LevelBarGlow,
+) -> BarScene {
+    let mut scene = BarScene::default();
+    let size = ctx.text.measure(&text, ctx.font);
+    let (x, y) = match edge.orientation {
+        Orientation::Horizontal => (0.0, (edge.thickness - size.1) / 2.0),
+        Orientation::Vertical => ((edge.thickness - size.0) / 2.0, (length - size.1) / 2.0),
+    };
+    text_item(&mut scene, KEY_TEXT, x, y, size, text, ctx);
+    if level_bar {
+        let (bx, bw) = match edge.orientation {
+            Orientation::Horizontal => (0.0, length),
+            Orientation::Vertical => (x, size.0),
+        };
+        let by = match edge.orientation {
+            Orientation::Horizontal => edge.thickness - LEVEL_BAR_MARGIN - LEVEL_BAR_HEIGHT,
+            Orientation::Vertical => y + size.1 + 1.0,
+        };
+        let radii = [LEVEL_BAR_HEIGHT / 2.0; 4];
+        let mut track = ctx.palette.muted;
+        track[3] *= 0.3;
+        scene.push(KEY_TRACK, LocalRect::new(bx, by, bw, LEVEL_BAR_HEIGHT), ItemKind::Shape { radii, color: track, nits: None });
+        let level = percent.clamp(0.0, 100.0) / 100.0;
+        scene.push(
+            KEY_FILL,
+            LocalRect::new(bx, by, bw * level, LEVEL_BAR_HEIGHT),
+            ItemKind::Shape { radii, color: ctx.palette.accent, nits: glow.nits_at(level, ctx.palette.white_nits) },
+        );
+    }
+    scene
+}
+
+fn percent_request(ctx: &ModuleContext, edge: &EdgeInfo, text: &str, level_bar: bool) -> f32 {
+    let (w, h) = ctx.text.measure(text, ctx.font);
+    match edge.orientation {
+        Orientation::Horizontal => w,
+        Orientation::Vertical if level_bar => h + 1.0 + LEVEL_BAR_HEIGHT,
+        Orientation::Vertical => h,
+    }
+}
+
+// ---- clock ----
+
+struct ClockModule {
+    cfg: BarClockConfig,
+}
+
+impl ClockModule {
+    /// HH then MM, in the 12 or 24 hour form the format uses.
+    fn stacked(&self, t: &LocalTime) -> [String; 2] {
+        let twelve = self.cfg.format.contains("%I") || self.cfg.format.contains("%-I") || self.cfg.format.contains("%p");
+        [format_clock(if twelve { "%I" } else { "%H" }, t), format_clock("%M", t)]
+    }
+}
+
+impl BarModule for ClockModule {
+    fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {
+        match edge.orientation {
+            Orientation::Horizontal => ctx.text.measure(&format_clock(&self.cfg.format, &ctx.wall.local), ctx.font).0,
+            Orientation::Vertical => {
+                let [h, m] = self.stacked(&ctx.wall.local);
+                ctx.text.measure(&h, ctx.font).1 + ctx.text.measure(&m, ctx.font).1
+            }
+        }
+    }
+
+    fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene {
+        let mut scene = BarScene::default();
+        match edge.orientation {
+            Orientation::Horizontal => {
+                let text = format_clock(&self.cfg.format, &ctx.wall.local);
+                let size = ctx.text.measure(&text, ctx.font);
+                text_item(&mut scene, KEY_TEXT, 0.0, (edge.thickness - size.1) / 2.0, size, text, ctx);
+            }
+            Orientation::Vertical => {
+                let lines = self.stacked(&ctx.wall.local);
+                let sizes = lines.each_ref().map(|l| ctx.text.measure(l, ctx.font));
+                let total = sizes[0].1 + sizes[1].1;
+                let mut y = (length - total) / 2.0;
+                for (i, (line, size)) in lines.into_iter().zip(sizes).enumerate() {
+                    text_item(&mut scene, KEY_TEXT + i as u64, (edge.thickness - size.0) / 2.0, y, size, line, ctx);
+                    y += size.1;
+                }
+            }
+        }
+        scene
+    }
+
+    fn next_tick(&self, ctx: &ModuleContext) -> Option<Instant> {
+        let per_second = shows_seconds(&self.cfg.format);
+        Some(ctx.now + clock_delay(ctx.wall.local.second, ctx.wall.nanos, per_second))
+    }
+}
+
+// ---- cpu ----
+
+struct CpuModule {
+    cfg: BarCpuConfig,
+    prev: Option<CpuTimes>,
+    usage: f32,
+    due: Option<Instant>,
+}
+
+impl CpuModule {
+    fn new(cfg: BarCpuConfig) -> Self {
+        Self { cfg, prev: None, usage: 0.0, due: None }
+    }
+
+    fn label(&self, orientation: Orientation) -> String {
+        let usage = format!("{}", self.usage.round() as u32);
+        match orientation {
+            Orientation::Horizontal => fill_template(&self.cfg.format, &[("usage", usage)]),
+            Orientation::Vertical => usage,
+        }
+    }
+}
+
+impl BarModule for CpuModule {
+    fn tick(&mut self, ctx: &ModuleContext) {
+        let cur = std::fs::read_to_string("/proc/stat").ok().as_deref().and_then(parse_cpu_stat);
+        if let (Some(prev), Some(cur)) = (self.prev, cur) {
+            self.usage = cpu_usage_percent(prev, cur);
+        }
+        let warming = self.prev.is_none();
+        self.prev = cur.or(self.prev);
+        // The first delta needs a second sample; take it soon rather than after a full interval.
+        let wait = if warming { Duration::from_millis(250) } else { Duration::from_millis(self.cfg.interval_ms) };
+        self.due = Some(ctx.now + wait);
+    }
+
+    fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {
+        percent_request(ctx, edge, &self.label(edge.orientation), self.cfg.level_bar)
+    }
+
+    fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene {
+        percent_scene(ctx, edge, length, self.label(edge.orientation), self.usage, self.cfg.level_bar, LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track))
+    }
+
+    fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
+        self.due
+    }
+}
+
+// ---- memory ----
+
+struct MemoryModule {
+    cfg: BarMemoryConfig,
+    info: Option<MemInfo>,
+    due: Option<Instant>,
+}
+
+impl MemoryModule {
+    fn new(cfg: BarMemoryConfig) -> Self {
+        Self { cfg, info: None, due: None }
+    }
+
+    fn percent(&self) -> f32 {
+        self.info.map_or(0.0, |i| i.used_percent())
+    }
+
+    fn label(&self, orientation: Orientation) -> String {
+        let percent = format!("{}", self.percent().round() as u32);
+        match orientation {
+            Orientation::Horizontal => fill_template(
+                &self.cfg.format,
+                &[
+                    ("used", format!("{:.1}", self.info.map_or(0.0, |i| i.used_gib()))),
+                    ("percentage", percent),
+                ],
+            ),
+            Orientation::Vertical => percent,
+        }
+    }
+}
+
+impl BarModule for MemoryModule {
+    fn tick(&mut self, ctx: &ModuleContext) {
+        self.info = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .as_deref()
+            .and_then(parse_meminfo)
+            .or(self.info);
+        self.due = Some(ctx.now + Duration::from_millis(self.cfg.interval_ms));
+    }
+
+    fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {
+        percent_request(ctx, edge, &self.label(edge.orientation), self.cfg.level_bar)
+    }
+
+    fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene {
+        percent_scene(ctx, edge, length, self.label(edge.orientation), self.percent(), self.cfg.level_bar, LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track))
+    }
+
+    fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
+        self.due
+    }
+}
+
+#[cfg(test)]
+#[path = "bar_modules_tests.rs"]
+mod tests;

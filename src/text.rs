@@ -6,10 +6,8 @@
 //! so a text run composites through the exact machinery a wallpaper quad
 //! already does.
 //!
-//! This is Phase 1: the capability, with no caller. Nothing here is wired
-//! into any render path yet -- no `[bar]`/`[text]` config, no `FontSystem` on
-//! `RubixState`, no glyph atlas. That is Phase 2, once a bar element exists
-//! to splice into `compose_output_elements`.
+//! The bar's modules draw through this (src/bar.rs); `RubixState.text` owns
+//! the one instance.
 
 use std::collections::HashMap;
 
@@ -24,7 +22,10 @@ use smithay::utils::Transform;
 /// Cache key: the full identity of a render request. `f32` is not `Hash`, so
 /// `size_px` is quantised to thousandths of a pixel rather than reaching for
 /// a float-hashing crate.
-type CacheKey = (String, i32, [u8; 4]);
+type CacheKey = (String, Option<String>, i32, [u8; 4]);
+
+/// Bounds the cache: a clock mints a new run every minute, forever.
+const CACHE_LIMIT: usize = 512;
 
 /// A rasterized run plus everything a caller needs to place it.
 ///
@@ -35,6 +36,9 @@ type CacheKey = (String, i32, [u8; 4]);
 /// `origin` directly is the jitter bug -- two strings of the same length
 /// have different ink extents ("11:59" vs "12:00"), so a bar clock would
 /// bounce every minute.
+/// The bar measures through `TextRenderer::measure`; the per-run metrics are
+/// kept for callers that want them (the tray, tooltips).
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct TextRun {
     pub buffer: MemoryRenderBuffer,
@@ -65,6 +69,7 @@ pub(crate) struct TextRenderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
     cache: HashMap<CacheKey, TextRun>,
+    metrics_cache: HashMap<(String, Option<String>, i32), (f32, f32)>,
 }
 
 impl TextRenderer {
@@ -73,7 +78,33 @@ impl TextRenderer {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
             cache: HashMap::new(),
+            metrics_cache: HashMap::new(),
         }
+    }
+
+    /// `(advance_width, line_height)` of `text` without rasterizing it. Unlike
+    /// `render` this answers for whitespace-only runs too.
+    pub(crate) fn measure(&mut self, text: &str, family: Option<&str>, size_px: f32) -> (f32, f32) {
+        if text.is_empty() || size_px <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let key = (text.to_owned(), family.map(str::to_owned), quantize_size(size_px));
+        if let Some(m) = self.metrics_cache.get(&key) {
+            return *m;
+        }
+        let metrics = Metrics::new(size_px, size_px * 1.2);
+        let mut buffer = CosmicBuffer::new(&mut self.font_system, metrics);
+        let mut buffer = buffer.borrow_with(&mut self.font_system);
+        buffer.set_size(None, None);
+        buffer.set_text(text, &family_attrs(family), Shaping::Advanced, None);
+        buffer.shape_until_scroll(true);
+        let advance = buffer.layout_runs().map(|r| r.line_w).fold(0.0_f32, f32::max);
+        if self.metrics_cache.len() >= CACHE_LIMIT {
+            self.metrics_cache.clear();
+        }
+        let out = (advance, metrics.line_height);
+        self.metrics_cache.insert(key, out);
+        out
     }
 
     /// Rasterizes `text` at `size_px` in `color` (non-premultiplied sRGB +
@@ -83,16 +114,17 @@ impl TextRenderer {
     pub(crate) fn render(
         &mut self,
         text: &str,
+        family: Option<&str>,
         size_px: f32,
         color: [u8; 4],
     ) -> Option<TextRun> {
-        let key: CacheKey = (text.to_owned(), quantize_size(size_px), color);
+        let key: CacheKey = (text.to_owned(), family.map(str::to_owned), quantize_size(size_px), color);
         if let Some(run) = self.cache.get(&key) {
             return Some(run.clone());
         }
 
         let rasterized =
-            rasterize(&mut self.font_system, &mut self.swash_cache, text, size_px, color)?;
+            rasterize(&mut self.font_system, &mut self.swash_cache, text, family, size_px, color)?;
 
         let buffer = MemoryRenderBuffer::from_memory(
             MemoryBuffer::from_slice(
@@ -114,6 +146,9 @@ impl TextRenderer {
             line_height: rasterized.line_height,
             ascent: rasterized.ascent,
         };
+        if self.cache.len() >= CACHE_LIMIT {
+            self.cache.clear();
+        }
         self.cache.insert(key, run.clone());
         Some(run)
     }
@@ -126,6 +161,12 @@ struct InkTexel {
     /// Non-premultiplied colour with the requested alpha already folded in
     /// (see the comment in `rasterize` on why that folding happens here).
     color: [u8; 4],
+}
+
+/// No family means the system monospace face, which keeps digit runs from
+/// changing width as a clock ticks.
+fn family_attrs(family: Option<&str>) -> Attrs<'_> {
+    Attrs::new().family(family.map_or(Family::Monospace, Family::Name))
 }
 
 /// Everything `rasterize` produces: the cropped pixels plus the layout
@@ -150,6 +191,7 @@ fn rasterize(
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     text: &str,
+    family: Option<&str>,
     size_px: f32,
     color: [u8; 4],
 ) -> Option<Rasterized> {
@@ -164,7 +206,7 @@ fn rasterize(
     buffer.set_size(None, None);
 
     let [r, g, b, a] = color;
-    let attrs = Attrs::new().family(Family::Monospace);
+    let attrs = family_attrs(family);
     buffer.set_text(text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(true);
 
@@ -275,7 +317,7 @@ mod tests {
     #[test]
     fn empty_string_returns_none() {
         let mut renderer = TextRenderer::new();
-        assert!(renderer.render("", 16.0, [255, 255, 255, 255]).is_none());
+        assert!(renderer.render("", None, 16.0, [255, 255, 255, 255]).is_none());
     }
 
     #[test]
@@ -283,7 +325,7 @@ mod tests {
         let mut font_system = FontSystem::new();
         let mut swash_cache = SwashCache::new();
         let rasterized =
-            rasterize(&mut font_system, &mut swash_cache, "Hi", 24.0, [255, 255, 255, 255])
+            rasterize(&mut font_system, &mut swash_cache, "Hi", None, 24.0, [255, 255, 255, 255])
                 .expect("plain ASCII should rasterize to something");
         assert!(rasterized.width > 0);
         assert!(rasterized.height > 0);
@@ -294,7 +336,7 @@ mod tests {
         let mut font_system = FontSystem::new();
         let mut swash_cache = SwashCache::new();
         let rasterized =
-            rasterize(&mut font_system, &mut swash_cache, "Hi", 24.0, [200, 100, 50, 255])
+            rasterize(&mut font_system, &mut swash_cache, "Hi", None, 24.0, [200, 100, 50, 255])
                 .expect("plain ASCII should rasterize to something");
         let (pixels, width, height) = (rasterized.pixels, rasterized.width, rasterized.height);
 
@@ -319,7 +361,7 @@ mod tests {
         let mut font_system = FontSystem::new();
         let mut swash_cache = SwashCache::new();
         let color = [10, 200, 30, 255];
-        let rasterized = rasterize(&mut font_system, &mut swash_cache, "M", 32.0, color)
+        let rasterized = rasterize(&mut font_system, &mut swash_cache, "M", None, 32.0, color)
             .expect("plain ASCII should rasterize to something");
         let (pixels, width, height) = (rasterized.pixels, rasterized.width, rasterized.height);
 
@@ -342,8 +384,8 @@ mod tests {
     #[test]
     fn identical_requests_share_one_cache_entry() {
         let mut renderer = TextRenderer::new();
-        assert!(renderer.render("clock", 18.0, [255, 255, 255, 255]).is_some());
-        assert!(renderer.render("clock", 18.0, [255, 255, 255, 255]).is_some());
+        assert!(renderer.render("clock", None, 18.0, [255, 255, 255, 255]).is_some());
+        assert!(renderer.render("clock", None, 18.0, [255, 255, 255, 255]).is_some());
         assert_eq!(renderer.cache.len(), 1);
     }
 
@@ -352,10 +394,10 @@ mod tests {
         let mut font_system = FontSystem::new();
         let mut swash_cache = SwashCache::new();
         let r1 =
-            rasterize(&mut font_system, &mut swash_cache, "clock", 18.0, [255, 255, 255, 255])
+            rasterize(&mut font_system, &mut swash_cache, "clock", None, 18.0, [255, 255, 255, 255])
                 .unwrap();
         let r2 =
-            rasterize(&mut font_system, &mut swash_cache, "clock", 18.0, [255, 255, 255, 255])
+            rasterize(&mut font_system, &mut swash_cache, "clock", None, 18.0, [255, 255, 255, 255])
                 .unwrap();
         assert_eq!((r1.width, r1.height), (r2.width, r2.height));
     }
@@ -363,16 +405,16 @@ mod tests {
     #[test]
     fn different_color_makes_a_distinct_entry() {
         let mut renderer = TextRenderer::new();
-        renderer.render("clock", 18.0, [255, 255, 255, 255]).unwrap();
-        renderer.render("clock", 18.0, [0, 0, 0, 255]).unwrap();
+        renderer.render("clock", None, 18.0, [255, 255, 255, 255]).unwrap();
+        renderer.render("clock", None, 18.0, [0, 0, 0, 255]).unwrap();
         assert_eq!(renderer.cache.len(), 2);
     }
 
     #[test]
     fn different_size_makes_a_distinct_entry() {
         let mut renderer = TextRenderer::new();
-        renderer.render("clock", 18.0, [255, 255, 255, 255]).unwrap();
-        renderer.render("clock", 20.0, [255, 255, 255, 255]).unwrap();
+        renderer.render("clock", None, 18.0, [255, 255, 255, 255]).unwrap();
+        renderer.render("clock", None, 20.0, [255, 255, 255, 255]).unwrap();
         assert_eq!(renderer.cache.len(), 2);
     }
 
@@ -383,7 +425,7 @@ mod tests {
         // A descender-heavy glyph sits below the layout origin, so its ink
         // box starts partway down the line -- exactly the offset that gets
         // discarded if a caller only keeps the crop.
-        let rasterized = rasterize(&mut font_system, &mut swash_cache, "g", 32.0, [255, 255, 255, 255])
+        let rasterized = rasterize(&mut font_system, &mut swash_cache, "g", None, 32.0, [255, 255, 255, 255])
             .expect("'g' should rasterize to something");
         assert!(rasterized.min_y > 0, "expected a positive ink offset for a descender glyph");
     }
@@ -392,13 +434,23 @@ mod tests {
     fn runs_of_equal_length_share_advance_width() {
         let mut font_system = FontSystem::new();
         let mut swash_cache = SwashCache::new();
-        let a = rasterize(&mut font_system, &mut swash_cache, "11:59", 18.0, [255, 255, 255, 255])
+        let a = rasterize(&mut font_system, &mut swash_cache, "11:59", None, 18.0, [255, 255, 255, 255])
             .expect("'11:59' should rasterize to something");
-        let b = rasterize(&mut font_system, &mut swash_cache, "12:00", 18.0, [255, 255, 255, 255])
+        let b = rasterize(&mut font_system, &mut swash_cache, "12:00", None, 18.0, [255, 255, 255, 255])
             .expect("'12:00' should rasterize to something");
         assert_eq!(
             a.advance_width, b.advance_width,
             "monospace runs of equal length must share advance_width regardless of ink extents"
         );
+    }
+
+    #[test]
+    fn measure_counts_whitespace_and_is_cached() {
+        let mut renderer = TextRenderer::new();
+        let (w, h) = renderer.measure("  ", None, 16.0);
+        assert!(w > 0.0 && h > 0.0);
+        renderer.measure("  ", None, 16.0);
+        assert_eq!(renderer.metrics_cache.len(), 1);
+        assert_eq!(renderer.measure("", None, 16.0), (0.0, 0.0));
     }
 }

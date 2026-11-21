@@ -38,6 +38,8 @@ calloop-notify = "0.2"
 # it hands back raw coverage bitmaps rather than demanding a GPU abstraction --
 # unlike `glyphon`, which requires wgpu and is therefore unusable here.
 cosmic-text = "0.18"
+# localtime_r for the bar clock (src/bar_modules.rs); already in the tree.
+libc = "0.2"
 pipewire = { version = "0.10", features = ["v0_3_65"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

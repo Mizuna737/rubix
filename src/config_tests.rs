@@ -1799,3 +1799,142 @@ fn bar_reference_toml_parses_and_matches_the_defaults() {
     let cfg = Config::resolve(raw);
     assert_eq!(cfg.bar.defaults, bar_config("").bar.defaults, "reference file documents the built-in defaults");
 }
+
+#[test]
+fn bar_modules_default_to_a_clock_with_cpu_and_memory_on_top() {
+    let cfg = bar_config("[bar]\nenabled = true");
+    let m = &cfg.bar.defaults.modules;
+    assert_eq!(m.top.center, ["clock"]);
+    assert_eq!(m.top.end, ["cpu", "memory"]);
+    assert!(m.top.start.is_empty());
+    assert_eq!(m.left, BarSlots::default());
+    assert_eq!(m.bottom, BarSlots::default());
+}
+
+#[test]
+fn bar_module_lists_parse_per_edge_and_slot() {
+    let cfg = bar_config(
+        r#"
+        [bar]
+        enabled = true
+        modules = { top = { start = ["cpu"], center = [], end = ["clock"] }, left = { center = ["clock"] } }
+        "#,
+    );
+    let m = &cfg.bar.defaults.modules;
+    assert_eq!(m.top, BarSlots { start: vec!["cpu".into()], center: vec![], end: vec!["clock".into()] });
+    assert_eq!(m.left.center, ["clock"]);
+    assert_eq!(m.bottom, BarSlots::default());
+}
+
+#[test]
+fn bar_output_override_replaces_only_the_edges_it_names() {
+    let cfg = bar_config(
+        r#"
+        [bar]
+        enabled = true
+        modules = { top = { center = ["clock"] }, left = { center = ["cpu"] } }
+        [bar.output."DP-3".modules]
+        top = { end = ["memory"] }
+        "#,
+    );
+    let dp3 = &cfg.bar.for_output("DP-3").modules;
+    assert_eq!(dp3.top, BarSlots { start: vec![], center: vec![], end: vec!["memory".into()] }, "replaced wholesale");
+    assert_eq!(dp3.left.center, ["cpu"], "unnamed edges inherit");
+    let other = &cfg.bar.for_output("HDMI-A-1").modules;
+    assert_eq!(other.top.center, ["clock"]);
+}
+
+#[test]
+fn bar_unknown_module_is_skipped_with_a_warning() {
+    let _ = take_config_diagnostics();
+    let cfg = bar_config("[bar]\nenabled = true\nmodules = { top = { center = [\"clock\", \"nope\"] } }");
+    assert_eq!(cfg.bar.defaults.modules.top.center, ["clock"]);
+    let problems = take_config_diagnostics();
+    assert!(problems.iter().any(|p| p.contains("unknown module") && p.contains("nope")), "{problems:?}");
+}
+
+#[test]
+fn bar_style_defaults_and_overrides() {
+    let cfg = bar_config("[bar]\nenabled = true");
+    let s = &cfg.bar.defaults.style;
+    assert_eq!(s.font, None);
+    assert_eq!(s.font_size, 14.0);
+    assert_eq!((s.padding, s.spacing, s.edge_padding), (4.0, 6.0, 10.0));
+    assert!(s.text_color.is_none() && s.accent.is_none() && s.pill.is_none());
+
+    let cfg = bar_config(
+        r##"
+        [bar]
+        enabled = true
+        font = "Inter"
+        font_size = 12
+        padding = 2
+        text_color = "#ff0000"
+        accent = "#00ff00"
+        pill_color = "#000000"
+        pill_radius = 5
+        [bar.output."DP-3"]
+        font_size = 20
+        "##,
+    );
+    let s = &cfg.bar.defaults.style;
+    assert_eq!(s.font.as_deref(), Some("Inter"));
+    assert_eq!(s.font_size, 12.0);
+    assert_eq!(s.text_color, Some(Color32F::new(1.0, 0.0, 0.0, 1.0)));
+    assert_eq!(s.accent, Some(Color32F::new(0.0, 1.0, 0.0, 1.0)));
+    let pill = s.pill.expect("pill_color turns the pill on");
+    assert_eq!((pill.radius, pill.padding), (5.0, 4.0));
+    let dp3 = &cfg.bar.for_output("DP-3").style;
+    assert_eq!(dp3.font_size, 20.0);
+    assert_eq!(dp3.font.as_deref(), Some("Inter"), "inherits what it does not name");
+}
+
+#[test]
+fn bar_style_rejects_nonsense_numbers_and_colors() {
+    let _ = take_config_diagnostics();
+    let cfg = bar_config("[bar]\nenabled = true\nfont_size = 0\nspacing = -3\ntext_color = \"blurple\"");
+    let s = &cfg.bar.defaults.style;
+    assert_eq!(s.font_size, 1.0, "clamped, never zero");
+    assert_eq!(s.spacing, 0.0);
+    assert!(s.text_color.is_none());
+    assert!(take_config_diagnostics().iter().any(|p| p.contains("text_color")));
+}
+
+#[test]
+fn bar_module_tables_parse_with_defaults() {
+    let cfg = bar_config("[bar]\nenabled = true");
+    let m = &cfg.bar.module_configs;
+    assert_eq!(m.clock.format, "%A, %B %-d%o   %-I:%M %p");
+    assert_eq!(m.cpu.interval_ms, 2000);
+    assert_eq!(m.cpu.format, "\u{2699} {usage}%");
+    assert_eq!(m.memory.format, "\u{25A6} {used}G");
+    assert!(m.cpu.level_bar && m.memory.level_bar);
+
+    let cfg = bar_config(
+        "[bar]\nenabled = true\n[bar.clock]\nformat = \"%H:%M:%S\"\n[bar.cpu]\ninterval_ms = 10\nlevel_bar = false\n[bar.memory]\nformat = \"{percentage}%\"",
+    );
+    let m = &cfg.bar.module_configs;
+    assert_eq!(m.clock.format, "%H:%M:%S");
+    assert_eq!(m.cpu.interval_ms, 100, "floored so sampling cannot spin");
+    assert!(!m.cpu.level_bar);
+    assert_eq!(m.memory.format, "{percentage}%");
+}
+
+#[test]
+fn bar_modules_do_not_change_what_a_reload_relayouts() {
+    let a = bar_config("[bar]\nenabled = true");
+    let b = bar_config("[bar]\nenabled = true\nmodules = { top = { center = [] } }\nfont_size = 30");
+    assert_eq!(a.bar.reservation_key(), b.bar.reservation_key());
+}
+
+#[test]
+fn bar_reference_file_matches_the_built_in_defaults() {
+    let text = include_str!("../config/default/bar.toml");
+    let table: toml::Table = toml::from_str(text).expect("bar.toml parses");
+    let problems = config_loader::check_unknown_keys(&table, &config_loader::Provenance::new());
+    assert!(problems.is_empty(), "{problems:?}");
+    let reference = bar_config(text);
+    let builtin = bar_config("");
+    assert_eq!(reference.bar.defaults, builtin.bar.defaults);
+    assert_eq!(reference.bar.module_configs, builtin.bar.module_configs);
+}
