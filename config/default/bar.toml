@@ -1,24 +1,64 @@
-# Compositor-drawn status bar: one strip, one background colour, one label.
+# The cap: one continuous frame the compositor draws along the screen edges.
+# Windows tile inside it. No modules yet -- this is the shape and material only.
 #
-# This is a deliberately minimal first slice -- no clock, no modules, no
-# per-monitor configuration. Every output gets the same strip.
+# Each edge is configured on its own as "None", "Corner" or "Full". Only a Full
+# edge takes screen space; Corner lips sit in the outer gap.
 
 [bar]
-# Turn the bar on. Off by default: this is an early feature landing in a
-# daily-driver compositor, and it must not change what you see until you ask
-# for it.
+# Turn the cap on. Off by default so nothing changes on screen until you ask.
 enabled = false
 
-# Which edge the strip sits on: "Top" or "Bottom".
-position = "Top"
+# "None": nothing is drawn on this edge.
+# "Corner": a short lip that grows out of an adjacent Full edge and ends where
+#   the inner curve finishes. Reserves no space. Without a Full edge on an
+#   adjacent side it is treated as None, with a config warning.
+# "Full": the whole edge is drawn and windows tile clear of it.
+top = "Full"
+bottom = "None"
+left = "Corner"
+right = "Corner"
 
-# Strip thickness in logical pixels. Windows tile beneath it, never under it.
-height = 32
+# Thickness of a Full edge in logical pixels; also how far windows are kept
+# clear of that edge. Ignored for None and Corner edges.
+top_thickness = 32
+bottom_thickness = 32
+left_thickness = 32
+right_thickness = 32
 
-# Text size in logical pixels.
-font_size = 14.0
+# How far a Corner lip runs along its own edge in logical pixels, measured from
+# the Full edge it grows out of. Left out, the lip is exactly long enough to
+# finish the inner curve; a longer value changes nothing, a shorter one cuts
+# the curve short.
+# top_lip_length = 20
+# bottom_lip_length = 20
+# left_lip_length = 20
+# right_lip_length = 20
 
-# The text drawn in the bar. Fixed for now -- live content (a clock, workspace
-# indicators, ...) arrives with the widget system this slice is paving the way
-# for.
-label = "rubix"
+# Radius of the cap's inner corners in logical pixels. Left out, it follows the
+# windows (window corner_radius plus the outer gap), so windows sit inside the
+# cap as if nested. Set it to decouple the cap from the window corners.
+# inner_radius = 16
+
+# Fill color. Left out, the cap uses the theme's surface color when theming is
+# on, and a dark gray otherwise.
+# color = "#1e1e2e"
+
+# Cap material: the same look window decorations have. The refraction strength
+# and facet size and the blur radius are the [decoration] settings, so the cap
+# and translucent windows always match.
+# 1.0 draws the cap solid; below that the wallpaper shows through.
+opacity = 1.0
+# Tone down bright HDR wallpaper behind the cap. Needs opacity below 1.0.
+backdrop_tonemap = false
+# Frost the wallpaper behind the cap. Needs opacity below 1.0.
+backdrop_blur = false
+# Bend the wallpaper behind the cap like crystal. Needs opacity below 1.0.
+refract = false
+
+# Per-output overrides. Any key above can be repeated under the connector name,
+# and keys left out inherit from [bar]. This puts a full-width bar on the
+# bottom of HDMI-A-1 instead of the top.
+# [bar.output."HDMI-A-1"]
+# top = "None"
+# bottom = "Full"
+# bottom_thickness = 28

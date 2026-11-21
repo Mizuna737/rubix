@@ -352,6 +352,7 @@ pub struct RubixState {
     /// own cache -- the alternative is widening every compose signature to
     /// `&mut` for one cache insert. Single-threaded: the compositor's event
     /// loop is the only borrower, and the only borrow site is the bar.
+    #[allow(dead_code)]
     pub(crate) text: std::cell::RefCell<crate::text::TextRenderer>,
 
     /// Persistent per-output line buffers for the offscreen indicators. Reused
@@ -1599,6 +1600,10 @@ impl RubixState {
         // Covers colors, rules and per-rule luminance in one go.
         self.config.decoration = new.decoration;
         self.config.indicators = new.indicators;
+        // Only a change in what the cap reserves moves tiled windows; a color
+        // or material edit just repaints.
+        let bar_reservation_changed = new.bar.reservation_key() != self.config.bar.reservation_key();
+        self.config.bar = new.bar;
         self.config.focus_follows_mouse = new.focus_follows_mouse;
         self.config.mouse_follows_focus = new.mouse_follows_focus;
         // Swapped before the report below, so an edit that changes the sink is
@@ -1624,6 +1629,7 @@ impl RubixState {
         // the wallpaper, rather than lagging one edit behind.
         self.config.theme = new.theme;
         self.wallpaper.set_theme_params(self.theme_params());
+        self.wallpaper.set_cap_blur(self.config.bar.wants_blur());
         problems.extend(
             self.wallpaper
                 .resolve(&self.config.wallpaper, &self.config.outputs, &self.config.decoration),
@@ -1638,7 +1644,7 @@ impl RubixState {
         // would resize every window on every config save -- including edits
         // that touch nothing geometric, like a colour -- and a resize round-trip
         // is visible churn in clients that redraw on configure.
-        if gaps_changed {
+        if gaps_changed || bar_reservation_changed {
             self.apply_layout();
         }
         // Force a repaint so an sdr_white_nits edit is visible immediately,
@@ -1697,25 +1703,12 @@ impl RubixState {
             width: zone.size.w.max(0) as u32,
             height: zone.size.h.max(0) as u32,
         };
-        // The compositor-drawn bar (src/bar.rs) has no layer surface, so
-        // `non_exclusive_zone()` above knows nothing about it -- its strip has
-        // to be subtracted by hand, alongside the layer-shell zone rather than
-        // instead of it. Saturating throughout: a bar taller than the
-        // reserved area clamps to a zero-height bounds rather than wrapping
-        // `u32` on subtraction.
-        if self.config.bar.enabled {
-            let bar_height = self.config.bar.height;
-            match self.config.bar.position {
-                crate::config::BarPosition::Top => {
-                    let consumed = bar_height.min(bounds.height);
-                    bounds.y = bounds.y.saturating_add(consumed);
-                    bounds.height = bounds.height.saturating_sub(consumed);
-                }
-                crate::config::BarPosition::Bottom => {
-                    bounds.height = bounds.height.saturating_sub(bar_height);
-                }
-            }
-        }
+        // The compositor-drawn cap (src/bar.rs) has no layer surface, so
+        // `non_exclusive_zone()` above knows nothing about it -- each Full
+        // edge's thickness has to be subtracted by hand, alongside the
+        // layer-shell zone rather than instead of it.
+        let insets = self.config.bar.insets_for(&output.name());
+        bounds = crate::bar_geometry::apply_insets(bounds, insets);
         Some(bounds)
     }
     

@@ -2,6 +2,7 @@
 
 mod handlers;
 mod bar;
+mod bar_geometry;
 
 mod color_management;
 mod compose;
@@ -26,6 +27,8 @@ mod rounding;
 mod foreign_toplevel;
 mod screencopy;
 mod state;
+// Unused until the bar's modules draw text (phase 2).
+#[allow(dead_code)]
 mod text;
 mod udev;
 mod winit;
@@ -789,6 +792,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Decoded here, before the backend starts, so the first frame drawn already
     // has a wallpaper rather than flashing black. Failures join the config
     // problems above and ride the same deferred report.
+    data.wallpaper.set_cap_blur(data.config.bar.wants_blur());
     startup_problems.extend(
         data.wallpaper
             .resolve(&data.config.wallpaper, &data.config.outputs, &data.config.decoration),

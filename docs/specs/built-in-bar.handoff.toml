@@ -1,0 +1,133 @@
+# Machine-readable map of the built-in bar ("the cap") for the next phase's agent.
+# Each phase updates this file in place. Line numbers are as of phase 1.
+# Spec: docs/specs/built-in-bar.md
+
+[status]
+phase_done = 1
+tests = "690 passed, 1 ignored (665 before phase 1; +25)"
+build = "cargo build --release and cargo test --release clean; only warning is cube.rs center_x/center_y"
+never_run = "Phase 1 was never run on a live compositor. Shader GLSL validated offline with glslangValidator only."
+
+[status.done]
+config = "[bar] edges/thickness/lip/inner_radius/color/material, [bar.output.\"<name>\"] overrides, Corner validation warning, hot reload + relayout on reservation change"
+geometry = "pure cap_geometry() with 13 tests"
+render = "SDF cap: pixel-shader fill + masked wallpaper backdrop quads, HDR-aware"
+reservation = "each Full edge reserves its thickness on its side, any combination of edges"
+label_removed = "static label and BarPosition/height/font_size/label are gone"
+
+[status.stubbed_or_gap]
+module_plumbing = "No module trait. bar_elements() already runs per output with the resolved BarOutputConfig; modules attach there. Edge slots (start/center/end) not modeled yet."
+text = "src/text.rs is unused; mod text and RubixState.text carry #[allow(dead_code)] until phase 2 draws text. Remove those allows when it does."
+fractional_scale = "Pieces are logical-int rects; at fractional output scales adjacent pieces can be off by 1 physical px (hairline). Integer scales exact."
+refraction_anchor = "Refraction facets anchor to each piece's top-left (backdrop_element crops per piece), so facets are discontinuous across piece seams."
+backdrop_ids = "Backdrop quads share the wallpaper buffer's Id like window backdrops do; damage is conservative."
+no_hit_testing = "Cap does not intercept input; windows cannot overlap Full edges only because the reserved rect excludes them."
+state_level_test = "No state-level test of output_bounds_for (no harness); reservation covered by insets_for/apply_insets/reservation_key tests."
+live_verification = "Needs a visual pass: HDR output (DP-3), SDR output, scale 1 and 2, opacity<1 with blur/refract/tonemap."
+lip_longer_than_curve = "lip_length above the curve radius is clamped; lips have no thickness beyond the curve sliver by design."
+
+[files.bar]
+path = "src/bar.rs"
+role = "Per-output cap element builder: fill (cached PixelShaderElement per piece) + backdrop quads; hdr color resolve"
+bar_elements = "src/bar.rs:122"
+fill_program = "src/bar.rs:70"
+fill_shader = "src/bar.rs:33"
+fill_cache = "src/bar.rs:63"
+physical_mask = "src/bar.rs:98"
+
+[files.bar_geometry]
+path = "src/bar_geometry.rs"
+role = "Pure cap outline: hole rect, per-corner radii, disjoint pieces; insets; Corner validation"
+tests = "src/bar_geometry_tests.rs"
+cap_geometry = "src/bar_geometry.rs:93"
+effective_modes = "src/bar_geometry.rs:48"
+reserved_insets = "src/bar_geometry.rs:65"
+apply_insets = "src/bar_geometry.rs:77"
+
+[files.shader]
+path = "src/rounding.rs"
+role = "RoundShaders; cap SDF shared by texture programs and the pixel shader"
+cap_sdf_glsl = "src/rounding.rs:119"
+cap_texture_glsl = "src/rounding.rs:141"
+splice = "src/rounding.rs:382"
+cap_mask = "src/rounding.rs:579"
+with_cap = "src/rounding.rs:712"
+space_mode = "src/rounding.rs:630"
+decorate_window = "src/rounding.rs:1225"
+
+[files.config]
+path = "src/config.rs"
+role = "BarEdgeMode/BarEdge/BarMaterial/BarOutputConfig/BarConfig resolved; RawBar/RawBarSettings raw"
+bar_edge_mode = "src/config.rs:234"
+bar_output_config = "src/config.rs:270"
+bar_config = "src/config.rs:296"
+insets_for = "src/config.rs:320"
+reservation_key = "src/config.rs:329"
+raw_bar_settings = "src/config.rs:810"
+raw_bar = "src/config.rs:861"
+resolve_bar = "src/config.rs:1893"
+resolve_bar_settings = "src/config.rs:1908"
+per_output = "BarConfig::for_output(name) -> outputs entry (already layered over defaults) or defaults"
+decoration_config = "src/config.rs:1257"
+schema = "src/config_loader.rs:390"
+tests = "src/config_tests.rs:1621 (bar_config helper, bar_* tests at end of file)"
+reference = "config/default/bar.toml"
+
+[files.reservation_and_layout]
+path = "src/state.rs"
+role = "Reservation in output_bounds_for; reload swaps config.bar and relayouts on reservation change"
+output_bounds_for = "src/state.rs:1681"
+reload_config = "src/state.rs:1550"
+relayout_trigger = "src/state.rs:1605"
+
+[files.compose]
+path = "src/compose.rs"
+role = "Element list assembly; cap sits above windows/tweens, below layer top/overlay, pulse, cursor"
+insertion = "src/compose.rs:222 (bar_elements call); extended in list after `top`"
+hide_on_fullscreen = "opts.suppress_chrome clears bar (compose.rs ~245); set at src/udev.rs:1721 from fullscreen_kind"
+wrap_decode = "src/compose.rs:55"
+indicators = "src/compose.rs:416 indicator_elements"
+
+[files.material]
+path = "src/wallpaper.rs"
+role = "Backdrop sampling: crop of (blurred) wallpaper, tonemap/refract program, optional CapMask"
+backdrop_element = "src/wallpaper.rs:845"
+refraction_mapping = "src/wallpaper.rs:990"
+backdrop_program = "src/wallpaper.rs:1006"
+set_cap_blur = "src/wallpaper.rs:666"
+window_path = "src/rounding.rs:1225 decorate_window (reference for material semantics)"
+border_ring = "src/decoration.rs:363 BorderRingElement (pixel-shader wrapper, new() added for the cap)"
+hdr_color = "src/decoration.rs:443 resolved_color; cap uses hdr_shaders::srgb_to_bt2020_abs10k"
+
+[files.text]
+path = "src/text.rs"
+role = "cosmic-text rasterizer; unchanged"
+render = "src/text.rs:83"
+text_run = "src/text.rs:39"
+text_renderer = "src/text.rs:64"
+state_field = "src/state.rs:356 RubixState.text (RefCell)"
+
+[files.indicator_tweens]
+path = "src/state.rs"
+role = "Offscreen-indicator line tweening; phase 2 generalizes for module animation"
+line_tween = "src/state.rs:167"
+step_line_tweens = "src/state.rs:1996"
+plan_line_tweens = "src/state.rs:2028"
+geometry = "src/indicators.rs:34 indicator_rects"
+buffers = "RubixState.indicator_buffers (per-output persistent SolidColorBuffers)"
+
+[patterns]
+chrome_ids = "Chrome elements need stable Ids: cache PixelShaderElement per (output, index) and rebuild only when inputs change (bar.rs FILL_CACHE, decoration.rs RING_CACHE); SolidColorBuffer for solids (indicator_buffers)."
+hdr_material = "Pixel shaders get color already in destination space (linear BT.2020 abs10k on HDR pass via srgb_to_bt2020_abs10k). Texture elements go through RoundedElement programs; never SDR-wrap chrome with its own program."
+hdr_detect = "hdr = matches!(mode, SpaceMode::Fixed(RoundMode::Decode(_)) | SpaceMode::HdrComposite)"
+mask_reuse = "Add shapes by extending CAP_SDF_GLSL / RoundedElement::with_cap, not by a new texture program; uniforms are declared on every variant and read 0 when unset."
+glsl = "GLSL ES 100: precision before float uniforms (pixel shaders), function prototypes for forward refs, no dFdx. Validate with glslangValidator."
+config_raw_resolved = "Raw* structs (Option fields for overridable) -> resolve_*; fields mirror Rust identifiers, snake_case/PascalCase, no serde rename/flatten (schema test scrapes struct text)."
+config_schema = "Every new [bar] key must be added to BAR_SCHEMA in config_loader.rs or the schema-drift test fails."
+config_warnings = "Validation problems go through note_config_problem(); never fatal."
+hot_reload = "reload_config swaps config.bar wholesale; compare reservation_key() to decide relayout; wallpaper.set_cap_blur before wallpaper.resolve."
+reservation = "Only Full edges reserve; Corner reserves nothing. Reservation is subtracted in output_bounds_for after layer-shell zone."
+per_output = "Resolve per output with BarConfig::for_output(&output.name())."
+pieces = "Draw only the disjoint pieces from cap_geometry, never an output-sized quad."
+fullscreen = "Gate on opts.suppress_chrome in compose; do not re-derive."
+conventions = "camelCase files/shell, snake_case Rust; tests via #[path] *_tests.rs; no comments unless the why is non-obvious; no git add/commit by agents; never launch the compositor."

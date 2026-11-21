@@ -1615,3 +1615,187 @@
         assert_eq!(cfg.indicators.width, 4);
         assert_eq!(cfg.indicators.color, Color32F::new(1.0, 0.0, 0.0, 1.0));
     }
+
+// ---- bar (the cap) ----
+
+fn bar_config(extra: &str) -> Config {
+    let text = format!(
+        r#"
+        [layout]
+        visible_columns = 3
+
+        [keybinds]
+        "Alt+h" = "RotateColumnsLeft"
+
+        {extra}
+        "#
+    );
+    let raw: RawConfig = toml::from_str(&text).expect("bar config parses");
+    Config::resolve(raw)
+}
+
+#[test]
+fn bar_is_off_by_default_and_reserves_nothing() {
+    let cfg = bar_config("");
+    assert!(!cfg.bar.enabled);
+    assert_eq!(cfg.bar.insets_for("DP-3"), crate::bar_geometry::BarInsets::default());
+}
+
+#[test]
+fn bar_default_shape_is_top_full_with_side_corners() {
+    let cfg = bar_config("[bar]\nenabled = true");
+    let d = &cfg.bar.defaults;
+    assert_eq!(
+        [d.top.mode, d.bottom.mode, d.left.mode, d.right.mode],
+        [BarEdgeMode::Full, BarEdgeMode::None, BarEdgeMode::Corner, BarEdgeMode::Corner]
+    );
+    assert_eq!(d.inner_radius, None, "follows the windows unless set");
+    assert_eq!(d.material.opacity, 1.0);
+    assert_eq!(
+        cfg.bar.insets_for("DP-3"),
+        crate::bar_geometry::BarInsets { top: 32, bottom: 0, left: 0, right: 0 }
+    );
+}
+
+#[test]
+fn bar_parses_every_knob() {
+    let cfg = bar_config(
+        r##"
+        [bar]
+        enabled = true
+        top = "Full"
+        left = "Full"
+        right = "Corner"
+        left_thickness = 48
+        right_lip_length = 9
+        inner_radius = 14
+        color = "#ff0000"
+        opacity = 0.5
+        backdrop_blur = true
+        backdrop_tonemap = true
+        refract = true
+        "##,
+    );
+    let d = &cfg.bar.defaults;
+    assert_eq!(d.left.thickness, 48);
+    assert_eq!(d.right.mode, BarEdgeMode::Corner);
+    assert_eq!(d.right.lip_length, Some(9));
+    assert_eq!(d.inner_radius, Some(14));
+    assert_eq!(d.color, Some(Color32F::new(1.0, 0.0, 0.0, 1.0)));
+    assert_eq!(
+        d.material,
+        BarMaterial { opacity: 0.5, backdrop_tonemap: true, backdrop_blur: true, refract: true }
+    );
+    assert!(cfg.bar.wants_blur());
+}
+
+#[test]
+fn bar_output_override_inherits_unset_keys() {
+    let cfg = bar_config(
+        r#"
+        [bar]
+        enabled = true
+        top_thickness = 40
+        opacity = 0.9
+
+        [bar.output."HDMI-A-1"]
+        top = "None"
+        bottom = "Full"
+        bottom_thickness = 24
+        "#,
+    );
+    let other = cfg.bar.for_output("DP-3");
+    assert_eq!(other.top.mode, BarEdgeMode::Full);
+    let hdmi = cfg.bar.for_output("HDMI-A-1");
+    assert_eq!(hdmi.top.mode, BarEdgeMode::None);
+    assert_eq!(hdmi.bottom.mode, BarEdgeMode::Full);
+    assert_eq!(hdmi.bottom.thickness, 24);
+    assert_eq!(hdmi.top.thickness, 40, "unset keys fall through to [bar]");
+    assert_eq!(hdmi.material.opacity, 0.9);
+    assert_eq!(
+        cfg.bar.insets_for("HDMI-A-1"),
+        crate::bar_geometry::BarInsets { top: 0, bottom: 24, left: 0, right: 0 }
+    );
+    assert_eq!(cfg.bar.insets_for("DP-3").top, 40);
+}
+
+#[test]
+fn bar_corner_without_a_full_neighbour_becomes_none_with_a_warning() {
+    let _ = take_config_diagnostics();
+    let cfg = bar_config(
+        r#"
+        [bar]
+        enabled = true
+        top = "None"
+        left = "Corner"
+        right = "Full"
+        bottom = "None"
+        "#,
+    );
+    assert_eq!(cfg.bar.defaults.left.mode, BarEdgeMode::None);
+    assert_eq!(cfg.bar.defaults.right.mode, BarEdgeMode::Full);
+    let problems = take_config_diagnostics();
+    assert!(
+        problems.iter().any(|p| p.contains("left") && p.contains("Corner")),
+        "expected a warning naming the left edge, got {problems:?}"
+    );
+}
+
+#[test]
+fn bar_override_warning_names_the_output() {
+    let _ = take_config_diagnostics();
+    let _ = bar_config(
+        r#"
+        [bar]
+        enabled = true
+
+        [bar.output."DP-1"]
+        top = "None"
+        "#,
+    );
+    let problems = take_config_diagnostics();
+    assert!(problems.iter().any(|p| p.contains("DP-1")), "got {problems:?}");
+}
+
+#[test]
+fn bar_unparseable_color_warns_and_falls_back_to_theme() {
+    let _ = take_config_diagnostics();
+    let cfg = bar_config("[bar]\nenabled = true\ncolor = \"not a color\"");
+    assert_eq!(cfg.bar.defaults.color, None);
+    assert!(take_config_diagnostics().iter().any(|p| p.contains("bar color")));
+}
+
+#[test]
+fn bar_thickness_is_floored_and_opacity_clamped() {
+    let cfg = bar_config("[bar]\nenabled = true\ntop_thickness = 0\nopacity = 7.0");
+    assert_eq!(cfg.bar.defaults.top.thickness, 1);
+    assert_eq!(cfg.bar.defaults.material.opacity, 1.0);
+}
+
+#[test]
+fn bar_reservation_key_ignores_color_but_tracks_thickness_and_edges() {
+    let a = bar_config("[bar]\nenabled = true");
+    let recolored = bar_config("[bar]\nenabled = true\ncolor = \"#00ff00\"\nopacity = 0.5");
+    assert_eq!(a.bar.reservation_key(), recolored.bar.reservation_key());
+    let thicker = bar_config("[bar]\nenabled = true\ntop_thickness = 50");
+    assert_ne!(a.bar.reservation_key(), thicker.bar.reservation_key());
+    let moved = bar_config("[bar]\nenabled = true\ntop = \"None\"\nbottom = \"Full\"");
+    assert_ne!(a.bar.reservation_key(), moved.bar.reservation_key());
+    let override_changed = bar_config("[bar]\nenabled = true\n[bar.output.\"X\"]\nleft = \"Full\"");
+    assert_ne!(a.bar.reservation_key(), override_changed.bar.reservation_key());
+    let disabled = bar_config("");
+    assert_ne!(a.bar.reservation_key(), disabled.bar.reservation_key());
+}
+
+#[test]
+fn bar_reference_toml_parses_and_matches_the_defaults() {
+    let text = include_str!("../config/default/bar.toml");
+    let table: toml::Table = toml::from_str(text).expect("bar.toml parses");
+    let raw: RawConfig = toml::from_str(&format!(
+        "[layout]\nvisible_columns = 3\n[keybinds]\n\"Alt+h\" = \"RotateColumnsLeft\"\n{}",
+        toml::to_string(&table).unwrap()
+    ))
+    .expect("bar.toml deserializes");
+    let cfg = Config::resolve(raw);
+    assert_eq!(cfg.bar.defaults, bar_config("").bar.defaults, "reference file documents the built-in defaults");
+}

@@ -58,7 +58,7 @@ use smithay::utils::{Buffer as BufferCoords, Logical, Point, Rectangle, Scale, S
 
 use crate::color_management::DecodeKind;
 use crate::cursor::RubixRenderElement;
-use crate::rounding::{GlesAccess, Refraction, RoundMode, RoundedElement, round_shaders};
+use crate::rounding::{CapMask, GlesAccess, Refraction, RoundMode, RoundedElement, round_shaders};
 
 /// How an image is mapped onto an output whose aspect ratio it does not match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
@@ -288,6 +288,10 @@ pub struct WallpaperManager {
     /// into the decoded pixels like `scale`, so a change invalidates the cache
     /// the same way.
     backdrop_blur_radius: u32,
+    /// Whether the cap asks for a frosted backdrop. Kept apart from the
+    /// decoration config, which `resolve` is handed, so a cap-only blur still
+    /// builds the blurred buffer.
+    cap_blur: bool,
     /// Handed to worker threads to send results back onto the event loop.
     /// `None` in tests and before `main` wires the channel up, in which case
     /// prefetching is simply skipped and swaps decode inline.
@@ -325,6 +329,7 @@ impl Default for WallpaperManager {
             sdr_reference_nits: crate::hdr_shaders::SDR_WHITE_NITS,
             backdrop_luminance_nits: crate::hdr_shaders::SDR_WHITE_NITS,
             backdrop_blur_radius: 0,
+            cap_blur: false,
             slideshow: None,
             prefetch: None,
             inflight: None,
@@ -370,7 +375,8 @@ impl WallpaperManager {
         // skips the decode-time blur pass entirely on the overwhelmingly
         // common case where nobody has opted in, same idea as `scale` above:
         // baked into the pixels, so a change re-decodes.
-        let blur_enabled = decoration.active.backdrop_blur
+        let blur_enabled = self.cap_blur
+            || decoration.active.backdrop_blur
             || decoration.inactive.backdrop_blur
             || decoration.rules.iter().any(|r| {
                 r.active.backdrop_blur == Some(true) || r.inactive.backdrop_blur == Some(true)
@@ -655,6 +661,12 @@ impl WallpaperManager {
     /// false, which stops palette extraction at the source (see `resolve`,
     /// `set`, `prime_prefetch`) rather than just discarding a computed theme
     /// nobody asked for.
+    /// Must be called before `resolve`, which reads it to decide whether to
+    /// build the blurred buffer.
+    pub(crate) fn set_cap_blur(&mut self, wanted: bool) {
+        self.cap_blur = wanted;
+    }
+
     pub(crate) fn set_theme_params(&mut self, params: Option<crate::theme::ThemeParams>) {
         self.theme_params = params;
         self.recompute_theme();
@@ -842,6 +854,7 @@ impl WallpaperManager {
         hdr_pass: bool,
         sdr_white_nits: f32,
         refraction: Refraction,
+        cap: Option<CapMask>,
     ) -> Option<(DecodeKind, RubixRenderElement<R>)>
     where
         R: Renderer + ImportAll + ImportMem + GlesAccess,
@@ -902,7 +915,11 @@ impl WallpaperManager {
         // and that decode wants the *real* SDR white point, not the backdrop
         // ceiling. Reachable two ways: `backdrop_blur` on with
         // `backdrop_tonemap` off, and any SDR wallpaper on an HDR output.
-        let Some(mode) = backdrop_program(tonemap, kind, hdr_pass, refract) else {
+        // A cap quad is only correct through the mask, so it always carries a
+        // program; the plain one is what it would have drawn with anyway.
+        let mode = backdrop_program(tonemap, kind, hdr_pass, refract)
+            .or(cap.is_some().then_some(RoundMode::Plain));
+        let Some(mode) = mode else {
             return Some((kind, RubixRenderElement::Memory(element)));
         };
         // A plain decode's uniform is the real SDR white point; the two
@@ -917,11 +934,11 @@ impl WallpaperManager {
         // degradation every other element in the pass suffers from the same
         // failure; there is nothing better available at this point.
         let Some(shaders) = round_shaders(renderer.gles_renderer()) else {
-            return Some((kind, RubixRenderElement::Memory(element)));
+            // An unmasked cap quad would paint a full rectangle over the
+            // desktop, so without shaders it is dropped instead.
+            return cap.is_none().then_some((kind, RubixRenderElement::Memory(element)));
         };
-        Some((
-            kind,
-            RubixRenderElement::RoundedMemory(RoundedElement::new(
+        let rounded = RoundedElement::new(
                 element,
                 &shaders,
                 mode,
@@ -941,8 +958,12 @@ impl WallpaperManager {
                 // wallpaper's median and flattening half the image).
                 reference_nits,
                 refraction,
-            )),
-        ))
+            );
+        let rounded = match cap {
+            Some(cap) => rounded.with_cap(cap),
+            None => rounded,
+        };
+        Some((kind, RubixRenderElement::RoundedMemory(rounded)))
     }
 }
 

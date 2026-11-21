@@ -364,6 +364,14 @@ pub(crate) struct BorderRingElement {
     inner: PixelShaderElement,
 }
 
+impl BorderRingElement {
+    /// Lets other chrome (the bar's cap) draw a pixel shader through the same
+    /// `GlesAccess` routing without a second wrapper type.
+    pub(crate) fn new(inner: PixelShaderElement) -> Self {
+        Self { inner }
+    }
+}
+
 impl Element for BorderRingElement {
     fn id(&self) -> &Id {
         self.inner.id()

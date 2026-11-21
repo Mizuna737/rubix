@@ -78,12 +78,20 @@ use crate::hdr_shaders::{DECODE_HDR_PQ, DECODE_SDR, DECODE_WINDOWS_SCRGB};
 /// badly at small radii. Textures are premultiplied, so scaling the whole
 /// colour by the mask is correct.
 const ROUNDING_GLSL: &str = r#"
+float rubixCapAlpha();
 uniform float rubix_radius;
 uniform vec2 rubix_win_size;
 uniform vec2 rubix_elem_offset;
 uniform vec2 rubix_elem_size;
 
 float rubixCornerAlpha() {
+    // The cap replaces the window mask outright: its shape is the screen minus
+    // a hole, not a rounded rect. `v_coords` is texture space and a backdrop
+    // quad is a crop of the wallpaper, so the refraction mapping (the same
+    // one that anchors the facets) is what recovers element-local pixels.
+    if (rubix_cap_on > 0.5) {
+        return rubixCapAlpha();
+    }
     if (rubix_radius <= 0.0) {
         return 1.0;
     }
@@ -95,6 +103,45 @@ float rubixCornerAlpha() {
     vec2 q = abs(p - h) - (h - vec2(r));
     float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
     return 1.0 - smoothstep(-0.5, 0.5, d);
+}
+
+"#;
+
+/// The cap's shape as a signed-distance field, shared by the texture programs
+/// (backdrop quads) and the cap's own pixel shader (the color fill) so the two
+/// can never disagree about where the edge is.
+///
+/// The cap is the screen minus a rounded rect (the "hole"), so coverage is
+/// just the hole's distance field, anti-aliased over one pixel. `p` is in
+/// output-physical pixels; the hole bounds and radii arrive in the same units.
+/// Radii are ordered top-left, top-right, bottom-right, bottom-left. A zero
+/// radius degenerates to a plain box.
+pub(crate) const CAP_SDF_GLSL: &str = r#"
+uniform float rubix_cap_on;
+uniform vec4 rubix_cap_hole;
+uniform vec4 rubix_cap_radii;
+uniform vec2 rubix_cap_origin;
+
+float rubixCapCoverage(vec2 p) {
+    vec2 centre = (rubix_cap_hole.xy + rubix_cap_hole.zw) * 0.5;
+    vec2 half_size = max((rubix_cap_hole.zw - rubix_cap_hole.xy) * 0.5, vec2(0.0));
+    vec2 rel = p - centre;
+    float r = rel.x < 0.0
+        ? (rel.y < 0.0 ? rubix_cap_radii.x : rubix_cap_radii.w)
+        : (rel.y < 0.0 ? rubix_cap_radii.y : rubix_cap_radii.z);
+    vec2 q = abs(rel) - half_size + vec2(r);
+    float d = min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;
+    return smoothstep(-0.5, 0.5, d);
+}
+
+"#;
+
+/// Texture-program side of the cap mask, defined after `REFRACT_GLSL` because
+/// it reads that block's uv mapping uniforms.
+const CAP_TEXTURE_GLSL: &str = r#"
+float rubixCapAlpha() {
+    vec2 local = (v_coords - rubix_refract_uv_origin) / rubix_refract_uv_per_px;
+    return rubixCapCoverage(local + rubix_cap_origin);
 }
 
 "#;
@@ -336,7 +383,7 @@ fn with_rubix_stages(source: &str) -> String {
     let refracted = source.replace("texture2D(tex, v_coords)", "rubixSampleRefracted()");
     let spliced = refracted.replace(
         "void main() {",
-        &format!("{ROUNDING_GLSL}{REFRACT_GLSL}void main() {{"),
+        &format!("{CAP_SDF_GLSL}{ROUNDING_GLSL}{REFRACT_GLSL}{CAP_TEXTURE_GLSL}void main() {{"),
     );
     if spliced.contains("* alpha;") {
         spliced.replace("* alpha;", "* alpha * rubixCornerAlpha();")
@@ -345,7 +392,7 @@ fn with_rubix_stages(source: &str) -> String {
     }
 }
 
-fn uniform_names() -> [UniformName<'static>; 9] {
+fn uniform_names() -> [UniformName<'static>; 13] {
     [
         UniformName::new("rubix_radius", UniformType::_1f),
         UniformName::new("rubix_win_size", UniformType::_2f),
@@ -360,6 +407,12 @@ fn uniform_names() -> [UniformName<'static>; 9] {
         UniformName::new("rubix_refract_uv_per_px", UniformType::_2f),
         UniformName::new("rubix_refract_facet_size", UniformType::_1f),
         UniformName::new("rubix_refract_dispersion", UniformType::_1f),
+        // Left unset by every window element, which reads as 0 and so as "no
+        // cap mask".
+        UniformName::new("rubix_cap_on", UniformType::_1f),
+        UniformName::new("rubix_cap_hole", UniformType::_4f),
+        UniformName::new("rubix_cap_radii", UniformType::_4f),
+        UniformName::new("rubix_cap_origin", UniformType::_2f),
     ]
 }
 
@@ -520,6 +573,18 @@ pub(crate) enum RoundMode {
     TonemapAbs10k(DecodeKind),
 }
 
+/// Where the cap's hole is, for masking a texture element to the cap's shape.
+/// Everything is output-physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CapMask {
+    /// `[x0, y0, x1, y1]`.
+    pub hole: [f32; 4],
+    /// Top-left, top-right, bottom-right, bottom-left.
+    pub radii: [f32; 4],
+    /// Where the masked element's own top-left sits on the output.
+    pub origin: (f32, f32),
+}
+
 /// Per-element refraction parameters, in the element's own **physical** pixel
 /// space -- the caller scales logical config values by the output scale before
 /// building this, so the shader works in one space only.
@@ -639,6 +704,24 @@ impl<E: Element> RoundedElement<E> {
             uniforms,
             masked: radius > 0.0,
         }
+    }
+
+    /// Mask this element to the cap's shape instead of a window's rounded
+    /// rect. The element must carry a refraction mapping (`uv_origin`,
+    /// `uv_per_px`), which is how the shader recovers pixel positions.
+    pub(crate) fn with_cap(mut self, cap: CapMask) -> Self {
+        self.uniforms.push(Uniform::new("rubix_cap_on", 1.0_f32));
+        self.uniforms.push(Uniform::new(
+            "rubix_cap_hole",
+            (cap.hole[0], cap.hole[1], cap.hole[2], cap.hole[3]),
+        ));
+        self.uniforms.push(Uniform::new(
+            "rubix_cap_radii",
+            (cap.radii[0], cap.radii[1], cap.radii[2], cap.radii[3]),
+        ));
+        self.uniforms.push(Uniform::new("rubix_cap_origin", cap.origin));
+        self.masked = true;
+        self
     }
 
     /// The wrapper used purely as a program installer, with no rounding.
@@ -1235,6 +1318,7 @@ fn decorate_window<R>(
             backdrop_hdr_pass(mode),
             state.sdr_white_nits,
             refraction,
+            None,
         ) {
             backdrops.push(quad);
         }
@@ -1515,6 +1599,10 @@ mod tests {
             "rubix_refract_uv_per_px",
             "rubix_refract_facet_size",
             "rubix_refract_dispersion",
+            "rubix_cap_on",
+            "rubix_cap_hole",
+            "rubix_cap_radii",
+            "rubix_cap_origin",
         ] {
             assert!(names.contains(&expected), "missing uniform {expected}");
         }
@@ -1537,6 +1625,13 @@ mod tests {
                 out.contains("rubixCornerAlpha();"),
                 "{name}: mask never applied to the output"
             );
+            // The cap mask reads the refraction uv uniforms, so its definition
+            // has to come after their declaration while the window mask's
+            // call site comes before it -- hence the prototype.
+            let proto = out.find("float rubixCapAlpha();").expect("prototype missing");
+            let uv = out.find("uniform vec2 rubix_refract_uv_origin").expect("uv uniform missing");
+            let def = out.find("float rubixCapAlpha() {").expect("definition missing");
+            assert!(proto < uv && uv < def, "{name}: cap mask splice out of order");
         }
     }
 

@@ -207,13 +207,6 @@ pub struct IndicatorsConfig {
     pub color: Color32F,
 }
 
-/// Which screen edge the bar occupies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-pub enum BarPosition {
-    Top,
-    Bottom,
-}
-
 /// Which animation, if any, modulates a border ring.
 ///
 /// `None` is not merely the default -- it is a distinct code path. A ring
@@ -236,21 +229,113 @@ pub enum BorderEffect {
     Comet,
 }
 
+/// How one screen edge takes part in the cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
+pub enum BarEdgeMode {
+    /// Nothing is drawn on this edge.
+    #[default]
+    None,
+    /// A lip that grows from an adjacent `Full` edge just far enough to finish
+    /// the inner curve. Reserves nothing. Without a `Full` neighbour it is
+    /// treated as `None`.
+    Corner,
+    /// The whole edge, reserving `thickness` of screen space.
+    Full,
+}
+
+/// One edge of the cap, resolved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarEdge {
+    pub mode: BarEdgeMode,
+    /// Logical px. Only a `Full` edge uses it.
+    pub thickness: u32,
+    /// Logical px along the edge. `None` is "just far enough to finish the
+    /// inner curve". Only a `Corner` edge uses it.
+    pub lip_length: Option<u32>,
+}
+
+/// The cap's material: the subset of the window decoration material that has
+/// a meaning for a fixed shape. The refraction look and blur radius stay the
+/// decoration's global knobs, so cap and windows always match.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarMaterial {
+    pub opacity: f32,
+    pub backdrop_tonemap: bool,
+    pub backdrop_blur: bool,
+    pub refract: bool,
+}
+
+/// Everything about the cap on one output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarOutputConfig {
+    pub top: BarEdge,
+    pub bottom: BarEdge,
+    pub left: BarEdge,
+    pub right: BarEdge,
+    /// Inner corner radius in logical px. `None` follows the windows:
+    /// `decoration.corner_radius + layout.outer_gap`, concentric with them.
+    pub inner_radius: Option<u32>,
+    pub material: BarMaterial,
+    /// `None` takes the theme's surface color, or a built-in dark fallback.
+    pub color: Option<Color32F>,
+}
+
+impl BarOutputConfig {
+    pub(crate) fn edges(&self) -> crate::bar_geometry::CapEdges {
+        crate::bar_geometry::CapEdges {
+            top: self.top,
+            bottom: self.bottom,
+            left: self.left,
+            right: self.right,
+        }
+    }
+}
+
 /// Resolved `[bar]`. See `config/default/bar.toml` for the on-disk defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarConfig {
-    /// Master switch. `false` draws no bar and reserves no strip, so windows
+    /// Master switch. `false` draws no cap and reserves nothing, so windows
     /// tile to the full output.
     pub enabled: bool,
-    /// Which edge the strip sits on.
-    pub position: BarPosition,
-    /// Strip thickness in logical pixels. Windows tile beneath it.
-    pub height: u32,
-    /// Text size in logical pixels.
-    pub font_size: f32,
-    /// The text drawn in the bar. A fixed string for now -- live content
-    /// arrives with the widget system.
-    pub label: String,
+    /// Applies to any output without its own entry in `outputs`.
+    pub defaults: BarOutputConfig,
+    /// `[bar.output."<name>"]` entries, already layered over the defaults.
+    pub outputs: HashMap<String, BarOutputConfig>,
+}
+
+impl BarConfig {
+    pub fn for_output(&self, name: &str) -> &BarOutputConfig {
+        self.outputs.get(name).unwrap_or(&self.defaults)
+    }
+
+    /// Whether any output asks for a frosted backdrop.
+    pub(crate) fn wants_blur(&self) -> bool {
+        self.enabled
+            && std::iter::once(&self.defaults)
+                .chain(self.outputs.values())
+                .any(|o| o.material.backdrop_blur)
+    }
+
+    /// Screen space the cap reserves on `name`; all zero while disabled.
+    pub(crate) fn insets_for(&self, name: &str) -> crate::bar_geometry::BarInsets {
+        if !self.enabled {
+            return crate::bar_geometry::BarInsets::default();
+        }
+        crate::bar_geometry::reserved_insets(&self.for_output(name).edges())
+    }
+
+    /// Everything that moves tiled windows, for deciding whether a reload
+    /// needs a re-layout. Sorted so equal configs compare equal.
+    pub(crate) fn reservation_key(&self) -> Vec<(String, crate::bar_geometry::BarInsets)> {
+        let mut key: Vec<_> = self
+            .outputs
+            .keys()
+            .map(|name| (name.clone(), self.insets_for(name)))
+            .collect();
+        key.sort_by(|a, b| a.0.cmp(&b.0));
+        key.push((String::new(), self.insets_for("")));
+        key
+    }
 }
 
 /// Resolved `[idle]`. See `config/default/` for the on-disk defaults.
@@ -716,53 +801,117 @@ fn default_inhibit_when_fullscreen() -> bool {
 }
 
 // Optional section: a config omitting `[bar]` parses fine, taking the
-// defaults below -- `enabled = false`, so the bar is invisible until the user
+// defaults below -- `enabled = false`, so the cap is invisible until the user
 // opts in.
-#[derive(Deserialize)]
-struct RawBar {
-    #[serde(default = "default_bar_enabled")]
-    enabled: bool,
-    #[serde(default = "default_bar_position")]
-    position: BarPosition,
-    #[serde(default = "default_bar_height")]
-    height: u32,
-    #[serde(default = "default_bar_font_size")]
-    font_size: f32,
-    #[serde(default = "default_bar_label")]
-    label: String,
+//
+// Every setting is an `Option` so `[bar.output."<name>"]` can override just
+// the keys it names and inherit the rest.
+#[derive(Deserialize, Default, Clone)]
+struct RawBarSettings {
+    top: Option<BarEdgeMode>,
+    bottom: Option<BarEdgeMode>,
+    left: Option<BarEdgeMode>,
+    right: Option<BarEdgeMode>,
+    top_thickness: Option<u32>,
+    bottom_thickness: Option<u32>,
+    left_thickness: Option<u32>,
+    right_thickness: Option<u32>,
+    top_lip_length: Option<u32>,
+    bottom_lip_length: Option<u32>,
+    left_lip_length: Option<u32>,
+    right_lip_length: Option<u32>,
+    inner_radius: Option<u32>,
+    color: Option<String>,
+    opacity: Option<f32>,
+    backdrop_tonemap: Option<bool>,
+    backdrop_blur: Option<bool>,
+    refract: Option<bool>,
 }
 
-impl Default for RawBar {
-    fn default() -> Self {
-        RawBar {
-            enabled: default_bar_enabled(),
-            position: default_bar_position(),
-            height: default_bar_height(),
-            font_size: default_bar_font_size(),
-            label: default_bar_label(),
+impl RawBarSettings {
+    /// `over`'s keys win; anything `over` leaves unset falls through to `self`.
+    fn layered(&self, over: &RawBarSettings) -> RawBarSettings {
+        RawBarSettings {
+            top: over.top.or(self.top),
+            bottom: over.bottom.or(self.bottom),
+            left: over.left.or(self.left),
+            right: over.right.or(self.right),
+            top_thickness: over.top_thickness.or(self.top_thickness),
+            bottom_thickness: over.bottom_thickness.or(self.bottom_thickness),
+            left_thickness: over.left_thickness.or(self.left_thickness),
+            right_thickness: over.right_thickness.or(self.right_thickness),
+            top_lip_length: over.top_lip_length.or(self.top_lip_length),
+            bottom_lip_length: over.bottom_lip_length.or(self.bottom_lip_length),
+            left_lip_length: over.left_lip_length.or(self.left_lip_length),
+            right_lip_length: over.right_lip_length.or(self.right_lip_length),
+            inner_radius: over.inner_radius.or(self.inner_radius),
+            color: over.color.clone().or_else(|| self.color.clone()),
+            opacity: over.opacity.or(self.opacity),
+            backdrop_tonemap: over.backdrop_tonemap.or(self.backdrop_tonemap),
+            backdrop_blur: over.backdrop_blur.or(self.backdrop_blur),
+            refract: over.refract.or(self.refract),
         }
     }
 }
 
-fn default_bar_enabled() -> bool {
-    false
+// The settings are spelled out here rather than `#[serde(flatten)]`ed from
+// `RawBarSettings`: the config schema test scrapes this struct's fields, and
+// flatten would hide them from it.
+#[derive(Deserialize, Default)]
+struct RawBar {
+    #[serde(default)]
+    enabled: bool,
+    top: Option<BarEdgeMode>,
+    bottom: Option<BarEdgeMode>,
+    left: Option<BarEdgeMode>,
+    right: Option<BarEdgeMode>,
+    top_thickness: Option<u32>,
+    bottom_thickness: Option<u32>,
+    left_thickness: Option<u32>,
+    right_thickness: Option<u32>,
+    top_lip_length: Option<u32>,
+    bottom_lip_length: Option<u32>,
+    left_lip_length: Option<u32>,
+    right_lip_length: Option<u32>,
+    inner_radius: Option<u32>,
+    color: Option<String>,
+    opacity: Option<f32>,
+    backdrop_tonemap: Option<bool>,
+    backdrop_blur: Option<bool>,
+    refract: Option<bool>,
+    // Singular to match the `[bar.output."<name>"]` header, same convention as
+    // `[[output]]`.
+    #[serde(default)]
+    output: HashMap<String, RawBarSettings>,
 }
 
-fn default_bar_position() -> BarPosition {
-    BarPosition::Top
+impl RawBar {
+    fn settings(&self) -> RawBarSettings {
+        RawBarSettings {
+            top: self.top.clone(),
+            bottom: self.bottom.clone(),
+            left: self.left.clone(),
+            right: self.right.clone(),
+            top_thickness: self.top_thickness.clone(),
+            bottom_thickness: self.bottom_thickness.clone(),
+            left_thickness: self.left_thickness.clone(),
+            right_thickness: self.right_thickness.clone(),
+            top_lip_length: self.top_lip_length.clone(),
+            bottom_lip_length: self.bottom_lip_length.clone(),
+            left_lip_length: self.left_lip_length.clone(),
+            right_lip_length: self.right_lip_length.clone(),
+            inner_radius: self.inner_radius.clone(),
+            color: self.color.clone(),
+            opacity: self.opacity.clone(),
+            backdrop_tonemap: self.backdrop_tonemap.clone(),
+            backdrop_blur: self.backdrop_blur.clone(),
+            refract: self.refract.clone(),
+        }
+    }
 }
 
-fn default_bar_height() -> u32 {
-    32
-}
+const DEFAULT_BAR_THICKNESS: u32 = 32;
 
-fn default_bar_font_size() -> f32 {
-    14.0
-}
-
-fn default_bar_label() -> String {
-    "rubix".to_string()
-}
 
 fn default_duration_ms() -> u64 {
     250
@@ -864,16 +1013,7 @@ impl Config {
                 inhibit_when_fullscreen: raw.idle.inhibit_when_fullscreen,
             },
             theme: resolve_theme(raw.theme, sdr_white_nits),
-            bar: BarConfig {
-                enabled: raw.bar.enabled,
-                position: raw.bar.position,
-                // Clamped rather than rejected: a `0` height would mean "no
-                // strip reserved but still drawn", which is a worse failure
-                // mode than just floor-clamping the knob.
-                height: raw.bar.height.max(1),
-                font_size: raw.bar.font_size.max(1.0),
-                label: raw.bar.label,
-            },
+            bar: resolve_bar(raw.bar),
             indicators: IndicatorsConfig {
                 enabled: raw.indicators.enabled,
                 width: raw.indicators.width,
@@ -1748,6 +1888,66 @@ fn resolve_effect_depth(v: f32) -> f32 {
 
 fn resolve_effect_fps(v: u32) -> u32 {
     v.clamp(1, 240)
+}
+
+fn resolve_bar(raw: RawBar) -> BarConfig {
+    let base = raw.settings();
+    let defaults = resolve_bar_settings(&base, "");
+    let outputs = raw
+        .output
+        .into_iter()
+        .map(|(name, over)| {
+            let resolved = resolve_bar_settings(&base.layered(&over), &format!(" for output {name}"));
+            (name, resolved)
+        })
+        .collect();
+    BarConfig { enabled: raw.enabled, defaults, outputs }
+}
+
+/// `scope` only decorates warnings (empty for the defaults).
+fn resolve_bar_settings(raw: &RawBarSettings, scope: &str) -> BarOutputConfig {
+    use BarEdgeMode::*;
+    let declared = [
+        raw.top.unwrap_or(Full),
+        raw.bottom.unwrap_or(None),
+        raw.left.unwrap_or(Corner),
+        raw.right.unwrap_or(Corner),
+    ];
+    let modes = crate::bar_geometry::effective_modes(declared);
+    for ((name, was), now) in ["top", "bottom", "left", "right"].into_iter().zip(declared).zip(modes) {
+        if was != now {
+            note_config_problem(format!(
+                "bar{scope}: {name} = Corner needs a Full edge on an adjacent side; treating it as None"
+            ));
+        }
+    }
+    // A Full edge is floored at 1px: zero would draw a cap that reserves
+    // nothing, which is what `None` is for.
+    let edge = |mode: BarEdgeMode, thickness: Option<u32>, lip: Option<u32>| BarEdge {
+        mode,
+        thickness: thickness.unwrap_or(DEFAULT_BAR_THICKNESS).max(1),
+        lip_length: lip,
+    };
+    BarOutputConfig {
+        top: edge(modes[0], raw.top_thickness, raw.top_lip_length),
+        bottom: edge(modes[1], raw.bottom_thickness, raw.bottom_lip_length),
+        left: edge(modes[2], raw.left_thickness, raw.left_lip_length),
+        right: edge(modes[3], raw.right_thickness, raw.right_lip_length),
+        inner_radius: raw.inner_radius,
+        material: BarMaterial {
+            opacity: resolve_opacity(raw.opacity.unwrap_or(1.0)),
+            backdrop_tonemap: raw.backdrop_tonemap.unwrap_or(false),
+            backdrop_blur: raw.backdrop_blur.unwrap_or(false),
+            refract: raw.refract.unwrap_or(false),
+        },
+        color: raw.color.as_deref().and_then(|text| {
+            let parsed = parse_color(text);
+            if parsed.is_none() {
+                note_config_problem(format!("unparseable bar color {text:?}{scope}; using the theme color"));
+            }
+            parsed
+        }),
+    }
 }
 
 fn resolve_indicator_color(text: &str) -> Color32F {

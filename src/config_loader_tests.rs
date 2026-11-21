@@ -178,6 +178,19 @@ fn keybinds_contents_are_never_reported_as_unknown() {
 }
 
 #[test]
+fn indicators_keys_are_known() {
+    let mut table = toml::Table::new();
+    let mut indicators = toml::Table::new();
+    indicators.insert("enabled".to_string(), toml::Value::Boolean(true));
+    indicators.insert("width".to_string(), toml::Value::Integer(2));
+    indicators.insert("color".to_string(), toml::Value::String("#ffffff".to_string()));
+    table.insert("indicators".to_string(), toml::Value::Table(indicators));
+
+    let problems = check_unknown_keys(&table, &Provenance::new());
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
 fn a_known_key_never_gets_reported() {
     let mut table = toml::Table::new();
     let mut layout = toml::Table::new();

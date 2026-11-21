@@ -217,11 +217,19 @@ where
     let mut tweens = tweens;
     let mut tween_backdrops = tween_backdrops;
 
-    // Compositor-drawn bar: above every window and animation, below
+    // Compositor-drawn cap: above every window and animation, below
     // layer-shell top/overlay (notifications, launchers still draw over it).
-    let mut bar = crate::bar::bar_elements(state, renderer, output, opts.scale);
-    // Compositor chrome, never client HDR content, so it is always wrapped
-    // `Decode(Sdr)` on the HDR composite pass -- same treatment as the cursor.
+    let mut bar = crate::bar::bar_elements(
+        state,
+        renderer,
+        output,
+        opts.scale,
+        opts.space_mode,
+        space_tonemap,
+    );
+    // The cap's own elements carry their programs (a masked backdrop quad, a
+    // pixel shader in the destination's color space), so the wrap below is
+    // a no-op for them.
     bar = match opts.wrap {
         WrapMode::HdrComposite { round, .. } => bar
             .into_iter()

@@ -389,11 +389,30 @@ const THEME_SCHEMA: &[(&str, Schema)] = &[
 
 const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("enabled", Schema::Leaf),
-    ("position", Schema::Leaf),
-    ("height", Schema::Leaf),
-    ("font_size", Schema::Leaf),
-    ("label", Schema::Leaf),
+    ("top", Schema::Leaf),
+    ("bottom", Schema::Leaf),
+    ("left", Schema::Leaf),
+    ("right", Schema::Leaf),
+    ("top_thickness", Schema::Leaf),
+    ("bottom_thickness", Schema::Leaf),
+    ("left_thickness", Schema::Leaf),
+    ("right_thickness", Schema::Leaf),
+    ("top_lip_length", Schema::Leaf),
+    ("bottom_lip_length", Schema::Leaf),
+    ("left_lip_length", Schema::Leaf),
+    ("right_lip_length", Schema::Leaf),
+    ("inner_radius", Schema::Leaf),
+    ("color", Schema::Leaf),
+    ("opacity", Schema::Leaf),
+    ("backdrop_tonemap", Schema::Leaf),
+    ("backdrop_blur", Schema::Leaf),
+    ("refract", Schema::Leaf),
+    // Keyed by connector name, so the keys cannot be listed.
+    ("output", Schema::FreeForm),
 ];
+
+const INDICATORS_SCHEMA: &[(&str, Schema)] =
+    &[("enabled", Schema::Leaf), ("width", Schema::Leaf), ("color", Schema::Leaf)];
 
 const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("layout", Schema::Table(LAYOUT_SCHEMA)),
@@ -410,6 +429,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("idle", Schema::Table(IDLE_SCHEMA)),
     ("theme", Schema::Table(THEME_SCHEMA)),
     ("bar", Schema::Table(BAR_SCHEMA)),
+    ("indicators", Schema::Table(INDICATORS_SCHEMA)),
 ];
 
 /// Report every key in `table` that `RawConfig` does not recognise, naming
