@@ -4,6 +4,7 @@ mod handlers;
 mod bar;
 mod bar_geometry;
 mod bar_layout;
+mod bar_minimap;
 mod bar_modules;
 mod bar_runtime;
 mod bar_scene;

@@ -407,6 +407,16 @@ const BAR_PERCENT_SCHEMA: &[(&str, Schema)] =
     ("level_bar_nits_track", Schema::Leaf),
 ];
 
+const BAR_MINIMAP_SCHEMA: &[(&str, Schema)] = &[
+    ("max_depth", Schema::Leaf),
+    ("cell_width", Schema::Leaf),
+    ("cell_height", Schema::Leaf),
+    ("cell_gap", Schema::Leaf),
+    ("band_nits", Schema::Leaf),
+    ("focus_nits", Schema::Leaf),
+    ("glow", Schema::Leaf),
+];
+
 const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("enabled", Schema::Leaf),
     ("top", Schema::Leaf),
@@ -438,9 +448,12 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("pill_color", Schema::Leaf),
     ("pill_radius", Schema::Leaf),
     ("pill_padding", Schema::Leaf),
+    ("edge_glow", Schema::Leaf),
+    ("edge_glow_nits", Schema::Leaf),
     ("clock", Schema::Table(BAR_CLOCK_SCHEMA)),
     ("cpu", Schema::Table(BAR_PERCENT_SCHEMA)),
     ("memory", Schema::Table(BAR_PERCENT_SCHEMA)),
+    ("minimap", Schema::Table(BAR_MINIMAP_SCHEMA)),
     // Keyed by connector name, so the keys cannot be listed.
     ("output", Schema::FreeForm),
 ];

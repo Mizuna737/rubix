@@ -448,9 +448,20 @@ where
     let rects = crate::indicators::indicator_rects(monitor, monitor.band(), bounds, state.config.outer_gap, cfg.width);
     // (key, ghost, x, y, w, h) in logical coordinates; possibly off-screen.
     let mut lines: Vec<(IndicatorKey, bool, i32, i32, u32, u32)> = Vec::new();
+    // A side of the cap that glows in place of its lines draws none of them.
+    let glow = state.bar_runtime.edge_glow_active(&output.name());
+    let glows = |key: IndicatorKey| match key {
+        IndicatorKey::Top(_) => glow[0],
+        IndicatorKey::Bottom(_) => glow[1],
+        IndicatorKey::LeftEdge => glow[2],
+        IndicatorKey::RightEdge => glow[3],
+    };
     let tweened: Vec<&crate::state::LineDraw> =
-        state.line_draw.iter().filter(|d| d.monitor == monitor_id).collect();
+        state.line_draw.iter().filter(|d| d.monitor == monitor_id && !glows(d.key)).collect();
     for (key, r) in &rects {
+        if glows(*key) {
+            continue;
+        }
         let is_column_line = matches!(key, IndicatorKey::Top(_) | IndicatorKey::Bottom(_));
         if is_column_line && !tweened.is_empty() {
             continue;

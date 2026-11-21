@@ -1,0 +1,356 @@
+//! The minimap bar module: every column as a vertical stack of group cells,
+//! each stack slid so its active group sits on one shared center row (exactly
+//! what is on screen), with a frame around the visible band.
+//!
+//! The layout is pure and works in "abstract" coordinates, `along` the edge and
+//! `across` it. A top or bottom edge maps along to x and across to y; a left or
+//! right edge transposes that, so columns run down the edge and stacks run
+//! across it. Clicking a cell is meant to focus its group; hit-testing is
+//! phase 4, so nothing sends the module events yet.
+
+use std::ops::Range;
+use std::time::Instant;
+
+use crate::bar_layout::Orientation;
+use crate::bar_modules::{BarModule, EdgeInfo, ModuleContext};
+use crate::bar_scene::{AnimHint, BarScene, ItemKind, LocalRect, Rgba};
+use crate::config::BarMinimapConfig;
+use crate::model::grid::Monitor;
+use crate::model::traits::CountWindows;
+use crate::state::Transition;
+
+/// Space between the band frame and the cells it surrounds, and the margin the
+/// strip keeps at both ends so the frame is never clipped.
+const FRAME_PAD: f32 = 2.0;
+/// Clear space kept at the stack tips when fitting depth to the bar's thickness.
+const TIP_MARGIN: f32 = 1.0;
+const FRAME_WIDTH: f32 = 1.0;
+const GLOW_SOFTNESS: f32 = 3.0;
+const DIM_ALPHA: f32 = 0.5;
+const TIP_ALPHA: f32 = 0.4;
+
+const KEY_FRAME: u64 = 1 << 61;
+const KEY_GLOW: u64 = (1 << 61) + 1;
+const GHOST: u64 = 1 << 62;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ColumnSnap {
+    pub id: u32,
+    /// Per group, top to bottom: whether it holds windows.
+    pub filled: Vec<bool>,
+    pub active: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Snapshot {
+    pub columns: Vec<ColumnSnap>,
+    pub band: Range<usize>,
+    /// The column holding keyboard focus.
+    pub focus_col: usize,
+}
+
+pub(crate) fn snapshot_of(grid: Option<&Monitor>) -> Snapshot {
+    let Some(m) = grid else { return Snapshot::default() };
+    Snapshot {
+        columns: m
+            .columns()
+            .iter()
+            .map(|c| ColumnSnap {
+                id: c.id(),
+                filled: c.groups().iter().map(|g| g.count_windows() > 0).collect(),
+                active: c.active_row(),
+            })
+            .collect(),
+        band: m.band(),
+        focus_col: m.active_column(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Metrics {
+    pub along: f32,
+    pub across: f32,
+    pub gap: f32,
+    /// The bar's thickness: the room a stack has across the edge.
+    pub extent: f32,
+    pub max_depth: Option<usize>,
+}
+
+impl Metrics {
+    fn pitch_along(&self) -> f32 {
+        self.along + self.gap
+    }
+
+    fn pitch_across(&self) -> f32 {
+        self.across + self.gap
+    }
+
+    /// Across-position of the center row's cells.
+    pub(crate) fn center_across(&self) -> f32 {
+        (self.extent - self.across) / 2.0
+    }
+
+    /// How many groups fit above (and below) the center row, capped by `max_depth`.
+    pub(crate) fn depth_limit(&self) -> usize {
+        let room = ((self.extent - self.across) / 2.0 - TIP_MARGIN).max(0.0);
+        let fit = (room / self.pitch_across()).floor() as usize;
+        self.max_depth.map_or(fit, |d| d.min(fit))
+    }
+}
+
+/// Along-extent of the whole strip of `columns` columns, frame margin included.
+pub(crate) fn strip_length(columns: usize, m: &Metrics) -> f32 {
+    if columns == 0 {
+        return 0.0;
+    }
+    columns as f32 * m.along + (columns - 1) as f32 * m.gap + 2.0 * FRAME_PAD
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Cell {
+    pub key: u64,
+    pub col: usize,
+    /// Rows below the column's active one (negative: above).
+    pub offset: i32,
+    pub filled: bool,
+    /// Cut off by the depth limit with more groups beyond: drawn faded.
+    pub tip: bool,
+    pub along: f32,
+    pub across: f32,
+}
+
+pub(crate) fn cell_key(col_id: u32, row: usize) -> u64 {
+    ((col_id as u64) << 20) | (row as u64 & 0xF_FFFF)
+}
+
+/// Every drawn cell, columns left to right, each stack shifted so its active
+/// group lands on the center row.
+pub(crate) fn layout_cells(snap: &Snapshot, m: &Metrics) -> Vec<Cell> {
+    let depth = m.depth_limit() as i32;
+    let center = m.center_across();
+    let mut cells = Vec::new();
+    for (i, col) in snap.columns.iter().enumerate() {
+        let along = FRAME_PAD + i as f32 * m.pitch_along();
+        let active = col.active.min(col.filled.len().saturating_sub(1)) as i32;
+        let n = col.filled.len() as i32;
+        for (r, &filled) in col.filled.iter().enumerate() {
+            let offset = r as i32 - active;
+            if offset.abs() > depth {
+                continue;
+            }
+            let more = (offset < 0 && r > 0) || (offset > 0 && r as i32 + 1 < n);
+            cells.push(Cell {
+                key: cell_key(col.id, r),
+                col: i,
+                offset,
+                filled,
+                tip: offset != 0 && offset.abs() == depth && more,
+                along,
+                across: center + offset as f32 * m.pitch_across(),
+            });
+        }
+    }
+    cells
+}
+
+/// A rect in abstract (along, across) terms, turned into the module's local x/y.
+pub(crate) fn to_local(orientation: Orientation, along: f32, across: f32, a_len: f32, c_len: f32) -> LocalRect {
+    match orientation {
+        Orientation::Horizontal => LocalRect::new(along, across, a_len, c_len),
+        Orientation::Vertical => LocalRect::new(across, along, c_len, a_len),
+    }
+}
+
+/// The along-shift that takes a column which wraps through the strip's ends
+/// from `from` to `to` without crossing the middle, mirroring
+/// `RubixState::plan_rotate_move`: `Some(wrap_delta)` when the straight move
+/// opposes the rotation (`right`: content moves toward larger along).
+pub(crate) fn wrap_delta(from: f32, to: f32, right: bool, strip: f32) -> Option<f32> {
+    let long = to - from;
+    let wraps = if right { long < -0.01 } else { long > 0.01 };
+    wraps.then(|| if long > 0.0 { long - strip } else { long + strip })
+}
+
+struct Motion {
+    until: Instant,
+    transition: Option<Transition>,
+}
+
+pub(crate) struct MinimapModule {
+    cfg: BarMinimapConfig,
+    snap: Snapshot,
+    prev: Option<Snapshot>,
+    motion: Option<Motion>,
+}
+
+impl MinimapModule {
+    pub(crate) fn new(cfg: BarMinimapConfig) -> Self {
+        Self { cfg, snap: Snapshot::default(), prev: None, motion: None }
+    }
+
+    fn metrics(&self, thickness: f32) -> Metrics {
+        Metrics {
+            along: self.cfg.cell_width,
+            across: self.cfg.cell_height,
+            gap: self.cfg.cell_gap,
+            extent: thickness,
+            max_depth: self.cfg.max_depth.map(|d| d as usize),
+        }
+    }
+
+    fn cell_kind(&self, cell: &Cell, snap: &Snapshot, ctx: &ModuleContext, m: &Metrics) -> ItemKind {
+        let focused = cell.col == snap.focus_col && cell.offset == 0;
+        let in_band = snap.band.contains(&cell.col);
+        let lit = cell.offset == 0 && in_band;
+        let mut color: Rgba = if focused { ctx.palette.accent } else { ctx.palette.text };
+        if !focused && !lit {
+            color[3] *= DIM_ALPHA;
+        }
+        if cell.tip {
+            color[3] *= TIP_ALPHA;
+        }
+        let nits = if focused {
+            self.cfg.focus_nits
+        } else if lit {
+            self.cfg.band_nits
+        } else {
+            None
+        };
+        let radii = [m.along.min(m.across) * 0.3; 4];
+        if cell.filled {
+            ItemKind::Shape { radii, color, nits }
+        } else {
+            ItemKind::Outline { radii, color, width: 1.0, nits }
+        }
+    }
+}
+
+impl BarModule for MinimapModule {
+    fn tick(&mut self, ctx: &ModuleContext) {
+        let now = snapshot_of(ctx.grid);
+        if now == self.snap {
+            return;
+        }
+        if self.snap.columns.is_empty() {
+            self.snap = now;
+            return;
+        }
+        self.prev = Some(std::mem::replace(&mut self.snap, now));
+        self.motion = Some(Motion { until: ctx.now + ctx.anim_duration, transition: ctx.transition });
+    }
+
+    fn wants_grid(&self) -> bool {
+        true
+    }
+
+    fn size_request(&self, _ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {
+        strip_length(self.snap.columns.len(), &self.metrics(edge.thickness))
+    }
+
+    fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, _length: f32) -> BarScene {
+        let mut scene = BarScene::default();
+        let snap = &self.snap;
+        if snap.columns.is_empty() {
+            return scene;
+        }
+        let m = self.metrics(edge.thickness);
+        let o = edge.orientation;
+        let cells = layout_cells(snap, &m);
+
+        if !snap.band.is_empty() {
+            let along = FRAME_PAD + snap.band.start as f32 * m.pitch_along() - FRAME_PAD;
+            let a_len = snap.band.len() as f32 * m.along + (snap.band.len() - 1) as f32 * m.gap + 2.0 * FRAME_PAD;
+            let across = m.center_across() - FRAME_PAD;
+            let c_len = m.across + 2.0 * FRAME_PAD;
+            let radii = [FRAME_PAD + 1.0; 4];
+            if self.cfg.glow {
+                let mut color = ctx.palette.accent;
+                color[3] *= 0.5;
+                scene.push(
+                    KEY_GLOW,
+                    to_local(o, along + GLOW_SOFTNESS, across + GLOW_SOFTNESS, (a_len - 2.0 * GLOW_SOFTNESS).max(1.0), (c_len - 2.0 * GLOW_SOFTNESS).max(1.0)),
+                    ItemKind::Glow { radii, color, softness: GLOW_SOFTNESS, nits: self.cfg.band_nits },
+                );
+            }
+            scene.push(
+                KEY_FRAME,
+                to_local(o, along, across, a_len, c_len),
+                ItemKind::Outline { radii, color: ctx.palette.text, width: FRAME_WIDTH, nits: self.cfg.band_nits },
+            );
+        }
+
+        let motion = self.motion.as_ref().filter(|mo| ctx.now < mo.until);
+        let prev_cells: Vec<Cell> = match (&self.prev, motion) {
+            (Some(p), Some(_)) => layout_cells(p, &m),
+            _ => Vec::new(),
+        };
+        let transition = motion.and_then(|mo| mo.transition);
+        let strip = self.snap.columns.len() as f32 * m.pitch_along();
+        let local = |c: &Cell, shift_along: f32, shift_across: f32| {
+            to_local(o, c.along + shift_along, c.across + shift_across, m.along, m.across)
+        };
+
+        for cell in &cells {
+            let kind = self.cell_kind(cell, snap, ctx, &m);
+            let before = prev_cells.iter().find(|p| p.key == cell.key);
+            let mut hint = AnimHint::default();
+            match (transition, before) {
+                (Some(Transition::Rotate { right }), Some(p)) => {
+                    if let Some(w) = wrap_delta(p.along, cell.along, right, strip) {
+                        hint.from_rect = Some(local(cell, -w, 0.0));
+                        hint.from_alpha = Some(0.0);
+                        let prev_snap = self.prev.as_ref().unwrap_or(snap);
+                        let ghost_kind = self.cell_kind(p, prev_snap, ctx, &m);
+                        scene.push_hinted(
+                            cell.key | GHOST,
+                            local(p, w, 0.0),
+                            ghost_kind,
+                            AnimHint { from_rect: Some(local(p, 0.0, 0.0)), from_alpha: Some(1.0), to_alpha: Some(0.0), ..AnimHint::default() },
+                        );
+                    }
+                }
+                (Some(Transition::Scroll { down }), None) if self.column_scrolled(cell.col) => {
+                    let dir = if down { 1.0 } else { -1.0 };
+                    hint.from_rect = Some(local(cell, 0.0, dir * m.pitch_across()));
+                    hint.from_alpha = Some(0.0);
+                }
+                _ => {}
+            }
+            scene.push_hinted(cell.key, local(cell, 0.0, 0.0), kind, hint);
+        }
+
+        if let (Some(Transition::Scroll { down }), Some(prev_snap)) = (transition, self.prev.as_ref()) {
+            let dir = if down { -1.0 } else { 1.0 };
+            for p in &prev_cells {
+                let Some(col) = prev_snap.columns.get(p.col) else { continue };
+                let scrolled = self.snap.columns.iter().find(|c| c.id == col.id).is_some_and(|c| c.active != col.active);
+                if !scrolled || cells.iter().any(|c| c.key == p.key) {
+                    continue;
+                }
+                scene.push_hinted(
+                    p.key | GHOST,
+                    local(p, 0.0, dir * m.pitch_across()),
+                    self.cell_kind(p, prev_snap, ctx, &m),
+                    AnimHint { from_rect: Some(local(p, 0.0, 0.0)), from_alpha: Some(1.0), to_alpha: Some(0.0), ..AnimHint::default() },
+                );
+            }
+        }
+        scene
+    }
+
+    fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
+        None
+    }
+}
+
+impl MinimapModule {
+    /// Whether the column at current index `col` has a different active group than before.
+    fn column_scrolled(&self, col: usize) -> bool {
+        let (Some(prev), Some(now)) = (self.prev.as_ref(), self.snap.columns.get(col)) else { return false };
+        prev.columns.iter().find(|c| c.id == now.id).is_some_and(|c| c.active != now.active)
+    }
+}
+
+#[cfg(test)]
+#[path = "bar_minimap_tests.rs"]
+mod tests;

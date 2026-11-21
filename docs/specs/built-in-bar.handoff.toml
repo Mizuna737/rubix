@@ -1,18 +1,18 @@
 # Machine-readable map of the built-in bar ("the cap") for the next phase's agent.
-# Each phase updates this file in place. Line numbers are as of the end of phase 2.
+# Each phase updates this file in place. Line numbers are as of the end of phase 2 (phase 3 entries have none).
 # Spec: docs/specs/built-in-bar.md
 
 [status]
-phase_done = 2
-tests = "763 passed, 1 ignored (690 + 1 before phase 2; +73). Debug build and test; release not run this phase."
+phase_done = 3
+tests = "770 passed, 1 ignored (763 + 7 minimap layout tests). Debug build and test; release not run."
 build = "cargo build clean; only warning is cube.rs center_x/center_y"
-never_run = "Phases 1 and 2 were never run on a live compositor. Shaders validated offline with glslangValidator only."
+never_run = "Phases 1-3 were never run on a live compositor. Shaders validated offline with glslangValidator only; minimap look, edge-glow placement and wrap motion are unverified visually."
 
-[status.phase3_gaps]
-minimap = "No minimap module. Needs BarModule impl reading ctx.grid (Option<&Monitor>); build_module() + KNOWN_MODULES + config schema entry."
-edge_signals = "No lip glow. ItemKind::Glow is drawn and tweened but nothing emits it; lips are cap_geometry pieces, not module space."
-module_in_lips = "edge_rect() excludes Corner edges; modules only live on Full edges."
-tween_migration = "Indicator LineTween (state.rs) not migrated to SceneTween, by design."
+[status.phase4_gaps]
+hit_testing = "Cap does not intercept input. Minimap cells should focus their group on click (cell key = (column id << 20) | row; Cell has col/offset); needs a per-module hit rect list and BarModule::event wiring."
+tooltips = "Minimap tooltip (window counts, app names) not built; needs hover events and a compositor-drawn popup."
+menus = "No menu layer."
+urgent = "Minimap draws no urgent pulse: the grid model has no urgency flag."
 
 [status.stubbed_or_gap]
 icon = "ItemKind::Icon is declared; module_elements logs once and draws nothing (tray, phase 6)."
@@ -40,6 +40,16 @@ scene_tween = "src/bar_scene.rs:239 SceneTween; apply:255 (diff), step:326 (sett
 colors = "Rgba = display sRGB non-premultiplied (cap's space); bar.rs converts to HDR abs10k at draw"
 nits = "Shape/Glow carry nits: Option<f32>; ItemKind::lerp tweens it, None = hdr_shaders::SDR_WHITE_NITS when the other end is Some"
 
+[files.bar_minimap]
+path = "src/bar_minimap.rs"
+role = "Minimap module: pure stacked-column layout (abstract along/across, transposed on vertical edges) + MinimapModule"
+tests = "src/bar_minimap_tests.rs"
+layout = "layout_cells, Metrics::depth_limit/center_across, strip_length, cell_key, to_local (transpose), wrap_delta (mirror of plan_rotate_move)"
+module = "MinimapModule: tick() snapshots ctx.grid (snapshot_of), keeps prev snapshot + Motion{until, transition}; scene() emits glow, frame (Outline), cells; during a motion window adds AnimHint from_rect/from_alpha/to_alpha and GHOST-keyed items"
+motion = "Rotate: columns moving against the rotation wrap (ghost slides out one end, live cell enters from the other); Scroll: cells entering/leaving a scrolled column slide one pitch in the scroll direction. Reveal: nothing special (keys tween in place)."
+keys = "cell = (column id << 20) | row index; frame 1<<61; glow (1<<61)+1; ghost = key | 1<<62. Row index is the group identity: the model has no group ids, so inserting a row re-keys the rows below it."
+dirty = "bar_runtime::grid_signature hashed per frame in step_output; a change ticks BarModule::wants_grid modules and relayouts. (Not hooked to ipc_dirty, which is consumed in main.rs.)"
+
 [files.bar_layout]
 path = "src/bar_layout.rs"
 role = "Axis-agnostic slot layout: center placed first and fixed, start/end flush, collisions shrink"
@@ -50,13 +60,13 @@ layout_slots = "src/bar_layout.rs:66"
 path = "src/bar_modules.rs"
 role = "BarModule trait, ModuleContext, clock/cpu/memory, strftime+ordinal, /proc parsers"
 tests = "src/bar_modules_tests.rs"
-trait = "src/bar_modules.rs:57 (tick, size_request, scene, next_tick, event)"
-context = "src/bar_modules.rs:36 ModuleContext {now, wall, output, palette, font, grid, text:&dyn TextMetrics}"
+trait = "src/bar_modules.rs (tick, wants_grid, size_request, scene, next_tick, event)"
+context = "src/bar_modules.rs ModuleContext {now, wall, output, palette, font, grid, transition, anim_duration, text:&dyn TextMetrics}"
 build_module = "src/bar_modules.rs:75; KNOWN_MODULES beside it (add new module names here)"
 format_clock = "src/bar_modules.rs:165 (%o = ordinal suffix, %-x = no padding)"
 proc = "parse_cpu_stat:256, parse_meminfo:283 (pure)"
 level_bar_glow = "bar_modules.rs LevelBarGlow::nits_at(level): fill nits from cpu/memory level_bar_nits + level_bar_nits_track (bar white at 0% -> peak at 100%, or flat; base = ctx.palette.white_nits)"
-modules = "ClockModule:387, CpuModule:440, MemoryModule:489; shared percent_scene:339"
+modules = "MinimapModule (bar_minimap.rs) ClockModule:387, CpuModule:440, MemoryModule:489; shared percent_scene:339"
 
 [files.bar_runtime]
 path = "src/bar_runtime.rs"
@@ -91,6 +101,17 @@ resolve = "resolve_bar:2085, resolve_bar_settings:2191, resolve_bar_modules:2147
 schema = "src/config_loader.rs:393 BAR_MODULES_SCHEMA, BAR_SCHEMA:404; new Raw structs need pairs in the_schema_matches_the_raw_structs"
 tests = "src/config_tests.rs (bar_* at end; bar_reference_file_matches_the_built_in_defaults guards config/default/bar.toml)"
 reference = "config/default/bar.toml"
+
+[files.edge_glow]
+path = "src/bar_runtime.rs (update_edge_glow, glow SceneTween per output), src/bar_geometry.rs (glow_coverage, CapGeometry.lips)"
+role = "Side glows light the left/right lips when columns are offscreen; row glows are strips under columns with groups above/below, inside a Full or Corner top/bottom edge"
+keys = "row strip key = IndicatorKey::line_code (+ coverage index << 34); side glow 1<<40 + side*8 + i; ghost 1<<62"
+motion = "Rotate wraps reuse bar_minimap::wrap_delta with the window-area width; fade uses the global animation duration"
+lines = "compose.rs indicator_elements skips Top/Bottom/LeftEdge/RightEdge lines when BarRuntime::edge_glow_active says that side glows"
+transition = "state.rs: apply_layout stores the animated transition in bar_transition; step_bar takes it once and passes it to step_all -> OutputInputs.transition -> ModuleContext.transition"
+scene_additions = "bar_scene.rs: ItemKind::Outline {radii,color,width,nits}; AnimHint.from_rect/from_alpha/to_alpha; BarScene::push_hinted. bar.rs shader gains rubix_stroke."
+config = "[bar] edge_glow, edge_glow_nits (per-output overridable); [bar.minimap] max_depth, cell_width, cell_height, cell_gap, band_nits, focus_nits, glow"
+gaps = "Glow strip placement inside Corner lips (sits on the screen-edge side, inset 1px) and the side-glow pill (30% of lip width) are guesses; the lip box is partly eaten by the inner curve. Wrap ghosts may overshoot the module span by one cell pitch."
 
 [files.state_hooks]
 path = "src/state.rs"

@@ -43,6 +43,13 @@ impl Curve {
 pub(crate) struct AnimHint {
     pub duration: Option<Duration>,
     pub curve: Option<Curve>,
+    /// Where a (re)started tween begins instead of the item's current rect,
+    /// so a wrapping cell can enter from beyond the far edge.
+    pub from_rect: Option<LocalRect>,
+    /// Alpha a (re)started tween begins at; a new key defaults to 0.
+    pub from_alpha: Option<f32>,
+    /// Alpha the item settles at; 0 makes a ghost that slides out and vanishes.
+    pub to_alpha: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -98,6 +105,8 @@ pub(crate) enum ItemKind {
     /// Drawn and tweened already; the first user is phase 3's edge signals.
     #[allow(dead_code)]
     Glow { radii: [f32; 4], color: Rgba, softness: f32, nits: Option<f32> },
+    /// A hollow rounded rect: only the ring `width` px thick inside `rect`.
+    Outline { radii: [f32; 4], color: Rgba, width: f32, nits: Option<f32> },
     Text { text: String, font: FontStyle, color: Rgba },
     /// Image handle plus the pixel size wanted. Not drawn until the tray (phase 6).
     #[allow(dead_code)]
@@ -110,7 +119,8 @@ impl ItemKind {
     fn morphs_into(&self, other: &ItemKind) -> bool {
         match (self, other) {
             (ItemKind::Shape { .. }, ItemKind::Shape { .. })
-            | (ItemKind::Glow { .. }, ItemKind::Glow { .. }) => true,
+            | (ItemKind::Glow { .. }, ItemKind::Glow { .. })
+            | (ItemKind::Outline { .. }, ItemKind::Outline { .. }) => true,
             (ItemKind::Text { text: a, font: fa, .. }, ItemKind::Text { text: b, font: fb, .. }) => {
                 a == b && fa == fb
             }
@@ -144,6 +154,15 @@ impl ItemKind {
                 softness: sa + (sb - sa) * e,
                 nits: nits(*na, *nb),
             },
+            (
+                ItemKind::Outline { radii: ra, color: ca, width: wa, nits: na },
+                ItemKind::Outline { radii: rb, color: cb, width: wb, nits: nb },
+            ) => ItemKind::Outline {
+                radii: radii(*ra, *rb),
+                color: color(*ca, *cb),
+                width: wa + (wb - wa) * e,
+                nits: nits(*na, *nb),
+            },
             (ItemKind::Text { color: ca, .. }, ItemKind::Text { text, font, color: cb }) => {
                 ItemKind::Text { text: text.clone(), font: font.clone(), color: color(*ca, *cb) }
             }
@@ -172,6 +191,10 @@ impl BarScene {
         self.items.push(SceneItem { key, rect, kind, anim: AnimHint::default() });
     }
 
+    pub(crate) fn push_hinted(&mut self, key: ItemKey, rect: LocalRect, kind: ItemKind, anim: AnimHint) {
+        self.items.push(SceneItem { key, rect, kind, anim });
+    }
+
     pub(crate) fn translate(&mut self, dx: f32, dy: f32) {
         for item in &mut self.items {
             item.rect.x += dx;
@@ -183,7 +206,7 @@ impl BarScene {
     /// and icons cannot be cut, so one that does not fit whole is dropped.
     pub(crate) fn clip_to(&mut self, bounds: &LocalRect) {
         self.items.retain_mut(|item| match item.kind {
-            ItemKind::Shape { .. } | ItemKind::Glow { .. } => match item.rect.clamped_to(bounds) {
+            ItemKind::Shape { .. } | ItemKind::Glow { .. } | ItemKind::Outline { .. } => match item.rect.clamped_to(bounds) {
                 Some(r) => {
                     item.rect = r;
                     true
@@ -296,10 +319,15 @@ impl SceneTween {
             }
             let dur = item.anim.duration.unwrap_or(default_dur);
             let curve = item.anim.curve.unwrap_or(Curve::EaseOut);
-            let target = Visual { rect: item.rect, kind: item.kind.clone(), alpha: 1.0 };
+            let target = Visual { rect: item.rect, kind: item.kind.clone(), alpha: item.anim.to_alpha.unwrap_or(1.0) };
+            let start = |v: Visual, default_alpha: Option<f32>| Visual {
+                rect: item.anim.from_rect.unwrap_or(v.rect),
+                kind: v.kind,
+                alpha: item.anim.from_alpha.or(default_alpha).unwrap_or(v.alpha),
+            };
             let Some(old) = by_key.remove(&item.key) else {
                 let id = self.mint();
-                let from = Visual { alpha: 0.0, ..target.clone() };
+                let from = start(target.clone(), Some(0.0));
                 live.push(Entry { id, key: item.key, ghost: false, leaving: false, from, to: target, start: now, dur, curve });
                 continue;
             };
@@ -318,12 +346,12 @@ impl SceneTween {
                     curve,
                 });
                 let id = self.mint();
-                let from = Visual { rect: cur.rect, kind: target.kind.clone(), alpha: 0.0 };
+                let from = start(Visual { rect: cur.rect, kind: target.kind.clone(), alpha: 0.0 }, Some(0.0));
                 live.push(Entry { id, key: item.key, ghost: false, leaving: false, from, to: target, start: now, dur, curve });
             } else if !old.leaving && old.to == target && old.dur == dur && old.curve == curve {
                 live.push(old);
             } else {
-                live.push(Entry { id: old.id, key: item.key, ghost: false, leaving: false, from: cur, to: target, start: now, dur, curve });
+                live.push(Entry { id: old.id, key: item.key, ghost: false, leaving: false, from: start(cur, None), to: target, start: now, dur, curve });
             }
         }
         let mut gone: Vec<Entry> = by_key.into_values().collect();

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::bar_layout::Orientation;
 use crate::bar_scene::{BarScene, FontStyle, ItemKind, LocalRect, Rgba};
 use crate::config::{BarClockConfig, BarCpuConfig, BarMemoryConfig, BarModuleConfigs};
+use crate::state::Transition;
 use crate::model::grid::Monitor;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,8 +43,12 @@ pub(crate) struct ModuleContext<'a> {
     pub output: &'a str,
     pub palette: BarPalette,
     pub font: &'a FontStyle,
-    #[allow(dead_code)] // the minimap reads this in phase 3
     pub grid: Option<&'a Monitor>,
+    /// The navigation transition that just changed the grid, for modules that
+    /// animate with the windows. Set only on the tick that follows the change.
+    pub transition: Option<Transition>,
+    /// The global `[animation]` duration, for motion that must match the windows.
+    pub anim_duration: Duration,
     pub text: &'a dyn TextMetrics,
 }
 
@@ -60,6 +65,11 @@ pub(crate) trait BarModule {
     /// Called once at creation and again whenever `next_tick` comes due:
     /// refresh whatever the module samples.
     fn tick(&mut self, _ctx: &ModuleContext) {}
+    /// True for modules that draw the grid: the runtime ticks them whenever it
+    /// changes (window open/close/move, focus, rotate, scroll, zoom).
+    fn wants_grid(&self) -> bool {
+        false
+    }
     /// Extent along the bar's axis, logical px.
     fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32;
     /// The module's scene in local coordinates (x right, y down) inside
@@ -72,13 +82,14 @@ pub(crate) trait BarModule {
     }
 }
 
-pub(crate) const KNOWN_MODULES: &[&str] = &["clock", "cpu", "memory"];
+pub(crate) const KNOWN_MODULES: &[&str] = &["clock", "cpu", "memory", "minimap"];
 
 pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn BarModule>> {
     match name {
         "clock" => Some(Box::new(ClockModule { cfg: cfg.clock.clone() })),
         "cpu" => Some(Box::new(CpuModule::new(cfg.cpu.clone()))),
         "memory" => Some(Box::new(MemoryModule::new(cfg.memory.clone()))),
+        "minimap" => Some(Box::new(crate::bar_minimap::MinimapModule::new(cfg.minimap.clone()))),
         _ => None,
     }
 }

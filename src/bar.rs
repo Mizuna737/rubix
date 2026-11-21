@@ -73,6 +73,7 @@ uniform vec4 rubix_color;
 uniform vec4 rubix_rect;
 uniform vec4 rubix_radii;
 uniform float rubix_soft;
+uniform float rubix_stroke;
 
 void main() {
     vec2 p = v_coords * size;
@@ -88,6 +89,9 @@ void main() {
     float a = rubix_soft > 0.0
         ? 1.0 - smoothstep(-rubix_soft, rubix_soft, d)
         : clamp(0.5 - d, 0.0, 1.0);
+    if (rubix_stroke > 0.0) {
+        a *= 1.0 - clamp(0.5 - (d + rubix_stroke), 0.0, 1.0);
+    }
     gl_FragColor = vec4(rubix_color.rgb * rubix_color.a * a, rubix_color.a * a) * alpha;
 }
 "#;
@@ -100,6 +104,7 @@ struct ShapeInputs {
     rect: (f32, f32, f32, f32),
     radii: (f32, f32, f32, f32),
     soft: f32,
+    stroke: f32,
 }
 
 thread_local! {
@@ -184,6 +189,7 @@ fn shape_program(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
                         UniformName::new("rubix_rect", UniformType::_4f),
                         UniformName::new("rubix_radii", UniformType::_4f),
                         UniformName::new("rubix_soft", UniformType::_1f),
+                        UniformName::new("rubix_stroke", UniformType::_1f),
                     ],
                 ) {
                     Ok(program) => Some(program),
@@ -201,9 +207,10 @@ fn shape_program(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
 /// The element's area is the rect grown to whole pixels (plus the glow's reach);
 /// the exact rect goes to the shader so a tween moves smoothly between pixels.
 fn shape_inputs(visual: &Visual, color: Color32F, scale: f64) -> Option<ShapeInputs> {
-    let (radii, soft) = match &visual.kind {
-        ItemKind::Shape { radii, .. } => (*radii, 0.0),
-        ItemKind::Glow { radii, softness, .. } => (*radii, softness.max(0.0)),
+    let (radii, soft, stroke) = match &visual.kind {
+        ItemKind::Shape { radii, .. } => (*radii, 0.0, 0.0),
+        ItemKind::Glow { radii, softness, .. } => (*radii, softness.max(0.0), 0.0),
+        ItemKind::Outline { radii, width, .. } => (*radii, 0.0, width.max(0.0)),
         _ => return None,
     };
     let r = visual.rect;
@@ -223,6 +230,7 @@ fn shape_inputs(visual: &Visual, color: Color32F, scale: f64) -> Option<ShapeInp
         rect: (local(r.x, x0), local(r.y, y0), local(r.x + r.w, x0), local(r.y + r.h, y0)),
         radii: (radii[0] * s, radii[1] * s, radii[2] * s, radii[3] * s),
         soft: soft * s,
+        stroke: stroke * s,
     })
 }
 
@@ -260,7 +268,9 @@ where
         for d in drawn {
             let v = &d.visual;
             match &v.kind {
-                ItemKind::Shape { color, nits, .. } | ItemKind::Glow { color, nits, .. } => {
+                ItemKind::Shape { color, nits, .. }
+                | ItemKind::Glow { color, nits, .. }
+                | ItemKind::Outline { color, nits, .. } => {
                     let Some(program) = program.as_ref() else { continue };
                     let dest = rgba_to_color(*color, *nits, hdr, bar_white_nits);
                     let Some(inputs) = shape_inputs(v, dest, scale) else { continue };
@@ -282,6 +292,7 @@ where
                                 Uniform::new("rubix_rect", inputs.rect),
                                 Uniform::new("rubix_radii", inputs.radii),
                                 Uniform::new("rubix_soft", inputs.soft),
+                                Uniform::new("rubix_stroke", inputs.stroke),
                             ],
                             Kind::Unspecified,
                         );
@@ -596,6 +607,7 @@ mod tests {
             hole: Rectangle::<i32, Logical>::new((0, 30).into(), (1000, 570).into()),
             radii: [16, 16, 0, 0],
             pieces: vec![],
+            lips: vec![],
         };
         let (hole, radii) = physical_mask(&geometry, 2.0);
         assert_eq!(hole, [0.0, 60.0, 2000.0, 1200.0]);

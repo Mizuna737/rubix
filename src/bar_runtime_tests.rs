@@ -58,6 +58,11 @@ fn inputs<'a>(
         default_duration: Duration::from_millis(100),
         now,
         wall,
+        transition: None,
+        inner_radius: 16,
+        indicators_visible: true,
+        bounds: None,
+        lines: None,
     }
 }
 

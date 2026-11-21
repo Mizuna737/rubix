@@ -390,6 +390,9 @@ pub struct RubixState {
     animations: HashMap<u32, Tween>,
     pub(crate) feedback_pulse: Option<FeedbackPulse>,
     pub(crate) pending_transition: Option<Transition>,
+    // The transition the last animated layout ran, handed once to the bar so the
+    // minimap and edge glows move the way the windows did.
+    bar_transition: Option<Transition>,
     // The exiting-ghost render positions for the in-flight frame, rebuilt fresh
     // by `step_animations` each call. Consumed by the backends right after, to
     // inject a second draw of the wrapping surface. Not Space state.
@@ -768,6 +771,7 @@ impl RubixState {
             animations: HashMap::new(),
             feedback_pulse: None,
             pending_transition: None,
+            bar_transition: None,
             active_ghosts: Vec::new(),
             active_scales: Vec::new(),
             fullscreen_windows: HashSet::new(),
@@ -1995,10 +1999,16 @@ impl RubixState {
     /// Tick due bar modules and advance their tweens. True while any runs.
     fn step_bar(&mut self) -> bool {
         // Taken out so the runtime can read the rest of the state while it mutates itself.
+        let transition = self.bar_transition.take();
         let mut runtime = std::mem::take(&mut self.bar_runtime);
-        let live = runtime.step_all(self);
+        let live = runtime.step_all(self, transition);
         self.bar_runtime = runtime;
         live
+    }
+
+    /// The column-line rects the last layout produced for monitor `id`.
+    pub(crate) fn line_laid_for(&self, id: u32) -> Option<&HashMap<u32, Rect>> {
+        self.line_laid.get(&id)
     }
 
     /// How long until `output`'s bar modules next need a render with no client
@@ -2783,7 +2793,11 @@ impl RubixState {
         let visible: HashSet<u32> = targets.iter().map(|(id, _)| *id).collect();
         self.sync_x11_iconic(&visible);
 
-        match self.pending_transition.take() {
+        let transition = self.pending_transition.take();
+        if transition.is_some() {
+            self.bar_transition = transition;
+        }
+        match transition {
             None => {
                 // SNAP PATH — byte-for-byte today's behavior.
                 // Settle in-flight animations first (safety): for each tween,

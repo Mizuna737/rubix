@@ -343,12 +343,27 @@ pub struct BarMemoryConfig {
     pub level_bar_nits_track: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarMinimapConfig {
+    /// Most groups drawn above and below the center row; `None` fits as many as the bar's thickness allows.
+    pub max_depth: Option<u32>,
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub cell_gap: f32,
+    /// HDR luminance of the band frame and the center-row cells; `None` keeps the bar's white.
+    pub band_nits: Option<f32>,
+    /// HDR luminance of the focused cell; `None` keeps the bar's white.
+    pub focus_nits: Option<f32>,
+    pub glow: bool,
+}
+
 /// The per-module `[bar.<name>]` tables. Shared by every output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarModuleConfigs {
     pub clock: BarClockConfig,
     pub cpu: BarCpuConfig,
     pub memory: BarMemoryConfig,
+    pub minimap: BarMinimapConfig,
 }
 
 /// Everything about the cap on one output.
@@ -366,6 +381,11 @@ pub struct BarOutputConfig {
     pub color: Option<Color32F>,
     pub modules: BarModuleLists,
     pub style: BarStyle,
+    /// Offscreen-column and group indicators glow inside the cap instead of
+    /// drawing as outer-gap lines, where the cap has room for them.
+    pub edge_glow: bool,
+    /// HDR luminance of those glows; `None` keeps the bar's white.
+    pub edge_glow_nits: Option<f32>,
 }
 
 impl BarOutputConfig {
@@ -913,6 +933,17 @@ struct RawBarClock {
 }
 
 #[derive(Deserialize, Default, Clone)]
+struct RawBarMinimap {
+    max_depth: Option<u32>,
+    cell_width: Option<f32>,
+    cell_height: Option<f32>,
+    cell_gap: Option<f32>,
+    band_nits: Option<f32>,
+    focus_nits: Option<f32>,
+    glow: Option<bool>,
+}
+
+#[derive(Deserialize, Default, Clone)]
 struct RawBarCpu {
     interval_ms: Option<u64>,
     format: Option<String>,
@@ -967,6 +998,8 @@ struct RawBarSettings {
     pill_color: Option<String>,
     pill_radius: Option<f32>,
     pill_padding: Option<f32>,
+    edge_glow: Option<bool>,
+    edge_glow_nits: Option<f32>,
 }
 
 impl RawBarSettings {
@@ -1002,6 +1035,8 @@ impl RawBarSettings {
             pill_color: over.pill_color.clone().or_else(|| self.pill_color.clone()),
             pill_radius: over.pill_radius.or(self.pill_radius),
             pill_padding: over.pill_padding.or(self.pill_padding),
+            edge_glow: over.edge_glow.or(self.edge_glow),
+            edge_glow_nits: over.edge_glow_nits.or(self.edge_glow_nits),
         }
     }
 }
@@ -1058,9 +1093,12 @@ struct RawBar {
     pill_color: Option<String>,
     pill_radius: Option<f32>,
     pill_padding: Option<f32>,
+    edge_glow: Option<bool>,
+    edge_glow_nits: Option<f32>,
     clock: Option<RawBarClock>,
     cpu: Option<RawBarCpu>,
     memory: Option<RawBarMemory>,
+    minimap: Option<RawBarMinimap>,
     // Singular to match the `[bar.output."<name>"]` header, same convention as
     // `[[output]]`.
     #[serde(default)]
@@ -1099,6 +1137,8 @@ impl RawBar {
             pill_color: self.pill_color.clone(),
             pill_radius: self.pill_radius.clone(),
             pill_padding: self.pill_padding.clone(),
+            edge_glow: self.edge_glow.clone(),
+            edge_glow_nits: self.edge_glow_nits.clone(),
         }
     }
 }
@@ -2101,7 +2141,7 @@ fn resolve_bar(raw: RawBar) -> BarConfig {
             (name, resolved)
         })
         .collect();
-    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory);
+    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap);
     BarConfig { enabled: raw.enabled, defaults, outputs, module_configs }
 }
 
@@ -2112,12 +2152,24 @@ fn resolve_bar_module_configs(
     clock: &Option<RawBarClock>,
     cpu: &Option<RawBarCpu>,
     memory: &Option<RawBarMemory>,
+    minimap: &Option<RawBarMinimap>,
 ) -> BarModuleConfigs {
     let interval = |ms: Option<u64>| ms.unwrap_or(DEFAULT_MODULE_INTERVAL_MS).max(100);
     let clock = clock.clone().unwrap_or_default();
     let cpu = cpu.clone().unwrap_or_default();
     let memory = memory.clone().unwrap_or_default();
+    let minimap = minimap.clone().unwrap_or_default();
+    let size = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(1.0);
     BarModuleConfigs {
+        minimap: BarMinimapConfig {
+            max_depth: minimap.max_depth,
+            cell_width: size(minimap.cell_width, 8.0),
+            cell_height: size(minimap.cell_height, 4.0),
+            cell_gap: minimap.cell_gap.filter(|v| v.is_finite()).unwrap_or(2.0).max(0.0),
+            band_nits: resolve_luminance(Some(minimap.band_nits.unwrap_or(400.0))),
+            focus_nits: resolve_luminance(Some(minimap.focus_nits.unwrap_or(600.0))),
+            glow: minimap.glow.unwrap_or(true),
+        },
         clock: BarClockConfig {
             format: clock.format.unwrap_or_else(|| "%A, %B %-d%o   %-I:%M %p".to_string()),
         },
@@ -2244,6 +2296,8 @@ fn resolve_bar_settings(raw: &RawBarSettings, scope: &str) -> BarOutputConfig {
         }),
         modules: resolve_bar_modules(&raw.modules, scope),
         style: resolve_bar_style(raw, scope),
+        edge_glow: raw.edge_glow.unwrap_or(true),
+        edge_glow_nits: resolve_luminance(Some(raw.edge_glow_nits.unwrap_or(500.0))),
     }
 }
 

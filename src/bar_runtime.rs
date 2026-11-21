@@ -9,19 +9,29 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::bar_geometry::{edge_rect, CapEdges, EdgeSide};
+use crate::bar_geometry::{edge_rect, glow_coverage, CapEdges, EdgeSide};
 use crate::bar_layout::{layout_slots, Orientation};
 use crate::bar_modules::{
     build_module, BarModule, BarPalette, EdgeInfo, ModuleContext, TextMetrics, WallTime,
 };
-use crate::bar_scene::{BarScene, Drawn, FontStyle, ItemKind, LocalRect, Rgba, SceneTween};
+use crate::bar_scene::{AnimHint, BarScene, Drawn, FontStyle, ItemKind, LocalRect, Rgba, SceneTween};
 use crate::config::{BarModuleConfigs, BarModuleLists, BarOutputConfig, BarSlots, BarStyle};
+use crate::model::geometry::Rect;
 use crate::model::grid::Monitor;
-use crate::state::RubixState;
+use crate::model::traits::CountWindows;
+use crate::state::{RubixState, Transition};
 use crate::theme::{abs10k_to_display_srgb, Theme};
 
 /// The pill sits under everything else a module draws.
 const KEY_PILL: u64 = u64::MAX;
+
+/// The module index the edge glows are drawn under.
+pub(crate) const EDGE_GLOW_MODULE: usize = usize::MAX;
+
+const GLOW_STRIP: f32 = 3.0;
+const GLOW_SOFTNESS: f32 = 1.5;
+const GLOW_GHOST: u64 = 1 << 62;
+const GLOW_SIDE_KEY: u64 = 1 << 40;
 
 /// Shortest timer the scheduler arms, so a module that keeps reporting a
 /// deadline in the past cannot spin the render loop.
@@ -62,8 +72,30 @@ struct LayoutKey {
     palette: BarPalette,
 }
 
+/// Everything that decides what the edge glows look like. A change rebuilds them.
+#[derive(Clone, PartialEq)]
+struct GlowKey {
+    lines: Vec<(u32, Rect)>,
+    left: bool,
+    right: bool,
+    size: (i32, i32),
+    edges: CapEdges,
+    inner_radius: u32,
+    on: bool,
+    nits: Option<f32>,
+    accent: Rgba,
+    white: f32,
+    bounds_width: u32,
+}
+
 #[derive(Default)]
 struct OutputBar {
+    /// Which of top, bottom, left, right carry an edge glow, so the matching
+    /// outer-gap lines stay hidden.
+    glow_active: [bool; 4],
+    glow: SceneTween,
+    glow_key: Option<GlowKey>,
+    grid_sig: Option<u64>,
     setup: Option<Setup>,
     layout_key: Option<LayoutKey>,
     modules: Vec<PlacedModule>,
@@ -88,6 +120,15 @@ pub(crate) struct OutputInputs<'a> {
     pub default_duration: Duration,
     pub now: Instant,
     pub wall: WallTime,
+    /// The navigation transition that just changed the grid, if any.
+    pub transition: Option<Transition>,
+    pub inner_radius: u32,
+    /// Whether the offscreen indicators are shown at all right now.
+    pub indicators_visible: bool,
+    /// The window area, for the width a rotation wraps through.
+    pub bounds: Option<Rect>,
+    /// `IndicatorKey::line_code` -> rect of each column line, from the last layout.
+    pub lines: Option<&'a HashMap<u32, Rect>>,
 }
 
 /// The earliest of several optional deadlines.
@@ -138,7 +179,7 @@ impl TextMetrics for RendererMetrics<'_> {
 
 impl BarRuntime {
     /// Advance every output's modules to now. True while any tween runs.
-    pub(crate) fn step_all(&mut self, state: &RubixState) -> bool {
+    pub(crate) fn step_all(&mut self, state: &RubixState, transition: Option<Transition>) -> bool {
         if !state.config.bar.enabled {
             self.outputs.clear();
             return false;
@@ -156,7 +197,16 @@ impl BarRuntime {
                 .user_data()
                 .get::<crate::state::MonitorId>()
                 .and_then(|m| state.workspace.monitor(m.0));
+            let monitor_id = output.user_data().get::<crate::state::MonitorId>().map(|m| m.0);
+            let inner_radius = cfg.inner_radius.unwrap_or(
+                state.config.decoration.corner_radius.saturating_add(state.config.outer_gap),
+            );
             let inputs = OutputInputs {
+                transition,
+                inner_radius,
+                indicators_visible: state.config.indicators.enabled && state.maximized.window().is_none(),
+                bounds: monitor_id.and_then(|m| state.output_bounds_for(m)),
+                lines: monitor_id.and_then(|m| state.line_laid_for(m)),
                 name: &name,
                 size: (geo.size.w, geo.size.h),
                 cfg,
@@ -185,6 +235,8 @@ impl BarRuntime {
             palette: inp.palette,
             font: &font,
             grid: inp.grid,
+            transition: inp.transition,
+            anim_duration: inp.default_duration,
             text: inp.text,
         };
         let mut dirty = false;
@@ -194,6 +246,18 @@ impl BarRuntime {
             bar.modules = build_modules(&setup, &ctx);
             bar.setup = Some(setup);
             dirty = true;
+        }
+
+        if bar.modules.iter().any(|m| m.module.wants_grid()) {
+            let sig = grid_signature(inp.grid);
+            if bar.grid_sig != Some(sig) {
+                bar.grid_sig = Some(sig);
+                for placed in bar.modules.iter_mut().filter(|m| m.module.wants_grid()) {
+                    placed.module.tick(&ctx);
+                    placed.next_tick = placed.module.next_tick(&ctx);
+                }
+                dirty = true;
+            }
         }
 
         for placed in &mut bar.modules {
@@ -214,20 +278,30 @@ impl BarRuntime {
             relayout(bar, inp, &ctx);
         }
 
-        let mut live = false;
+        update_edge_glow(bar, inp);
+
+        let mut live = bar.glow.step(inp.now);
         for placed in &mut bar.modules {
             live |= placed.tween.step(inp.now);
         }
         live
     }
 
+    /// Which of top, bottom, left, right draw their offscreen indicators as an
+    /// edge glow; the matching outer-gap lines are not drawn.
+    pub(crate) fn edge_glow_active(&self, output: &str) -> [bool; 4] {
+        self.outputs.get(output).map_or([false; 4], |bar| bar.glow_active)
+    }
+
     /// The draw list for `output`: each module's index with its drawn items,
     /// back to front within a module.
     pub(crate) fn drawn(&self, output: &str) -> impl Iterator<Item = (usize, &[Drawn])> {
-        self.outputs
-            .get(output)
-            .into_iter()
-            .flat_map(|bar| bar.modules.iter().enumerate().map(|(i, m)| (i, m.tween.drawn())))
+        self.outputs.get(output).into_iter().flat_map(|bar| {
+            // The edge glows sit behind the modules, under the reserved index.
+            std::iter::once((EDGE_GLOW_MODULE, bar.glow.drawn()))
+                .filter(|(_, d)| !d.is_empty())
+                .chain(bar.modules.iter().enumerate().map(|(i, m)| (i, m.tween.drawn())))
+        })
     }
 
     /// How long until `output` next needs a render for its modules' sake, if a
@@ -237,6 +311,133 @@ impl BarRuntime {
         let earliest = earliest_tick(bar.modules.iter().map(|m| m.next_tick));
         wake_delay(&mut bar.armed, earliest, now)
     }
+}
+
+/// A cheap fingerprint of everything the grid draws: the minimap rebuilds when
+/// it changes, which covers every window open/close/move, focus, rotate, scroll
+/// and zoom.
+pub(crate) fn grid_signature(grid: Option<&Monitor>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(m) = grid {
+        let band = m.band();
+        (m.id, band.start, band.end, m.active_column()).hash(&mut h);
+        for c in m.columns() {
+            (c.id(), c.active_row(), c.groups().len()).hash(&mut h);
+            for g in c.groups() {
+                (g.count_windows() > 0).hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+fn rect_intersect_x(a: (f32, f32), b: (f32, f32)) -> Option<(f32, f32)> {
+    let (x0, x1) = (a.0.max(b.0), a.1.min(b.1));
+    (x1 > x0).then_some((x0, x1))
+}
+
+/// Rebuilds the edge glows when anything that shapes them changed. The side
+/// glows light the lips on the side that has columns offscreen; the row glows
+/// are strips under each column that has groups above or below its active one,
+/// keyed like the indicator lines so a rotate slides (and wraps) them the same way.
+fn update_edge_glow(bar: &mut OutputBar, inp: &OutputInputs) {
+    let (width, height) = inp.size;
+    let edges = inp.cfg.edges();
+    let on = inp.cfg.edge_glow && inp.indicators_visible;
+    let (left, right) = inp.grid.map_or((false, false), |m| {
+        let band = m.band();
+        (band.start > 0, band.end < m.columns().len())
+    });
+    let mut lines: Vec<(u32, Rect)> = inp.lines.map(|l| l.iter().map(|(c, r)| (*c, *r)).collect()).unwrap_or_default();
+    lines.sort_by_key(|(c, _)| *c);
+    let key = GlowKey {
+        lines,
+        left,
+        right,
+        size: inp.size,
+        edges,
+        inner_radius: inp.inner_radius,
+        on,
+        nits: inp.cfg.edge_glow_nits,
+        accent: inp.palette.accent,
+        white: inp.palette.white_nits,
+        bounds_width: inp.bounds.map_or(0, |b| b.width),
+    };
+    if bar.glow_key.as_ref() == Some(&key) {
+        return;
+    }
+    let coverage = glow_coverage(width, height, &edges, inp.inner_radius);
+    bar.glow_active = [0, 1, 2, 3].map(|i| on && !coverage[i].is_empty());
+    let mut scene = BarScene::default();
+    let nits = inp.cfg.edge_glow_nits;
+    let color = inp.palette.accent;
+    if bar.glow_active.iter().any(|a| *a) {
+        let prev_lines = bar.glow_key.as_ref().map(|k| k.lines.clone()).unwrap_or_default();
+        let rotate = inp.transition.and_then(|t| match t {
+            Transition::Rotate { right } => Some(right),
+            _ => None,
+        });
+        for (side, covered) in [(2usize, left), (3usize, right)] {
+            if !bar.glow_active[side] || !covered {
+                continue;
+            }
+            for (i, c) in coverage[side].iter().enumerate() {
+                let w = (c.size.w as f32 * 0.3).max(2.0);
+                let x = if side == 2 { c.loc.x as f32 + 1.0 } else { (c.loc.x + c.size.w) as f32 - w - 1.0 };
+                let rect = LocalRect::new(x, c.loc.y as f32 + 1.0, w, (c.size.h as f32 - 2.0).max(1.0));
+                scene.push(
+                    GLOW_SIDE_KEY + (side as u64) * 8 + i as u64,
+                    rect,
+                    ItemKind::Glow { radii: [w / 2.0; 4], color, softness: GLOW_SOFTNESS * 1.5, nits },
+                );
+            }
+        }
+        for (code, line) in &key.lines {
+            let is_bottom = code & 1 == 1;
+            let edge = usize::from(is_bottom);
+            if !bar.glow_active[edge] {
+                continue;
+            }
+            for (i, c) in coverage[edge].iter().enumerate() {
+                let Some((x0, x1)) = rect_intersect_x(
+                    (line.x as f32, (line.x + line.width) as f32),
+                    (c.loc.x as f32, (c.loc.x + c.size.w) as f32),
+                ) else {
+                    continue;
+                };
+                let full = c.size.w as i32 == width;
+                let y = match (is_bottom, full) {
+                    (false, true) => (c.loc.y + c.size.h) as f32 - GLOW_STRIP - 1.0,
+                    (true, true) => c.loc.y as f32 + 1.0,
+                    (false, false) => c.loc.y as f32 + 1.0,
+                    (true, false) => (c.loc.y + c.size.h) as f32 - GLOW_STRIP - 1.0,
+                };
+                let rect = LocalRect::new(x0, y, x1 - x0, GLOW_STRIP);
+                let item_key = *code as u64 + ((i as u64) << 34);
+                let kind = ItemKind::Glow { radii: [GLOW_STRIP / 2.0; 4], color, softness: GLOW_SOFTNESS, nits };
+                let mut hint = AnimHint::default();
+                let before = prev_lines.iter().find(|(pc, _)| pc == code);
+                if let (Some(right), Some((_, p)), Some(b)) = (rotate, before, inp.bounds) {
+                    if let Some(w) = crate::bar_minimap::wrap_delta(p.x as f32, line.x as f32, right, b.width as f32) {
+                        hint.from_rect = Some(LocalRect::new(x0 - w, y, x1 - x0, GLOW_STRIP));
+                        hint.from_alpha = Some(0.0);
+                        let from = LocalRect::new(p.x as f32, y, x1 - x0, GLOW_STRIP);
+                        scene.push_hinted(
+                            item_key | GLOW_GHOST,
+                            LocalRect::new(from.x + w, y, from.w, GLOW_STRIP),
+                            kind.clone(),
+                            AnimHint { from_rect: Some(from), from_alpha: Some(1.0), to_alpha: Some(0.0), ..AnimHint::default() },
+                        );
+                    }
+                }
+                scene.push_hinted(item_key, rect, kind, hint);
+            }
+        }
+    }
+    bar.glow.white_nits = inp.palette.white_nits;
+    bar.glow.apply(inp.now, &scene, inp.default_duration);
+    bar.glow_key = Some(key);
 }
 
 fn build_modules(setup: &Setup, ctx: &ModuleContext) -> Vec<PlacedModule> {

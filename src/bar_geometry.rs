@@ -90,6 +90,8 @@ pub(crate) struct CapGeometry {
     pub radii: [i32; 4],
     /// Disjoint rects that together cover every pixel the cap can touch.
     pub pieces: Vec<Rectangle<i32, Logical>>,
+    /// The `Corner` lips among `pieces`, each tagged with the edge it belongs to.
+    pub lips: Vec<(EdgeSide, Rectangle<i32, Logical>)>,
 }
 
 /// Modes in `[top, bottom, left, right]` order with every `Corner` that has no
@@ -189,6 +191,7 @@ pub(crate) fn cap_geometry(
     let max_radius = (hole.size.w.min(hole.size.h) / 2).max(0);
     let radius = (inner_radius.min(i32::MAX as u32) as i32).min(max_radius);
     let mut radii = [0; 4];
+    let mut lips = Vec::new();
     // (vertical edge, horizontal edge, is-right, is-bottom) per hole corner.
     let corners = [
         (top_mode, edges.top, left_mode, edges.left, false, false),
@@ -213,9 +216,46 @@ pub(crate) fn cap_geometry(
         let x = if is_right { hx1 - w } else { hx0 };
         let y = if is_bottom { hy1 - h } else { hy0 };
         push(rect(x, y, w, h));
+        let lip_side = match (vmode == Full && hmode == Corner, is_right, is_bottom) {
+            (true, false, _) => Some(EdgeSide::Left),
+            (true, true, _) => Some(EdgeSide::Right),
+            (false, _, false) if vmode == Corner => Some(EdgeSide::Top),
+            (false, _, true) if vmode == Corner => Some(EdgeSide::Bottom),
+            _ => None,
+        };
+        if let Some(side) = lip_side.filter(|_| w > 0 && h > 0) {
+            lips.push((side, rect(x, y, w, h)));
+        }
     }
 
-    Some(CapGeometry { hole, radii, pieces })
+    Some(CapGeometry { hole, radii, pieces, lips })
+}
+
+/// Where the offscreen signals can glow inside the cap: output-local rects per
+/// edge, in `[top, bottom, left, right]` order. A `Full` top or bottom edge
+/// covers its whole width; a left or right edge only glows in its lips (a
+/// `Full` side edge is module space), and a `Corner` edge only in its lips.
+pub(crate) fn glow_coverage(width: i32, height: i32, edges: &CapEdges, inner_radius: u32) -> [Vec<Rectangle<i32, Logical>>; 4] {
+    let mut out: [Vec<Rectangle<i32, Logical>>; 4] = Default::default();
+    let Some(geometry) = cap_geometry(width, height, edges, inner_radius) else { return out };
+    let ins = reserved_insets(edges);
+    let slot = |side: EdgeSide| match side {
+        EdgeSide::Top => 0,
+        EdgeSide::Bottom => 1,
+        EdgeSide::Left => 2,
+        EdgeSide::Right => 3,
+    };
+    for (side, r) in &geometry.lips {
+        out[slot(*side)].push(*r);
+    }
+    if edges.top.mode == BarEdgeMode::Full && ins.top > 0 {
+        out[0].push(rect(0, 0, width, (ins.top as i32).min(height)));
+    }
+    if edges.bottom.mode == BarEdgeMode::Full && ins.bottom > 0 {
+        let b = (ins.bottom as i32).min(height);
+        out[1].push(rect(0, height - b, width, b));
+    }
+    out
 }
 
 #[cfg(test)]

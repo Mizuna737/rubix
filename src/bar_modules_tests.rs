@@ -128,6 +128,8 @@ fn ctx<'a>(wall: &'a WallTime, font: &'a FontStyle) -> ModuleContext<'a> {
         palette: BarPalette { text: [1.0; 4], accent: [0.0, 1.0, 0.0, 1.0], muted: [0.5; 4], white_nits: 203.0 },
         font,
         grid: None,
+        transition: None,
+        anim_duration: Duration::from_millis(100),
         text: &Mono,
     }
 }
@@ -137,6 +139,7 @@ fn configs() -> BarModuleConfigs {
         clock: BarClockConfig { format: "%H:%M".into() },
         cpu: BarCpuConfig { interval_ms: 2000, format: "cpu {usage}%".into(), level_bar: true, level_bar_nits: None, level_bar_nits_track: true },
         memory: BarMemoryConfig { interval_ms: 2000, format: "{used}G".into(), level_bar: false, level_bar_nits: None, level_bar_nits_track: true },
+        minimap: crate::config::BarMinimapConfig { max_depth: None, cell_width: 8.0, cell_height: 4.0, cell_gap: 2.0, band_nits: Some(400.0), focus_nits: Some(600.0), glow: true },
     }
 }
 

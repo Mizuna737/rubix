@@ -55,6 +55,17 @@ backdrop_blur = false
 # Bend the wallpaper behind the cap like crystal. Needs opacity below 1.0.
 refract = false
 
+# The offscreen signals glow inside the cap instead of drawing as thin lines in
+# the outer gap. A column with groups above or below its active one glows as a
+# strip along the top or bottom edge, under that column, where that edge is
+# Full or a Corner lip; columns offscreen to the left or right glow inside the
+# side lips. Where the cap has no room (an edge that is None, a Full side edge)
+# the thin lines stay. Glows fade in and out with the same timing as the lines.
+edge_glow = true
+# On HDR outputs, how bright the glows get in nits; they stay at the bar's white
+# on SDR outputs. Zero or less keeps them at the bar's white.
+edge_glow_nits = 500
+
 # Per-output overrides. Any key above can be repeated under the connector name,
 # and keys left out inherit from [bar]. This puts a full-width bar on the
 # bottom of HDMI-A-1 instead of the top.
@@ -142,3 +153,33 @@ level_bar = true
 # level_bar_nits as the percentage rises, so it visibly heats up under load.
 # false: the bar is a constant level_bar_nits regardless of the percentage.
 level_bar_nits_track = true
+
+[bar.minimap]
+# Shows every column as a vertical stack of cells, one per group, in the
+# modules lists as "minimap". Each stack slides so its active group sits on one
+# shared center row, which is exactly what is on screen; a frame around the
+# center-row cells marks the visible columns. A filled cell has windows, an
+# outlined one is empty, the focused group is drawn in the accent color. Scrolling
+# slides a stack through the center row and rotating slides the columns sideways,
+# wrapping off one end and in at the other, on the same timing as the windows.
+# On a left or right edge the picture is turned on its side: columns run down the
+# edge and stacks run across it, and cell_width/cell_height then measure along
+# and across the edge as they do on a top or bottom edge.
+#
+# Most groups drawn above and below the center row. Left out, as many as fit in
+# the bar's thickness; a lower number draws fewer. A stack cut off by the limit
+# fades at its tip to say there is more.
+# max_depth = 2
+# Cell size along the edge and across it, in logical pixels.
+cell_width = 8
+cell_height = 4
+# Space between neighboring cells in logical pixels.
+cell_gap = 2
+# On HDR outputs, the band frame and the center-row cells rise to band_nits and
+# the focused cell to focus_nits, so the active view stands out from the dimmer
+# off-screen cells. Zero or less keeps them at the bar's white. Ignored on SDR
+# outputs, where the accent color and brightness contrast alone mark the view.
+band_nits = 400
+focus_nits = 600
+# A soft light behind the band frame (HDR outputs only).
+glow = true
