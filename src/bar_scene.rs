@@ -199,6 +199,10 @@ impl BarScene {
         for item in &mut self.items {
             item.rect.x += dx;
             item.rect.y += dy;
+            if let Some(from) = &mut item.anim.from_rect {
+                from.x += dx;
+                from.y += dy;
+            }
         }
     }
 
@@ -211,7 +215,9 @@ impl BarScene {
                     item.rect = r;
                     true
                 }
-                None => false,
+                // A wrap ghost ends beyond the strip by design; it stays while
+                // it starts inside, and `SceneTween::clip` cuts it as it slides.
+                None => item.anim.from_rect.is_some_and(|f| f.clamped_to(bounds).is_some()),
             },
             ItemKind::Text { .. } | ItemKind::Icon { .. } => item.rect.within(bounds),
         });
@@ -280,6 +286,9 @@ pub(crate) struct SceneTween {
     /// What a `nits: None` end means when tweened against a `Some`: the bar's
     /// white. The runtime keeps it in step with `[bar] white_nits`.
     pub white_nits: f32,
+    /// Cuts shapes, glows and outlines at draw time, so an item sliding past
+    /// the module's edge is clipped there rather than drawn over its neighbors.
+    pub clip: Option<LocalRect>,
     entries: Vec<Entry>,
     drawn: Vec<Drawn>,
     next_id: u64,
@@ -287,7 +296,7 @@ pub(crate) struct SceneTween {
 
 impl Default for SceneTween {
     fn default() -> Self {
-        Self { white_nits: SDR_WHITE_NITS, entries: Vec::new(), drawn: Vec::new(), next_id: 0 }
+        Self { white_nits: SDR_WHITE_NITS, clip: None, entries: Vec::new(), drawn: Vec::new(), next_id: 0 }
     }
 }
 
@@ -395,7 +404,18 @@ impl SceneTween {
     }
 
     fn refresh(&mut self, now: Instant) {
-        self.drawn = self.entries.iter().map(|e| Drawn { id: e.id, visual: e.visual_at(now, self.white_nits) }).collect();
+        let clip = self.clip;
+        self.drawn = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let mut visual = e.visual_at(now, self.white_nits);
+                if let (Some(bounds), ItemKind::Shape { .. } | ItemKind::Glow { .. } | ItemKind::Outline { .. }) = (&clip, &visual.kind) {
+                    visual.rect = visual.rect.clamped_to(bounds)?;
+                }
+                Some(Drawn { id: e.id, visual })
+            })
+            .collect();
     }
 
     /// Back to front.

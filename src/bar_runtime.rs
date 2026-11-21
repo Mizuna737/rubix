@@ -525,6 +525,13 @@ fn relayout(bar: &mut OutputBar, inp: &OutputInputs, ctx: &ModuleContext) {
                     Orientation::Vertical => (origin.0, origin.1 + along),
                 };
                 scene.translate(dx, dy);
+                // The pill is added past the content's clip, so the draw-time
+                // clip reaches as far as it does along the strip.
+                let pad = style.pill.map_or(0.0, |p| p.padding);
+                bar.modules[i].tween.clip = Some(match orientation {
+                    Orientation::Horizontal => LocalRect::new(dx - pad, dy, content + 2.0 * pad, edge.thickness),
+                    Orientation::Vertical => LocalRect::new(dx, dy - pad, edge.thickness, content + 2.0 * pad),
+                });
                 bar.modules[i].tween.white_nits = inp.palette.white_nits;
                 bar.modules[i].tween.apply(inp.now, &scene, inp.default_duration);
             }

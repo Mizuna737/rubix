@@ -163,3 +163,12 @@ fn clip_cuts_shapes_and_drops_text_that_does_not_fit() {
     assert_eq!(s.items.len(), 1, "off-bounds shape and the 20-wide text are both gone");
     assert_eq!(s.items[0].rect, LocalRect::new(0.0, 0.0, 15.0, 10.0));
 }
+
+#[test]
+fn translate_moves_a_hinted_start_rect_with_the_item() {
+    let mut s = scene(vec![shape(1, 10.0, 5.0, [1.0; 4])]);
+    s.items[0].anim.from_rect = Some(LocalRect::new(-4.0, 0.0, 5.0, 5.0));
+    s.translate(100.0, 7.0);
+    assert_eq!(s.items[0].rect.x, 110.0);
+    assert_eq!(s.items[0].anim.from_rect, Some(LocalRect::new(96.0, 7.0, 5.0, 5.0)));
+}
