@@ -22,8 +22,6 @@ use crate::state::Transition;
 /// Space between the band frame and the cells it surrounds, and the margin the
 /// strip keeps at both ends so the frame is never clipped.
 const FRAME_PAD: f32 = 2.0;
-/// Clear space kept at the stack tips when fitting depth to the bar's thickness.
-const TIP_MARGIN: f32 = 1.0;
 const FRAME_WIDTH: f32 = 1.0;
 const GLOW_SOFTNESS: f32 = 3.0;
 const TIP_ALPHA: f32 = 0.4;
@@ -91,8 +89,12 @@ impl Metrics {
 
     /// How many groups fit above (and below) the center row, capped by `max_depth`.
     pub(crate) fn depth_limit(&self) -> usize {
-        let room = ((self.extent - self.across) / 2.0 - TIP_MARGIN).max(0.0);
-        let fit = (room / self.pitch_across()).floor() as usize;
+        // Count a row that only partly fits: it is clipped at the bar edge
+        // rather than dropped, so larger cells still show their neighbors.
+        // Row k's near edge sits k pitches out minus half a cell; it shows if
+        // that edge is inside the bar.
+        let reach = (self.extent + self.across) / 2.0;
+        let fit = ((reach / self.pitch_across()).ceil() as usize).saturating_sub(1);
         self.max_depth.map_or(fit, |d| d.min(fit))
     }
 }
