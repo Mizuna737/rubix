@@ -25,7 +25,7 @@ use smithay::{
 use serde::{Deserialize, Serialize};
 
 use crate::focus::KeyboardFocusTarget;
-use crate::state::{MaximizeState, RubixState, Transition};
+use crate::state::{MaximizeState, PointerWarp, RubixState, Transition};
 use crate::model::grid::{Direction, RevealKind};
 
 /// A Rubix navigation chord. Bound to a chord in `config.toml`, where the value
@@ -603,9 +603,6 @@ impl RubixState {
         let Some(geo) = self.space.output_geometry(&output) else { return false };
         let local = (pos.x - geo.loc.x as f64, pos.y - geo.loc.y as f64);
         let Some(action) = self.bar_runtime.dispatch(&output.name(), local, make) else { return false };
-        // The pointer is already where the user wants it: focus moved by
-        // clicking or scrolling the bar must not warp it away.
-        let follows = std::mem::replace(&mut self.mouse_follows_focus, false);
         match action {
             Some(ModuleAction::Spawn(command)) => self.spawn_command(&command),
             Some(ModuleAction::FocusCell { col, row }) => {
@@ -614,14 +611,15 @@ impl RubixState {
                 }
             }
             Some(ModuleAction::RotateColumns { right }) => {
-                self.dispatch_nav(if right { NavAction::RotateColumnsRight } else { NavAction::RotateColumnsLeft });
+                // The pointer is already where the user wants it.
+                let action = if right { NavAction::RotateColumnsRight } else { NavAction::RotateColumnsLeft };
+                self.dispatch_nav_with(action, PointerWarp::Stay);
             }
             Some(ModuleAction::OpenMenu { source, items }) => {
                 self.open_bar_menu(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), local, source, items);
             }
             None => {}
         }
-        self.mouse_follows_focus = follows;
         self.dismiss_tooltip();
         self.nudge_render();
         true
@@ -665,6 +663,12 @@ impl RubixState {
     /// confirms the chord reached us (and never reached the client). Steps 2-3
     /// promote the model to a Monitor and wire scroll/rotate/move here.
     pub(crate) fn dispatch_nav(&mut self, action: NavAction) {
+        self.dispatch_nav_with(action, PointerWarp::Follow);
+    }
+
+    /// `dispatch_nav`, with the caller deciding whether mouse-follows-focus
+    /// applies: a pointer-driven action leaves the pointer where it is.
+    pub(crate) fn dispatch_nav_with(&mut self, action: NavAction, warp: PointerWarp) {
         // Captured before dispatch so the tail can tell whether this action
         // actually moved focus -- a Spawn or an SDR-white nudge must not warp
         // the pointer just because dispatch_nav ran.
@@ -876,7 +880,7 @@ impl RubixState {
         let moved = focus_after != focus_before
             || focus_after.and_then(|id| self.settled_window_location(id)) != origin_before;
         if moved {
-            self.warp_pointer_to_focused_window();
+            self.warp_pointer_to_focused_window(warp);
         }
         self.ipc_dirty = true;
     }

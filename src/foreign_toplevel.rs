@@ -161,7 +161,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ToplevelHandleData> for RubixState {
                 // This is rofi's window switcher, and it is the one route that
                 // routinely lands focus on another monitor -- the case
                 // mouse-follows-focus exists for.
-                state.warp_pointer_to_focused_window();
+                state.warp_pointer_to_focused_window(crate::state::PointerWarp::Follow);
                 state.ipc_dirty = true;
             }
             zwlr_foreign_toplevel_handle_v1::Request::Close => {

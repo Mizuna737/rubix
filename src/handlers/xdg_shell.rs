@@ -652,7 +652,7 @@ impl RubixState {
         }
         self.apply_layout();
         self.focus_by_id(id);
-        self.warp_pointer_to_focused_window();
+        self.warp_pointer_to_focused_window(crate::state::PointerWarp::Follow);
         self.ipc_dirty = true;
         true
     }

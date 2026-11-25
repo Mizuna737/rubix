@@ -192,6 +192,15 @@ pub(crate) struct Tween {
 
 // The kind of spatial-nav transition that just happened. Carries the slide
 // axis/sign, which cannot be recovered from a set diff.
+/// Whether a focus change may warp the pointer under mouse-follows-focus.
+/// Pointer-driven focus changes pass `Stay`: the pointer is already where the
+/// user put it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointerWarp {
+    Follow,
+    Stay,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Transition {
     Scroll { down: bool },
@@ -2480,8 +2489,8 @@ impl RubixState {
             })
     }
 
-    pub(crate) fn warp_pointer_to_focused_window(&mut self) {
-        if !self.mouse_follows_focus {
+    pub(crate) fn warp_pointer_to_focused_window(&mut self, warp: PointerWarp) {
+        if !self.mouse_follows_focus || warp == PointerWarp::Stay {
             return;
         }
         let Some(pointer) = self.seat.get_pointer() else { return };
