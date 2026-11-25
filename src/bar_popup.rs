@@ -555,6 +555,8 @@ pub(crate) struct PopupLayer {
     pub map: Option<crate::bar_map::MapState>,
     /// The window or group the map committed to, focused once the grabs are released.
     pub map_commit: Option<(crate::bar_map::CommitTarget, crate::state::PointerWarp)>,
+    /// Modifiers held by the MapCycle chord that just fired, stashed by the keyboard filter.
+    pub cycle_mods: Option<crate::bar_map::ModMask>,
 }
 
 /// Where a point falls relative to the open menu.

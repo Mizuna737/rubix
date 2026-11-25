@@ -124,6 +124,15 @@ impl KeyboardGrab<RubixState> for MenuKeyboardGrab {
             handle.unset_grab(self, data, serial, false);
             return;
         }
+        if let Some(m) = modifiers {
+            if data.map_modifiers_changed(m.ctrl, m.alt, m.logo, m.shift) {
+                if let Some(pointer) = data.seat.get_pointer() {
+                    pointer.unset_grab(data, serial, time);
+                }
+                handle.unset_grab(self, data, serial, false);
+                return;
+            }
+        }
         if state != KeyState::Pressed {
             return;
         }

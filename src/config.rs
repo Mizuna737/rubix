@@ -573,6 +573,8 @@ pub struct BarMapConfig {
     pub search_sources: Vec<SearchSource>,
     /// Whether launches are counted and used to order equal matches.
     pub history: bool,
+    /// A window must have held focus this long to count in the Tab cycle.
+    pub cycle_dwell_ms: u64,
 }
 
 /// One kind of thing the map's search can match.
@@ -887,6 +889,9 @@ impl Keybind {
     /// True when the live modifier state and resolved keysym match this bind.
     /// Modifiers must match *exactly*, so `Alt+h` is not fired by `Super+Alt+h`.
     pub fn matches(&self, mods: &ModifiersState, sym: u32) -> bool {
+        use smithay::input::keyboard::keysyms::{KEY_ISO_Left_Tab, KEY_Tab};
+        // Shift+Tab resolves to ISO_Left_Tab; a "Shift+Tab" chord is written with Tab.
+        let sym = if self.keysym == KEY_Tab && self.shift && sym == KEY_ISO_Left_Tab { KEY_Tab } else { sym };
         self.logo == mods.logo
             && self.alt == mods.alt
             && self.ctrl == mods.ctrl
@@ -1374,6 +1379,7 @@ struct RawBarMap {
     max_results: Option<usize>,
     search_sources: Option<Vec<String>>,
     history: Option<bool>,
+    cycle_dwell_ms: Option<u64>,
 }
 
 impl RawBarMap {
@@ -1388,6 +1394,7 @@ impl RawBarMap {
             max_results: over.max_results.or(self.max_results),
             search_sources: over.search_sources.clone().or_else(|| self.search_sources.clone()),
             history: over.history.or(self.history),
+            cycle_dwell_ms: over.cycle_dwell_ms.or(self.cycle_dwell_ms),
         }
     }
 }
@@ -2888,6 +2895,7 @@ fn resolve_bar_map(raw: Option<&RawBarMap>) -> BarMapConfig {
         max_results: raw.max_results.filter(|n| *n >= 1).unwrap_or(12),
         search_sources: resolve_search_sources(raw.search_sources.as_deref()),
         history: raw.history.unwrap_or(true),
+        cycle_dwell_ms: raw.cycle_dwell_ms.unwrap_or(400),
     }
 }
 

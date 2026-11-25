@@ -10,7 +10,7 @@ fn data(cols: Vec<ColData>, fullscreen: Vec<u32>) -> MapData {
 }
 
 fn cfg() -> BarMapConfig {
-    BarMapConfig { width: Some(1000.0), height: Some(500.0), row_height: 26.0, icon_size: 18.0, keys: BarMapKeys::Arrows, terminal: "kitty".into(), max_results: 12, search_sources: vec![SearchSource::Windows, SearchSource::Apps, SearchSource::Commands], history: true }
+    BarMapConfig { width: Some(1000.0), height: Some(500.0), row_height: 26.0, icon_size: 18.0, keys: BarMapKeys::Arrows, terminal: "kitty".into(), max_results: 12, search_sources: vec![SearchSource::Windows, SearchSource::Apps, SearchSource::Commands], history: true, cycle_dwell_ms: 400 }
 }
 
 fn params<'a>(d: &'a MapData, c: &'a BarMapConfig, side: EdgeSide, anchor: LocalRect) -> LayoutParams<'a> {
@@ -356,4 +356,33 @@ fn an_empty_group_is_a_target_and_reports_its_group() {
     assert_eq!(MapSelection::Group(0, 1).group(&d), Some((0, 1)));
     assert_eq!(MapSelection::Window(9).group(&d), None, "fullscreen windows are outside the grid");
     assert_eq!(MapSelection::Item(0).group(&d), None);
+}
+
+#[test]
+fn the_cycle_list_follows_history_then_map_order() {
+    let d = data(vec![col(1, 0, &[&[1, 2], &[3]]), col(2, 0, &[&[4]])], vec![9]);
+    // 7 is on another output, 3 repeats; 2 and 4 are missing from the history.
+    assert_eq!(cycle_list(&[4, 7, 9, 3, 4], &d), vec![4, 9, 3, 1, 2]);
+    assert_eq!(cycle_list(&[], &d), vec![1, 2, 3, 4, 9]);
+}
+
+#[test]
+fn a_single_window_cycles_to_itself() {
+    let d = data(vec![col(1, 0, &[&[5]])], vec![]);
+    let list = cycle_list(&[5], &d);
+    assert_eq!(list, vec![5]);
+    assert_eq!(cycle_start(&list), Some(5));
+    assert_eq!(cycle_step(&list, Some(5), false), Some(5));
+    assert_eq!(cycle_step(&[], None, false), None);
+}
+
+#[test]
+fn cycling_starts_on_the_previous_window_and_wraps() {
+    let list = [10, 20, 30];
+    assert_eq!(cycle_start(&list), Some(20));
+    assert_eq!(cycle_step(&list, Some(30), false), Some(10));
+    assert_eq!(cycle_step(&list, Some(10), true), Some(30));
+    assert_eq!(cycle_step(&list, Some(20), false), Some(30));
+    assert_eq!(cycle_step(&list, Some(99), false), Some(10));
+    assert_eq!(cycle_step(&list, None, true), Some(30));
 }

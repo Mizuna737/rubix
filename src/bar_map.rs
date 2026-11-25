@@ -1157,6 +1157,11 @@ pub(crate) struct MapState {
     /// From the config, refreshed each step.
     pub terminal: String,
     pub use_history: bool,
+    /// Cycle mode (8c): the windows Tab steps through, snapshot when it started. Spatial
+    /// navigation, or a new opening, ends it.
+    pub cycle: Option<Vec<u32>>,
+    /// The modifiers of the chord that started cycling: releasing all of them commits.
+    pub release_mods: Option<ModMask>,
 }
 
 impl MapState {
@@ -1315,6 +1320,66 @@ fn update_results(map: &mut MapState, s: &StepInputs) {
     map.ranked_for = Some(key);
 }
 
+/// Modifier keys, as held or as recorded from a chord.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModMask {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub logo: bool,
+    pub shift: bool,
+}
+
+impl ModMask {
+    fn any(self) -> bool {
+        self.ctrl || self.alt || self.logo || self.shift
+    }
+
+    /// Whether `held` still has any of the modifiers in `self`.
+    fn overlaps(self, held: ModMask) -> bool {
+        (self.ctrl && held.ctrl) || (self.alt && held.alt) || (self.logo && held.logo) || (self.shift && held.shift)
+    }
+}
+
+/// The Tab cycle: windows that held focus for `dwell`, most recent first, kept only if the
+/// map shows them (tiled or fullscreen on this output); then every shown window the history
+/// lacks, in map order.
+pub(crate) fn cycle_list(settled: &[u32], data: &MapData) -> Vec<u32> {
+    let shown: Vec<u32> = data.cols.iter().flat_map(|c| c.groups.iter().flatten()).chain(&data.fullscreen).copied().collect();
+    let mut out: Vec<u32> = Vec::new();
+    for &id in settled.iter().filter(|id| shown.contains(id)) {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    for id in shown {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// The window after (or before) `cur` in the cycle, wrapping. A `cur` outside the list
+/// enters at the first (last) entry.
+pub(crate) fn cycle_step(list: &[u32], cur: Option<u32>, back: bool) -> Option<u32> {
+    let n = list.len();
+    if n == 0 {
+        return None;
+    }
+    let next = match cur.and_then(|c| list.iter().position(|&id| id == c)) {
+        Some(i) if back => (i + n - 1) % n,
+        Some(i) => (i + 1) % n,
+        None if back => n - 1,
+        None => 0,
+    };
+    Some(list[next])
+}
+
+/// Where cycling starts: the previously used window, or the only one.
+pub(crate) fn cycle_start(list: &[u32]) -> Option<u32> {
+    list.get(1).or(list.first()).copied()
+}
+
 /// What the map commits to once its grabs are released.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CommitTarget {
@@ -1401,6 +1466,8 @@ impl RubixState {
             launch_group: None,
             terminal: String::new(),
             use_history: true,
+            cycle: None,
+            release_mods: None,
         });
         let serial = SERIAL_COUNTER.next_serial();
         let location = Point::from((origin.0 + (anchor.x + anchor.w / 2.0) as f64, origin.1 + (anchor.y + anchor.h / 2.0) as f64));
@@ -1509,6 +1576,93 @@ impl RubixState {
         }
     }
 
+    /// Commits the selection (Enter, or the modifier release of a cycle). True: the map closed.
+    fn map_commit_selection(&mut self) -> bool {
+        let Some(map) = self.bar_runtime.popup.map.as_ref() else { return false };
+        let sel = map.selection();
+        match sel {
+            Some(MapSelection::Item(i)) => return self.map_activate_item(i),
+            Some(MapSelection::Window(id)) => {
+                self.bar_runtime.popup.map_commit = Some((CommitTarget::Window(id), PointerWarp::Follow));
+            }
+            Some(MapSelection::Group(..)) => {
+                if let Some((col, row)) = sel.and_then(|s| s.group(&map.data)) {
+                    let output = map.output.clone();
+                    self.bar_runtime.popup.map_commit = Some((CommitTarget::Group { output, col, row }, PointerWarp::Stay));
+                }
+            }
+            None => {}
+        }
+        self.map_begin_close();
+        true
+    }
+
+    /// The keyboard modifiers changed while the map is open. Commits a cycle once every
+    /// modifier of its chord is up. True when the map closed.
+    pub(crate) fn map_modifiers_changed(&mut self, ctrl: bool, alt: bool, logo: bool, shift: bool) -> bool {
+        let Some(map) = self.bar_runtime.popup.map.as_ref().filter(|m| m.closing.is_none()) else { return false };
+        let Some(mask) = map.release_mods else { return false };
+        if mask.overlaps(ModMask { ctrl, alt, logo, shift }) {
+            return false;
+        }
+        // A side-panel row under the pointer is not something to run by letting go of a key.
+        if matches!(map.selection(), Some(MapSelection::Item(_))) {
+            self.map_begin_close();
+            return true;
+        }
+        self.map_commit_selection()
+    }
+
+    /// The `MapCycle`/`MapCycleBack` keybinds: open the map in cycle mode, or advance it.
+    pub(crate) fn map_cycle(&mut self, back: bool) {
+        let chord = self.bar_runtime.popup.cycle_mods.take().filter(|m| m.any());
+        if !self.map_is_open() {
+            let Some(output) = self.active_monitor_output() else { return };
+            let Some(geo) = self.space.output_geometry(&output) else { return };
+            let name = output.name();
+            let Some((anchor, side)) = self.bar_runtime.minimap_anchor(&name) else { return };
+            self.open_map(&name, (geo.loc.x as f64, geo.loc.y as f64), anchor, side);
+        } else if self.bar_runtime.popup.map.as_ref().is_some_and(|m| m.cycle.is_some()) {
+            if let Some(map) = self.bar_runtime.popup.map.as_mut() {
+                if let Some(list) = map.cycle.as_ref() {
+                    if let Some(id) = cycle_step(list, map.selected.filter(|_| map.group_sel.is_none() && map.panel_sel.is_none()), back) {
+                        map.select(MapSelection::Window(id));
+                    }
+                }
+                map.release_mods = map.release_mods.or(chord);
+            }
+            self.nudge_render();
+            return;
+        }
+        let Some(output) = self.bar_runtime.popup.map.as_ref().filter(|m| m.closing.is_none()).map(|m| m.output.clone()) else { return };
+        let list = self.map_cycle_snapshot(&output);
+        let Some(map) = self.bar_runtime.popup.map.as_mut() else { return };
+        // A window the history lacks is reachable too, so a one-entry list selects itself.
+        let first = if back { list.last().copied() } else { cycle_start(&list) };
+        if let Some(id) = first {
+            map.select(MapSelection::Window(id));
+        }
+        map.searching = false;
+        map.query.clear();
+        map.cycle = Some(list);
+        map.release_mods = chord;
+        self.nudge_render();
+    }
+
+    /// The cycle list for `output`, read from the model now.
+    fn map_cycle_snapshot(&self, output: &str) -> Vec<u32> {
+        let grid = self
+            .space
+            .outputs()
+            .find(|o| o.name() == output)
+            .and_then(|o| o.user_data().get::<crate::state::MonitorId>().map(|m| m.0))
+            .and_then(|id| self.workspace.monitor(id));
+        let data = collect_inputs(self, output, grid, false).data;
+        let dwell = Duration::from_millis(self.config.bar.for_output(output).map.cycle_dwell_ms);
+        let settled: Vec<u32> = self.focus_history.settled(dwell).map(|e| e.id).collect();
+        cycle_list(&settled, &data)
+    }
+
     /// Runs side-panel entry `i`. A toggle (an entry with a status) keeps the map open and
     /// its check follows the re-probe; any other entry closes the map. True when it closed.
     fn map_activate_item(&mut self, i: usize) -> bool {
@@ -1526,6 +1680,13 @@ impl RubixState {
     pub(crate) fn map_key(&mut self, key: MapKey) -> bool {
         let Some(map) = self.bar_runtime.popup.map.as_mut() else { return false };
         map.hover = None;
+        // Cycle mode takes only Escape, Enter and the arrows (and hjkl); typing is ignored.
+        if map.cycle.is_some() && matches!(key, MapKey::Char(_) | MapKey::Backspace | MapKey::Ctrl(_)) {
+            let vim_move = map.keys == BarMapKeys::Vim && matches!(key, MapKey::Char('h' | 'j' | 'k' | 'l'));
+            if !vim_move {
+                return false;
+            }
+        }
         match map_command(map.keys, map.searching, !map.query.is_empty(), key) {
             MapCommand::Close => {
                 self.map_begin_close();
@@ -1535,25 +1696,9 @@ impl RubixState {
                 let i = map.result_sel;
                 self.map_commit_result(i)
             }
-            MapCommand::Commit => {
-                let sel = map.selection();
-                match sel {
-                    Some(MapSelection::Item(i)) => return self.map_activate_item(i),
-                    Some(MapSelection::Window(id)) => {
-                        self.bar_runtime.popup.map_commit = Some((CommitTarget::Window(id), PointerWarp::Follow));
-                    }
-                    Some(MapSelection::Group(..)) => {
-                        if let Some((col, row)) = sel.and_then(|s| s.group(&map.data)) {
-                            let output = map.output.clone();
-                            self.bar_runtime.popup.map_commit = Some((CommitTarget::Group { output, col, row }, PointerWarp::Stay));
-                        }
-                    }
-                    None => {}
-                }
-                self.map_begin_close();
-                true
-            }
+            MapCommand::Commit => self.map_commit_selection(),
             MapCommand::Move(dir) => {
+                map.cycle = None;
                 let cur = map.selection();
                 let next = match (cur, map.layout.as_ref()) {
                     (Some(cur), Some(layout)) => pick_direction(&nav_targets(layout), cur, dir),

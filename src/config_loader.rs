@@ -518,6 +518,7 @@ const BAR_MAP_SCHEMA: &[(&str, Schema)] = &[
     ("max_results", Schema::Leaf),
     ("search_sources", Schema::Leaf),
     ("history", Schema::Leaf),
+    ("cycle_dwell_ms", Schema::Leaf),
 ];
 
 const BAR_SCHEMA: &[(&str, Schema)] = &[

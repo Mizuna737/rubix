@@ -96,6 +96,13 @@ mouse_follows_focus = false
 # Open the map view: the minimap grown into a panel listing every window, with
 # arrows to pick one and Enter to focus it. Pressing the chord again closes it.
 # "Alt+Shift+M" = "ToggleMap"
+# Alt+Tab-style cycling through the map: the first press opens the map with the
+# previously used window selected; each further press (MapCycleBack goes the
+# other way) steps through windows, most recently used first, wrapping around.
+# Releasing the chord's modifiers focuses the selection; Escape cancels. Arrow
+# keys or hjkl switch to normal map navigation. See [bar.map] cycle_dwell_ms.
+# "Super+Tab" = "MapCycle"
+# "Super+Shift+Tab" = "MapCycleBack"
 # Exit the compositor. On the TTY backend this is the only in-session quit (winit
 # also closes on the host window's close button). Ctrl+Alt+Fn switches VTs.
 # Uppercase Q: with Shift held, xkb resolves the key to its shifted symbol, so the

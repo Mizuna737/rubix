@@ -292,6 +292,10 @@ keys = "Arrows"
 # Count launches (in $XDG_CACHE_HOME/rubix/launch_history.toml) so the apps and
 # commands you use most come first among equal matches.
 # history = true
+# Tab cycling (the MapCycle and MapCycleBack keybinds, see input.toml) skips
+# windows that held focus for less than this many milliseconds before something
+# else took it, so windows you only passed through are not in the list.
+# cycle_dwell_ms = 400
 
 [bar.volume]
 # Wheel over the module changes the volume by step percent, up to max_volume.

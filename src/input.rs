@@ -103,6 +103,10 @@ pub enum NavAction {
     ToggleEffectsLock,
     // Open or close the map view grown out of the active output's minimap.
     ToggleMap,
+    // Alt+Tab-style cycling in the map, most recently used first; releasing the
+    // chord's modifiers commits. MapCycleBack steps the other way.
+    MapCycle,
+    MapCycleBack,
 }
 
 /// Per-press adjustment for the IncreaseSdrWhite/DecreaseSdrWhite chords, in
@@ -252,7 +256,8 @@ impl RubixState {
                                 return FilterResult::Forward;
                             }
                             // The map's own keybind toggles it from dispatch_nav instead.
-                            let toggles_map = state.map_is_open() && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::ToggleMap));
+                            let toggles_map = state.map_is_open()
+                                && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::ToggleMap | NavAction::MapCycle | NavAction::MapCycleBack));
                             if !toggles_map {
                                 state.bar_runtime.popup.grabs_stale = true;
                             }
@@ -274,6 +279,10 @@ impl RubixState {
                         {
                             let chord = format_chord(mods, handle.modified_sym());
                             state.pending_chords.push((chord, matched_kb.map(|kb| kb.action.clone())));
+                        }
+
+                        if key_state == KeyState::Pressed && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::MapCycle | NavAction::MapCycleBack)) {
+                            state.bar_runtime.popup.cycle_mods = Some(crate::bar_map::ModMask { ctrl: mods.ctrl, alt: mods.alt, logo: mods.logo, shift: mods.shift });
                         }
 
                         match matched_kb {
@@ -734,6 +743,10 @@ impl RubixState {
             self.toggle_map();
             return;
         }
+        if matches!(action, NavAction::MapCycle | NavAction::MapCycleBack) {
+            self.map_cycle(matches!(action, NavAction::MapCycleBack));
+            return;
+        }
         // Captured before dispatch so the tail can tell whether this action
         // actually moved focus -- a Spawn or an SDR-white nudge must not warp
         // the pointer just because dispatch_nav ran.
@@ -936,7 +949,7 @@ impl RubixState {
                     self.toggle_window_effects_lock(id);
                 }
             },
-            NavAction::ToggleMap => {}
+            NavAction::ToggleMap | NavAction::MapCycle | NavAction::MapCycleBack => {}
         }
         self.apply_layout();
         if refocus {
