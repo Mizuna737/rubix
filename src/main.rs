@@ -699,8 +699,8 @@ fn handle_idle_subcommand(args: &[String]) -> Option<i32> {
     }
 }
 
-/// Locate Rubix's IPC socket. Mirrors `contrib/waybar/rubixBar.py`'s
-/// `socketPath()` exactly, so the CLI agrees with every other IPC client
+/// Locate Rubix's IPC socket. External IPC clients (e.g. `~/Scripts` tools)
+/// resolve it the same way, so the CLI agrees with every other IPC client
 /// about which socket a running session actually bound: prefer the
 /// display-agnostic `rubix.sock`, else the most recently modified
 /// `rubix-<n>.sock`.
