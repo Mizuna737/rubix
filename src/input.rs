@@ -603,6 +603,9 @@ impl RubixState {
         let Some(geo) = self.space.output_geometry(&output) else { return false };
         let local = (pos.x - geo.loc.x as f64, pos.y - geo.loc.y as f64);
         let Some(action) = self.bar_runtime.dispatch(&output.name(), local, make) else { return false };
+        // The pointer is already where the user wants it: focus moved by
+        // clicking or scrolling the bar must not warp it away.
+        let follows = std::mem::replace(&mut self.mouse_follows_focus, false);
         match action {
             Some(ModuleAction::Spawn(command)) => self.spawn_command(&command),
             Some(ModuleAction::FocusCell { col, row }) => {
@@ -618,6 +621,7 @@ impl RubixState {
             }
             None => {}
         }
+        self.mouse_follows_focus = follows;
         self.dismiss_tooltip();
         self.nudge_render();
         true
