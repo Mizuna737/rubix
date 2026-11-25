@@ -1142,7 +1142,21 @@ impl RubixState {
             return;
         }
         let (Some(pointer), Some(keyboard)) = (self.seat.get_pointer(), self.seat.get_keyboard()) else { return };
-        let selected = self.focused_window_id();
+        // Start on the model's active slot: the focused window, or the active
+        // group itself when that group is empty.
+        let empty_active = self
+            .space
+            .outputs()
+            .find(|o| o.name() == output)
+            .and_then(|o| o.user_data().get::<crate::state::MonitorId>().map(|m| m.0))
+            .and_then(|id| self.workspace.monitor(id))
+            .and_then(|m| {
+                let col = m.active_column();
+                let row = m.columns().get(col)?.active_row();
+                let empty = m.columns()[col].groups().get(row)?.window_ids().is_empty();
+                empty.then_some((col, row))
+            });
+        let selected = if empty_active.is_some() { None } else { self.focused_window_id() };
         let popup = &mut self.bar_runtime.popup;
         popup.hover = None;
         popup.map = Some(MapState {
@@ -1159,7 +1173,7 @@ impl RubixState {
             tip: None,
             user: Vec::new(),
             panel_sel: None,
-            group_sel: None,
+            group_sel: empty_active,
             keys: BarMapKeys::default(),
             searching: false,
             probed: false,

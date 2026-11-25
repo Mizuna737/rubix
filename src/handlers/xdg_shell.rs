@@ -618,9 +618,9 @@ impl RubixState {
             RevealKind::AlreadyVisible => {}
         }
         self.apply_layout();
-        if let Some(id) = target {
-            self.focus_by_id(id);
-        }
+        // An empty group must take keyboard focus away from the old window,
+        // or window actions (RemoveWindow) would still hit it.
+        self.focus_active_window();
         self.ipc_dirty = true;
     }
 
