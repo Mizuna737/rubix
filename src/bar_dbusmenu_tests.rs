@@ -122,7 +122,7 @@ fn live_menus() {
                         for key in [NavKey::Down, NavKey::Down, NavKey::Right, NavKey::Up, NavKey::Left, NavKey::Enter, NavKey::Escape] {
                             let _ = stack.key(key);
                         }
-                        stack.hover(0, 1);
+                        stack.pointer(Some((0, Some(1))), std::time::Instant::now());
                         stack.replace_children(0, items.clone());
                         stack.replace_children(0, Vec::new());
                     });

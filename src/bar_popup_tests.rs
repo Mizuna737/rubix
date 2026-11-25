@@ -1,4 +1,5 @@
 use super::*;
+use std::time::{Duration, Instant};
 
 fn item(id: i32, enabled: bool) -> MenuItem {
     MenuItem { id, label: format!("i{id}"), kind: MenuItemKind::Normal, enabled, children: Vec::new(), icon: None }
@@ -74,15 +75,34 @@ fn enter_on_a_parent_opens_it_rather_than_picking() {
 }
 
 #[test]
-fn hovering_another_row_closes_the_submenu_and_disabled_rows_are_ignored() {
+fn pointer_selects_clears_and_opens_a_submenu_only_after_resting() {
+    let t = Instant::now();
     let mut s = nested();
-    s.hover(0, 0);
-    assert_eq!(s.depth(), 2);
-    s.hover(1, 1);
-    s.hover(0, 0);
-    assert_eq!((s.depth(), s.highlight_at(1)), (2, Some(1)));
-    s.hover(0, 1);
+    s.pointer(Some((0, Some(0))), t);
+    assert_eq!((s.depth(), s.highlight_at(0)), (1, Some(0)));
+    s.open_rested(t);
+    assert_eq!(s.depth(), 1, "not yet");
+    s.open_rested(t + Duration::from_secs(1));
+    assert_eq!((s.depth(), s.highlight_at(1)), (2, None));
+    s.pointer(Some((1, Some(1))), t);
+    s.pointer(Some((0, Some(0))), t);
+    assert_eq!((s.depth(), s.highlight_at(1)), (2, Some(1)), "same row keeps the submenu");
+    s.pointer(Some((0, Some(1))), t);
     assert_eq!((s.depth(), s.highlight_at(0)), (1, Some(1)));
-    s.hover(1, 0);
+    s.pointer(Some((0, None)), t);
+    assert_eq!(s.highlight_at(0), None);
+    s.pointer(Some((0, Some(1))), t);
+    s.pointer(None, t);
+    assert_eq!(s.highlight_at(0), None);
+}
+
+#[test]
+fn keys_cancel_a_pending_rest_and_share_the_selection_with_the_pointer() {
+    let t = Instant::now();
+    let mut s = nested();
+    s.pointer(Some((0, Some(0))), t);
+    s.key(NavKey::Down);
+    s.open_rested(t + Duration::from_secs(1));
+    assert_eq!(s.depth(), 1);
     assert_eq!(s.highlight_at(0), Some(1));
 }

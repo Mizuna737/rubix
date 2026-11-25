@@ -9,11 +9,13 @@
 use std::time::{Duration, Instant};
 
 use crate::bar_geometry::EdgeSide;
-use crate::bar_scene::{BarScene, FontStyle, ItemKind, LocalRect, Rgba};
+use crate::bar_scene::{AnimHint, BarScene, FontStyle, ItemKind, LocalRect, Rgba};
 use crate::bar_status::USER_ID_BASE;
 
 /// How long the pointer rests on a module before its tooltip appears.
 pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+/// How long the pointer rests on a submenu parent before it opens.
+const SUBMENU_DELAY: Duration = Duration::from_millis(250);
 
 const GAP: f32 = 6.0;
 const MARGIN: f32 = 4.0;
@@ -134,11 +136,13 @@ fn next_selectable(items: &[MenuItem], from: Option<usize>, down: bool) -> Optio
 pub(crate) struct MenuStack {
     root: Vec<MenuItem>,
     levels: Vec<Option<usize>>,
+    /// When the pointer came to rest on a submenu parent in the deepest level.
+    rest: Option<Instant>,
 }
 
 impl MenuStack {
     pub(crate) fn new(root: Vec<MenuItem>) -> Self {
-        Self { root, levels: vec![None] }
+        Self { root, levels: vec![None], rest: None }
     }
 
     pub(crate) fn depth(&self) -> usize {
@@ -190,6 +194,7 @@ impl MenuStack {
             }
         }
         self.levels = levels;
+        self.rest = None;
         true
     }
 
@@ -214,10 +219,12 @@ impl MenuStack {
         }
         let first = next_selectable(&item.children, None, true);
         self.levels.push(first);
+        self.rest = None;
         true
     }
 
     pub(crate) fn key(&mut self, key: NavKey) -> MenuOutcome {
+        self.rest = None;
         let depth = self.levels.len() - 1;
         match key {
             NavKey::Up | NavKey::Down => {
@@ -249,23 +256,37 @@ impl MenuStack {
         MenuOutcome::Stay
     }
 
-    /// Pointer over row `row` of level `depth`: highlight it, and open its
-    /// submenu if it has one (closing deeper levels that belong to another row).
-    pub(crate) fn hover(&mut self, depth: usize, row: usize) {
+    /// A pointer motion: `hit` is the topmost level under the pointer and its row. Selects an
+    /// enabled row; a separator, a disabled row or nowhere clears that level's selection
+    /// (nowhere: the deepest level's). A submenu parent opens once the pointer has rested.
+    pub(crate) fn pointer(&mut self, hit: Option<(usize, Option<usize>)>, now: Instant) {
+        let Some((depth, row)) = hit else {
+            let last = self.levels.len() - 1;
+            self.levels[last] = None;
+            self.rest = None;
+            return;
+        };
         if depth >= self.levels.len() {
             return;
         }
-        let Some(item) = self.items_at(depth).get(row) else { return };
-        if !item.selectable() {
-            return;
-        }
-        let opens = item.opens_submenu();
-        if self.levels[depth] == Some(row) && self.levels.len() > depth + 1 {
+        let row = row.filter(|&r| self.items_at(depth).get(r).is_some_and(MenuItem::selectable));
+        if self.levels[depth] == row {
             return;
         }
         self.levels.truncate(depth + 1);
-        self.levels[depth] = Some(row);
-        if opens {
+        self.levels[depth] = row;
+        self.rest = row.filter(|&r| self.items_at(depth)[r].opens_submenu()).map(|_| now);
+    }
+
+    /// When the pointer's rest on a submenu parent opens it, if one is waiting.
+    pub(crate) fn rest_due(&self) -> Option<Instant> {
+        self.rest.map(|since| since + SUBMENU_DELAY)
+    }
+
+    /// Opens the submenu the pointer has rested on, with nothing selected in it.
+    pub(crate) fn open_rested(&mut self, now: Instant) {
+        if self.rest_due().is_some_and(|due| now >= due) {
+            self.rest = None;
             self.levels.push(None);
         }
     }
@@ -276,7 +297,12 @@ impl MenuStack {
             return MenuOutcome::Stay;
         }
         if item.opens_submenu() {
-            self.hover(depth, row);
+            if self.levels[depth] != Some(row) || self.levels.len() == depth + 1 {
+                self.levels.truncate(depth + 1);
+                self.levels[depth] = Some(row);
+                self.levels.push(None);
+            }
+            self.rest = None;
             return MenuOutcome::Stay;
         }
         MenuOutcome::Pick(item.id)
@@ -439,7 +465,7 @@ pub(crate) fn menu_scene(
             let mut color = colors.accent;
             color[3] *= 0.3;
             let rect = LocalRect::new(r.x + 3.0, r.y, r.w - 6.0, r.h);
-            scene.push(base + 2, rect, ItemKind::Shape { radii: [5.0; 4], color, nits: None });
+            scene.push_hinted(base + 2, rect, ItemKind::Shape { radii: [5.0; 4], color, nits: None }, AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() });
         }
         for (i, (item, row)) in items.iter().zip(&level.rows).enumerate() {
             let key = base + 100 + i as u64 * 4;
@@ -730,9 +756,9 @@ impl crate::state::RubixState {
     }
 
     pub(crate) fn menu_pointer_motion(&mut self, global: smithay::utils::Point<f64, smithay::utils::Logical>) {
-        let Some((depth, Some(row))) = self.menu_hit(global) else { return };
+        let hit = self.menu_hit(global);
         if let Some(menu) = self.bar_runtime.popup.menu.as_mut() {
-            menu.stack.hover(depth, row);
+            menu.stack.pointer(hit, Instant::now());
             self.nudge_render();
         }
     }

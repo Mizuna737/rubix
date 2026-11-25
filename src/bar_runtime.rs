@@ -427,7 +427,8 @@ impl BarRuntime {
             .hover
             .as_ref()
             .filter(|h| h.output == output && !h.elapsed)
-            .map(|h| h.since + TOOLTIP_DELAY);
+            .map(|h| h.since + TOOLTIP_DELAY)
+            .or_else(|| self.popup.menu.as_ref().filter(|m| m.output == output).and_then(|m| m.stack.rest_due()));
         let bar = self.outputs.get_mut(output)?;
         let earliest = earliest_tick(bar.modules.iter().map(|m| m.next_tick).chain([hover_due]));
         wake_delay(&mut bar.armed, earliest, now)
@@ -571,6 +572,7 @@ fn update_popups(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs
     let mut menu_scene_out = BarScene::default();
     if let Some(menu) = popup.menu.as_mut() {
         if menu.output == inp.name {
+            menu.stack.open_rested(inp.now);
             let built = crate::bar_dbusmenu::guarded("laying out a menu", || {
                 let layout = layout_menu(&menu.stack, menu.anchor, menu.side, out, &measure);
                 (menu_scene(&layout, &menu.stack, &colors, &measure), layout)
