@@ -160,6 +160,10 @@ when phase 7 lands.
   material does.
 
 ## Phases
+Status 2026-11-25: phases 0–8 are done, waybar is deleted, and the bar is the
+daily driver. Remaining items are the map extras (close a window from the map,
+drag to move) and edit mode.
+
 0. **Freeze review.** Max reviews the draw list and module trait before any
    module code exists.
 1. **The cap itself.** Shape, material and HDR, per-output config, and space
