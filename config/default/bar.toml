@@ -226,6 +226,13 @@ offscreen_opacity = 0.5
 # [bar.custom.claude_5h]
 # The command to run. Required.
 # exec = "~/Scripts/claudeUsageBar.py --window five_hour"
+# Shell commands run (sh -c, leading ~ expanded, detached) when the module is
+# clicked or scrolled. All optional; scroll runs once per wheel step.
+# on_click = "~/Scripts/claudeUsageBar.py --refresh"
+# on_click_right = "xdg-open https://claude.ai/settings/usage"
+# on_click_middle = "notify-send usage"
+# on_scroll_up = "pactl set-sink-volume @DEFAULT_SINK@ +5%"
+# on_scroll_down = "pactl set-sink-volume @DEFAULT_SINK@ -5%"
 # A thin bar under the text filled to the reported percentage, like cpu and
 # memory. Off by default.
 # level_bar = true

@@ -3,7 +3,7 @@
 # Spec: docs/specs/built-in-bar.md
 
 [status]
-phase_done = 3
+phase_done = 4  # 4a (clicks/scrolls) done; 4b (tooltips + menu layer) next
 tests = "770 passed, 1 ignored (763 + 7 minimap layout tests). Debug build and test; release not run."
 build = "cargo build clean; only warning is cube.rs center_x/center_y"
 never_run = "Phases 1-3 were never run on a live compositor. Shaders validated offline with glslangValidator only; minimap look, edge-glow placement and wrap motion are unverified visually."
@@ -14,14 +14,14 @@ stubbed = "tooltip and alt are stored on CustomOutput/CustomModule but not drawn
 reconcile = "RubixState::step_bar calls bar_custom::wanted_instances + CustomHost::reconcile each frame (Full edges of live outputs only); instances not wanted or with a changed exec are killed."
 
 [status.phase4_gaps]
-hit_testing = "Cap does not intercept input. Minimap cells should focus their group on click (cell key = (column id << 20) | row; Cell has col/offset); needs a per-module hit rect list and BarModule::event wiring."
+hit_testing = "DONE (4a): see [phase4a]. Hover events (ModuleEvent::Hover) and cursor shape are not built; 4b."
 tooltips = "Minimap tooltip (window counts, app names) not built; needs hover events and a compositor-drawn popup."
 menus = "No menu layer."
 urgent = "Minimap draws no urgent pulse: the grid model has no urgency flag."
 
 [status.stubbed_or_gap]
 icon = "ItemKind::Icon is declared; module_elements logs once and draws nothing (tray, phase 6)."
-event = "BarModule::event and ModuleEvent declared, never sent (hit-testing, phase 4). allow(dead_code) on them."
+event = "Sent by phase 4a, see [phase4a]."
 curve_linear = "Curve::Linear and AnimHint are plumbed but no module sets a hint; Linear carries allow(dead_code)."
 font_style = "FontStyle is family + size only; no weight/italic."
 text_clip = "Text that does not fit its module span is dropped, not cropped."
@@ -32,7 +32,16 @@ hdr_text = "Text goes through the existing wrap_decode Memory path on the HDR pa
 timer_idle = "Fullscreen (suppress_chrome) still re-renders on module ticks; harmless, could skip."
 fractional_scale = "Phase 1 gap, still open: pieces are logical-int rects."
 refraction_anchor = "Phase 1 gap, still open: refraction facets anchor per piece."
-no_hit_testing = "Cap does not intercept input."
+
+[phase4a]
+events = "bar_modules.rs: ModuleEvent {Click{button: ClickButton, x, y}, Scroll{up, x, y}} (module-local px), ModuleAction {Spawn(String), FocusCell{col,row}}, BarModule::event(&mut self, &ModuleEvent, &EdgeInfo) -> Option<ModuleAction>. Hover removed (4b adds it)."
+hit_test = "bar_runtime.rs BarRuntime::dispatch(output, output-local pos, make_event) -> Option<Option<ModuleAction>> and module_at(output, pos); hit rect = PlacedModule.tween.clip; PlacedModule.origin/edge set in relayout. dispatch sets layout_key=None so the next step relayouts."
+input = "input.rs: RubixState::bar_pointer_event(global pos, make) routes the action (Spawn -> spawn_command, FocusCell -> focus_group_at) then nudge_render. Button handler: press/release over a module never reaches windows (left/right/middle -> Click on press). Axis handler: vertical amount accumulated in RubixState.bar_scroll, one Scroll per 15 units; horizontal ignored over the bar."
+spawn = "input.rs RubixState::spawn_command(&str) extracted from NavAction::Spawn (DISPLAY, theme_env, reaped thread); shared by keybinds and bar clicks."
+custom = "[bar.custom.<name>] on_click, on_click_right, on_click_middle, on_scroll_up, on_scroll_down (sh -c, ~ expanded via bar_custom::expand_tilde). config.rs BarCustomConfig/RawBarCustom, config_loader.rs BAR_CUSTOM_SCHEMA, config/default/bar.toml (commented)."
+minimap = "MinimapModule::event: left click -> layout_cells hit test (transposed on vertical edges) -> FocusCell{col,row = clamped active row + offset}. handlers/xdg_shell.rs RubixState::focus_group_at(monitor_id, col, row): set_active_monitor, reveal_slot(col,row,None), focus first leaf (find_first_leaf_id) or set_active_slot, arm Transition from RevealKind, apply_layout, focus_by_id. New thin wrapper; model rules untouched."
+cursor = "Default arrow over the bar; hover ignored."
+next = "4b: tooltips (hover events + compositor-drawn popup) and menu layer; then tray (phase 6)."
 
 [files.bar_scene]
 path = "src/bar_scene.rs"

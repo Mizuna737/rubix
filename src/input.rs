@@ -448,6 +448,31 @@ impl RubixState {
 
                 let button_state = event.state();
 
+                if !pointer.is_grabbed() {
+                    let pos = pointer.current_location();
+                    let on_bar = self
+                        .output_at(pos)
+                        .zip(self.output_at(pos).and_then(|o| self.space.output_geometry(&o)))
+                        .is_some_and(|(o, geo)| {
+                            self.bar_runtime.module_at(&o.name(), (pos.x - geo.loc.x as f64, pos.y - geo.loc.y as f64))
+                        });
+                    if on_bar {
+                        if button_state == ButtonState::Pressed {
+                            use crate::bar_modules::{ClickButton, ModuleEvent};
+                            let which = match button {
+                                0x110 => Some(ClickButton::Left),
+                                0x111 => Some(ClickButton::Right),
+                                0x112 => Some(ClickButton::Middle),
+                                _ => None,
+                            };
+                            if let Some(which) = which {
+                                self.bar_pointer_event(pos, |x, y| ModuleEvent::Click { button: which, x, y });
+                            }
+                        }
+                        return;
+                    }
+                }
+
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
                     if let Some(id) = self.window_id_at(pointer.current_location()) {
                         // Routed through focus_by_id rather than setting seat
@@ -529,10 +554,85 @@ impl RubixState {
                 }
 
                 let pointer = self.seat.get_pointer().expect("pointer added to seat at startup");
+                let pos = pointer.current_location();
+                let on_bar = self.output_at(pos).is_some_and(|o| {
+                    self.space.output_geometry(&o).is_some_and(|geo| {
+                        self.bar_runtime.module_at(&o.name(), (pos.x - geo.loc.x as f64, pos.y - geo.loc.y as f64))
+                    })
+                });
+                if on_bar {
+                    // One step is 15 units (a wheel notch, see the fallback above).
+                    self.bar_scroll += vertical_amount;
+                    while self.bar_scroll.abs() >= 15.0 {
+                        let up = self.bar_scroll < 0.0;
+                        self.bar_scroll -= if up { -15.0 } else { 15.0 };
+                        self.bar_pointer_event(pos, |x, y| crate::bar_modules::ModuleEvent::Scroll { up, x, y });
+                    }
+                    return;
+                }
+                self.bar_scroll = 0.0;
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
             _ => {}
+        }
+    }
+
+    /// Hand a pointer event to the bar module under the global point `pos`.
+    /// True when a module was there, so the event must not reach windows.
+    pub(crate) fn bar_pointer_event(
+        &mut self,
+        pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+        make: impl FnOnce(f32, f32) -> crate::bar_modules::ModuleEvent,
+    ) -> bool {
+        use crate::bar_modules::ModuleAction;
+        let Some(output) = self.output_at(pos) else { return false };
+        let Some(geo) = self.space.output_geometry(&output) else { return false };
+        let local = (pos.x - geo.loc.x as f64, pos.y - geo.loc.y as f64);
+        let Some(action) = self.bar_runtime.dispatch(&output.name(), local, make) else { return false };
+        match action {
+            Some(ModuleAction::Spawn(command)) => self.spawn_command(&command),
+            Some(ModuleAction::FocusCell { col, row }) => {
+                if let Some(id) = output.user_data().get::<crate::state::MonitorId>().map(|m| m.0) {
+                    self.focus_group_at(id, col, row);
+                }
+            }
+            None => {}
+        }
+        self.nudge_render();
+        true
+    }
+
+    /// Run a shell command detached: the keybind spawn path, also used by bar module clicks.
+    pub(crate) fn spawn_command(&self, command: &str) {
+        // Set DISPLAY explicitly from the live XWayland display number so
+        // spawned X11 clients find the server regardless of when XWayland
+        // became ready or what stale value the inherited env holds. None
+        // until XWayland signals Ready -- native-Wayland clients don't
+        // need it anyway (they use WAYLAND_DISPLAY).
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(command);
+        if let Some(n) = self.xdisplay {
+            cmd.env("DISPLAY", format!(":{n}"));
+        }
+        // Newly launched apps pick up the current wallpaper theme
+        // this way; see `RubixState::theme_env`.
+        cmd.envs(self.theme_env.iter().cloned());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                // Nothing in the compositor handles SIGCHLD, so a child
+                // left unreaped sits as a zombie for the life of the
+                // session, holding a pid slot each time. Every keybind
+                // spawn came through here unreaped: 428 zombies after a
+                // fortnight's uptime, 308 of them pactl from the volume
+                // binds and 32 rofi from the launcher. Same posture as
+                // `spawn_detached_shell` -- reap on a throwaway thread,
+                // so the compositor thread never waits on user commands.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => tracing::warn!("spawn failed for {command:?}: {e}"),
         }
     }
 
@@ -662,37 +762,7 @@ impl RubixState {
             NavAction::NewGroup => {
                 if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.grow_active_column(); }
             },
-            NavAction::Spawn(command) => {
-                // Set DISPLAY explicitly from the live XWayland display number so
-                // spawned X11 clients find the server regardless of when XWayland
-                // became ready or what stale value the inherited env holds. None
-                // until XWayland signals Ready -- native-Wayland clients don't
-                // need it anyway (they use WAYLAND_DISPLAY).
-                let mut cmd = std::process::Command::new("sh");
-                cmd.arg("-c").arg(&command);
-                if let Some(n) = self.xdisplay {
-                    cmd.env("DISPLAY", format!(":{n}"));
-                }
-                // Newly launched apps pick up the current wallpaper theme
-                // this way; see `RubixState::theme_env`.
-                cmd.envs(self.theme_env.iter().cloned());
-                match cmd.spawn() {
-                    Ok(mut child) => {
-                        // Nothing in the compositor handles SIGCHLD, so a child
-                        // left unreaped sits as a zombie for the life of the
-                        // session, holding a pid slot each time. Every keybind
-                        // spawn came through here unreaped: 428 zombies after a
-                        // fortnight's uptime, 308 of them pactl from the volume
-                        // binds and 32 rofi from the launcher. Same posture as
-                        // `spawn_detached_shell` -- reap on a throwaway thread,
-                        // so the compositor thread never waits on user commands.
-                        std::thread::spawn(move || {
-                            let _ = child.wait();
-                        });
-                    }
-                    Err(e) => tracing::warn!("spawn failed for {command:?}: {e}"),
-                }
-            },
+            NavAction::Spawn(command) => self.spawn_command(&command),
             NavAction::Quit => {
                 tracing::info!("quit requested; stopping event loop");
                 self.loop_signal.stop();

@@ -413,6 +413,11 @@ const BAR_PERCENT_SCHEMA: &[(&str, Schema)] =
 
 const BAR_CUSTOM_SCHEMA: &[(&str, Schema)] = &[
     ("exec", Schema::Leaf),
+    ("on_click", Schema::Leaf),
+    ("on_click_right", Schema::Leaf),
+    ("on_click_middle", Schema::Leaf),
+    ("on_scroll_up", Schema::Leaf),
+    ("on_scroll_down", Schema::Leaf),
     ("level_bar", Schema::Leaf),
     ("level_bar_nits", Schema::Leaf),
     ("level_bar_nits_track", Schema::Leaf),

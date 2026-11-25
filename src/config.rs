@@ -352,6 +352,12 @@ pub struct BarMemoryConfig {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarCustomConfig {
     pub exec: String,
+    /// Shell commands run on a click or scroll over the module; `~` expands.
+    pub on_click: Option<String>,
+    pub on_click_right: Option<String>,
+    pub on_click_middle: Option<String>,
+    pub on_scroll_up: Option<String>,
+    pub on_scroll_down: Option<String>,
     pub level_bar: bool,
     pub level_bar_nits: Option<f32>,
     pub level_bar_nits_track: bool,
@@ -1010,6 +1016,11 @@ struct RawBarCpu {
 #[derive(Deserialize, Default, Clone)]
 struct RawBarCustom {
     exec: Option<String>,
+    on_click: Option<String>,
+    on_click_right: Option<String>,
+    on_click_middle: Option<String>,
+    on_scroll_up: Option<String>,
+    on_scroll_down: Option<String>,
     level_bar: Option<bool>,
     level_bar_nits: Option<f32>,
     level_bar_nits_track: Option<bool>,
@@ -2271,6 +2282,11 @@ fn resolve_bar_module_configs(
             name.clone(),
             BarCustomConfig {
                 exec,
+                on_click: raw.on_click.clone().filter(|c| !c.trim().is_empty()),
+                on_click_right: raw.on_click_right.clone().filter(|c| !c.trim().is_empty()),
+                on_click_middle: raw.on_click_middle.clone().filter(|c| !c.trim().is_empty()),
+                on_scroll_up: raw.on_scroll_up.clone().filter(|c| !c.trim().is_empty()),
+                on_scroll_down: raw.on_scroll_down.clone().filter(|c| !c.trim().is_empty()),
                 level_bar: raw.level_bar.unwrap_or(false),
                 level_bar_nits: resolve_luminance(raw.level_bar_nits),
                 level_bar_nits_track: raw.level_bar_nits_track.unwrap_or(true),

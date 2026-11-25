@@ -224,7 +224,7 @@ pub(crate) fn wanted_instances(state: &RubixState) -> BTreeMap<String, String> {
 }
 
 /// `~` at the start of a word becomes `$HOME`.
-fn expand_tilde(exec: &str, home: &str) -> String {
+pub(crate) fn expand_tilde(exec: &str, home: &str) -> String {
     let mut out = String::with_capacity(exec.len());
     let mut prev_space = true;
     let mut chars = exec.chars().peekable();

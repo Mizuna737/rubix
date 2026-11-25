@@ -395,6 +395,8 @@ pub struct RubixState {
     // The transition the last animated layout ran, handed once to the bar so the
     // minimap and edge glows move the way the windows did.
     bar_transition: Option<Transition>,
+    /// Vertical scroll accumulated over the bar, in 15-unit steps.
+    pub(crate) bar_scroll: f64,
     // The exiting-ghost render positions for the in-flight frame, rebuilt fresh
     // by `step_animations` each call. Consumed by the backends right after, to
     // inject a second draw of the wrapping surface. Not Space state.
@@ -775,6 +777,7 @@ impl RubixState {
             feedback_pulse: None,
             pending_transition: None,
             bar_transition: None,
+            bar_scroll: 0.0,
             active_ghosts: Vec::new(),
             active_scales: Vec::new(),
             fullscreen_windows: HashSet::new(),

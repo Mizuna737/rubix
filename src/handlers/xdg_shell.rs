@@ -599,6 +599,31 @@ impl RubixState {
         }
     }
 
+    /// Focus the group at (`col`, `row`) on monitor `monitor_id`: the bar
+    /// minimap's click. Same reveal-then-cursor order as `focus_window_by_id`;
+    /// an empty group only parks the cursor there.
+    pub fn focus_group_at(&mut self, monitor_id: u32, col: usize, row: usize) {
+        self.set_active_monitor(monitor_id);
+        let Some(monitor) = self.workspace.monitor_mut(monitor_id) else { return };
+        let Some((kind, col, row)) = monitor.reveal_slot(col, row, None) else { return };
+        let target = monitor.find_first_leaf_id(col, row);
+        match target {
+            Some(id) => { monitor.focus_window(id); }
+            None => { monitor.set_active_slot(col, row); }
+        }
+        match kind {
+            RevealKind::Scrolled { down } => self.pending_transition = Some(Transition::Scroll { down }),
+            RevealKind::Rotated { right } => self.pending_transition = Some(Transition::Rotate { right }),
+            RevealKind::Swapped => self.pending_transition = Some(Transition::Reveal),
+            RevealKind::AlreadyVisible => {}
+        }
+        self.apply_layout();
+        if let Some(id) = target {
+            self.focus_by_id(id);
+        }
+        self.ipc_dirty = true;
+    }
+
     /// Focus one named window, bringing its slot on screen first.
     ///
     /// The directional chords above answer "what is next to me"; this answers

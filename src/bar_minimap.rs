@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::time::Instant;
 
 use crate::bar_layout::Orientation;
-use crate::bar_modules::{BarModule, EdgeInfo, ModuleContext};
+use crate::bar_modules::{BarModule, ClickButton, EdgeInfo, ModuleAction, ModuleContext, ModuleEvent};
 use crate::bar_scene::{AnimHint, BarScene, ItemKind, LocalRect, Rgba};
 use crate::config::{BarMinimapConfig, BarPaletteColor};
 use crate::model::grid::Monitor;
@@ -250,6 +250,22 @@ impl BarModule for MinimapModule {
 
     fn wants_grid(&self) -> bool {
         true
+    }
+
+    fn event(&mut self, event: &ModuleEvent, edge: &EdgeInfo) -> Option<ModuleAction> {
+        let ModuleEvent::Click { button: ClickButton::Left, x, y } = *event else { return None };
+        let m = self.metrics(edge.thickness);
+        let (along, across) = match edge.orientation {
+            Orientation::Horizontal => (x, y),
+            Orientation::Vertical => (y, x),
+        };
+        let hit = layout_cells(&self.snap, &m).into_iter().find(|c| {
+            (c.along..c.along + m.along).contains(&along) && (c.across..c.across + m.across).contains(&across)
+        })?;
+        let col = self.snap.columns.get(hit.col)?;
+        let active = col.active.min(col.filled.len().saturating_sub(1)) as i32;
+        let row = usize::try_from(active + hit.offset).ok()?;
+        Some(ModuleAction::FocusCell { col: hit.col, row })
     }
 
     fn size_request(&self, _ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {

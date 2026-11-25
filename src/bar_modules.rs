@@ -57,13 +57,29 @@ pub(crate) struct ModuleContext<'a> {
     pub custom: &'a CustomFeeds,
 }
 
-/// Declared for phase 4 (hit-testing); nothing sends these yet.
-#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClickButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// A pointer event over a module. `x`/`y` are logical px in the module's own
+/// coordinates (the same origin its `scene` draws from).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ModuleEvent {
-    Click { button: u32 },
-    Scroll { delta: f32 },
-    Hover { entered: bool },
+    Click { button: ClickButton, x: f32, y: f32 },
+    /// One discrete wheel step.
+    Scroll { up: bool, x: f32, y: f32 },
+}
+
+/// What the compositor should do for a module that handled an event.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ModuleAction {
+    /// Run a shell command, detached.
+    Spawn(String),
+    /// Focus the group at this column and row of the output's grid.
+    FocusCell { col: usize, row: usize },
 }
 
 pub(crate) trait BarModule {
@@ -86,9 +102,8 @@ pub(crate) trait BarModule {
     /// `length` along the axis by `edge.thickness` across it.
     fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene;
     fn next_tick(&self, ctx: &ModuleContext) -> Option<Instant>;
-    #[allow(dead_code)] // phase 4
-    fn event(&mut self, _event: &ModuleEvent) -> bool {
-        false
+    fn event(&mut self, _event: &ModuleEvent, _edge: &EdgeInfo) -> Option<ModuleAction> {
+        None
     }
 }
 
@@ -688,6 +703,18 @@ impl BarModule for CustomModule {
 
     fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
         None
+    }
+
+    fn event(&mut self, event: &ModuleEvent, _edge: &EdgeInfo) -> Option<ModuleAction> {
+        let command = match event {
+            ModuleEvent::Click { button: ClickButton::Left, .. } => &self.cfg.on_click,
+            ModuleEvent::Click { button: ClickButton::Right, .. } => &self.cfg.on_click_right,
+            ModuleEvent::Click { button: ClickButton::Middle, .. } => &self.cfg.on_click_middle,
+            ModuleEvent::Scroll { up: true, .. } => &self.cfg.on_scroll_up,
+            ModuleEvent::Scroll { up: false, .. } => &self.cfg.on_scroll_down,
+        };
+        let home = std::env::var("HOME").unwrap_or_default();
+        command.as_ref().map(|c| ModuleAction::Spawn(crate::bar_custom::expand_tilde(c, &home)))
     }
 }
 

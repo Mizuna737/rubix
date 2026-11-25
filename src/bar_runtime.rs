@@ -13,7 +13,7 @@ use crate::bar_geometry::{edge_rect, CapEdges, EdgeSide};
 use crate::config::BarEdgeMode;
 use crate::bar_layout::{layout_slots, Orientation};
 use crate::bar_modules::{
-    build_module, BarModule, BarPalette, EdgeInfo, ModuleContext, TextMetrics, WallTime,
+    build_module, BarModule, BarPalette, EdgeInfo, ModuleAction, ModuleContext, ModuleEvent, TextMetrics, WallTime,
 };
 use crate::bar_scene::{AnimHint, BarScene, Drawn, FontStyle, ItemKind, LocalRect, Rgba, SceneTween};
 use crate::config::{BarModuleConfigs, BarModuleLists, BarOutputConfig, BarSlots, BarStyle};
@@ -58,6 +58,10 @@ struct PlacedModule {
     tween: SceneTween,
     /// The custom-command feed version this module last ticked at.
     custom_version: u64,
+    /// Where the module's own coordinates start on the output, and its edge,
+    /// as of the last layout: what pointer events are translated with.
+    origin: (f32, f32),
+    edge: Option<EdgeInfo>,
 }
 
 /// Everything that decides which modules exist. A change rebuilds them.
@@ -324,6 +328,37 @@ impl BarRuntime {
         })
     }
 
+    /// The module under `pos` (output-local logical px) on `output`, if any.
+    /// Deliver `event` to it, giving the event's module-local position from
+    /// `make`, and mark the output's bar dirty so the module updates at once.
+    /// `None` when no module is there, so the click is not the bar's.
+    pub(crate) fn dispatch(
+        &mut self,
+        output: &str,
+        pos: (f64, f64),
+        make: impl FnOnce(f32, f32) -> ModuleEvent,
+    ) -> Option<Option<ModuleAction>> {
+        let bar = self.outputs.get_mut(output)?;
+        let (px, py) = (pos.0 as f32, pos.1 as f32);
+        let placed = bar.modules.iter_mut().find(|m| {
+            m.tween.clip.is_some_and(|c| px >= c.x && px < c.x + c.w && py >= c.y && py < c.y + c.h)
+        })?;
+        let edge = placed.edge?;
+        let action = placed.module.event(&make(px - placed.origin.0, py - placed.origin.1), &edge);
+        bar.layout_key = None;
+        Some(action)
+    }
+
+    /// Whether any module of `output` lies under `pos` (output-local logical px).
+    pub(crate) fn module_at(&self, output: &str, pos: (f64, f64)) -> bool {
+        let (px, py) = (pos.0 as f32, pos.1 as f32);
+        self.outputs.get(output).is_some_and(|bar| {
+            bar.modules.iter().any(|m| {
+                m.tween.clip.is_some_and(|c| px >= c.x && px < c.x + c.w && py >= c.y && py < c.y + c.h)
+            })
+        })
+    }
+
     /// How long until `output` next needs a render for its modules' sake, if a
     /// timer is not already pending for it. See `wake_delay`.
     pub(crate) fn wake_delay(&mut self, output: &str, now: Instant) -> Option<Duration> {
@@ -466,7 +501,7 @@ fn build_modules(setup: &Setup, ctx: &ModuleContext) -> Vec<PlacedModule> {
                 module.tick(ctx);
                 let next_tick = module.next_tick(ctx);
                 let custom_version = module.custom_instance().map_or(0, |n| ctx.custom.version(n));
-                out.push(PlacedModule { side, slot, module, next_tick, tween: SceneTween::default(), custom_version });
+                out.push(PlacedModule { side, slot, module, next_tick, tween: SceneTween::default(), custom_version, origin: (0.0, 0.0), edge: None });
             }
         }
     }
@@ -538,6 +573,8 @@ fn relayout(bar: &mut OutputBar, inp: &OutputInputs, ctx: &ModuleContext) {
                     Orientation::Vertical => (origin.0, origin.1 + along),
                 };
                 scene.translate(dx, dy);
+                bar.modules[i].origin = (dx, dy);
+                bar.modules[i].edge = Some(edge);
                 // The pill is added past the content's clip, so the draw-time
                 // clip reaches as far as it does along the strip.
                 let pad = style.pill.map_or(0.0, |p| p.padding);
