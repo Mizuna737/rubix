@@ -2703,7 +2703,10 @@ fn frame_finish(
 /// schedule outside it -- `schedule_render` re-borrows `udev` for the loop handle.
 pub(crate) fn nudge_all_renders(udev: &Rc<RefCell<UdevData>>) {
     let targets: Vec<(DrmNode, crtc::Handle)> = {
-        let guard = udev.borrow();
+        // Already borrowed means we are inside a render pass (e.g. a bar menu
+        // opening from step_animations). That pass draws the change itself and
+        // keeps rendering while animations run, so there is nothing to nudge.
+        let Ok(guard) = udev.try_borrow() else { return };
         guard
             .backends
             .iter()
