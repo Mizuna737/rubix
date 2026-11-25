@@ -290,13 +290,67 @@ fn log_file_path() -> Option<std::path::PathBuf> {
 /// happened; this makes a log exist without the user having to redirect.
 fn open_log_file() -> Option<std::fs::File> {
     let path = log_file_path()?;
-    // Keep one generation. A session that dies badly (freeze, hard reset)
-    // leaves its evidence in this file, and truncating on the next start is
-    // exactly when that evidence matters most.
+    let marker = running_marker(&path);
+    // A marker left behind means the last session never reached a clean
+    // exit: panic, kill, freeze or hard reset. Its log is the evidence, so it
+    // is copied somewhere rotation never touches before anything else.
+    if marker.exists() && path.exists() {
+        let crashes = path.with_file_name("crashes");
+        if std::fs::create_dir_all(&crashes).is_ok() {
+            let secs = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64);
+            let _ = std::fs::copy(&path, crashes.join(format!("rubix-{}.log", local_stamp(secs))));
+        }
+    }
+    for n in (1..LOG_GENERATIONS).rev() {
+        let from = path.with_extension(format!("log.{n}"));
+        if from.exists() {
+            let _ = std::fs::rename(&from, path.with_extension(format!("log.{}", n + 1)));
+        }
+    }
     if path.exists() {
         let _ = std::fs::rename(&path, path.with_extension("log.1"));
     }
+    let _ = std::fs::write(&marker, std::process::id().to_string());
     std::fs::File::create(path).ok()
+}
+
+/// Rotated `rubix.log.N` files kept besides the live one.
+const LOG_GENERATIONS: usize = 10;
+
+/// Exists while a session runs; removed on a clean exit.
+fn running_marker(log: &std::path::Path) -> std::path::PathBuf {
+    log.with_file_name("rubix.running")
+}
+
+/// Remove the running marker so the next start does not file this session as
+/// a crash.
+fn mark_clean_exit() {
+    if let Some(path) = log_file_path() {
+        let _ = std::fs::remove_file(running_marker(&path));
+    }
+}
+
+/// `YYYYMMDD-HHMMSS` in local time, for crash log names.
+fn local_stamp(secs: i64) -> String {
+    let t = secs as libc::time_t;
+    // SAFETY: `tm` is plain data that localtime_r fully overwrites on success.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return secs.to_string();
+    }
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
 }
 
 // `rubix screen ...` -- a tight `hyprctl`/`niri msg`-style client for
@@ -966,5 +1020,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
 
+    mark_clean_exit();
     Ok(())
 }
