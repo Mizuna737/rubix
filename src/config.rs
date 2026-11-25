@@ -562,11 +562,25 @@ pub struct BarMapConfig {
     pub width: Option<f32>,
     /// Logical px; `None` is 50% of the output.
     pub height: Option<f32>,
-    /// Most columns shown at once; `None` shows as many as fit.
-    pub max_columns: Option<usize>,
     pub row_height: f32,
     pub icon_size: f32,
     pub keys: BarMapKeys,
+    /// Terminal that runs `Terminal=true` apps as `<terminal> -e <exec>`.
+    pub terminal: String,
+    /// Most search results listed.
+    pub max_results: usize,
+    /// What search matches, in rank order.
+    pub search_sources: Vec<SearchSource>,
+    /// Whether launches are counted and used to order equal matches.
+    pub history: bool,
+}
+
+/// One kind of thing the map's search can match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SearchSource {
+    Windows,
+    Apps,
+    Commands,
 }
 
 /// The map's key scheme.
@@ -1353,10 +1367,13 @@ impl RawBarSettings {
 struct RawBarMap {
     width: Option<f32>,
     height: Option<f32>,
-    max_columns: Option<usize>,
     row_height: Option<f32>,
     icon_size: Option<f32>,
     keys: Option<String>,
+    terminal: Option<String>,
+    max_results: Option<usize>,
+    search_sources: Option<Vec<String>>,
+    history: Option<bool>,
 }
 
 impl RawBarMap {
@@ -1364,10 +1381,13 @@ impl RawBarMap {
         RawBarMap {
             width: over.width.or(self.width),
             height: over.height.or(self.height),
-            max_columns: over.max_columns.or(self.max_columns),
             row_height: over.row_height.or(self.row_height),
             icon_size: over.icon_size.or(self.icon_size),
             keys: over.keys.clone().or_else(|| self.keys.clone()),
+            terminal: over.terminal.clone().or_else(|| self.terminal.clone()),
+            max_results: over.max_results.or(self.max_results),
+            search_sources: over.search_sources.clone().or_else(|| self.search_sources.clone()),
+            history: over.history.or(self.history),
         }
     }
 }
@@ -2854,7 +2874,6 @@ fn resolve_bar_map(raw: Option<&RawBarMap>) -> BarMapConfig {
     BarMapConfig {
         width: length(raw.width),
         height: length(raw.height),
-        max_columns: raw.max_columns.filter(|n| *n >= 1),
         row_height: length(raw.row_height).unwrap_or(26.0),
         icon_size: length(raw.icon_size).unwrap_or(18.0),
         keys: match raw.keys.as_deref() {
@@ -2865,7 +2884,33 @@ fn resolve_bar_map(raw: Option<&RawBarMap>) -> BarMapConfig {
                 BarMapKeys::Arrows
             }
         },
+        terminal: raw.terminal.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "kitty".to_owned()),
+        max_results: raw.max_results.filter(|n| *n >= 1).unwrap_or(12),
+        search_sources: resolve_search_sources(raw.search_sources.as_deref()),
+        history: raw.history.unwrap_or(true),
     }
+}
+
+fn resolve_search_sources(raw: Option<&[String]>) -> Vec<SearchSource> {
+    let mut out = Vec::new();
+    for name in raw.unwrap_or_default() {
+        let source = match name.as_str() {
+            "windows" => SearchSource::Windows,
+            "apps" => SearchSource::Apps,
+            "commands" => SearchSource::Commands,
+            other => {
+                note_config_problem(format!("bar.map.search_sources {other:?} is not \"windows\", \"apps\" or \"commands\"; ignored"));
+                continue;
+            }
+        };
+        if !out.contains(&source) {
+            out.push(source);
+        }
+    }
+    if out.is_empty() {
+        out = vec![SearchSource::Windows, SearchSource::Apps, SearchSource::Commands];
+    }
+    out
 }
 
 fn resolve_indicator_color(text: &str) -> Color32F {

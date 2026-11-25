@@ -1,10 +1,11 @@
+use crate::bar_map::{is_ctrl_search_char, MapKey};
 use crate::bar_popup::{MenuOutside, NavKey};
 use crate::RubixState;
 use smithay::{
     backend::input::{ButtonState, KeyState},
     input::{
         keyboard::{
-            keysyms::{KEY_Down, KEY_Escape, KEY_KP_Enter, KEY_Left, KEY_Return, KEY_Right, KEY_Up},
+            keysyms::{KEY_BackSpace, KEY_Down, KEY_Escape, KEY_KP_Enter, KEY_Left, KEY_Return, KEY_Right, KEY_Up},
             GrabStartData as KeyboardGrabStartData, KeyboardGrab, KeyboardInnerHandle, Keycode,
         },
         pointer::{
@@ -136,8 +137,14 @@ impl KeyboardGrab<RubixState> for MenuKeyboardGrab {
             KEY_Escape => Some(NavKey::Escape),
             _ => None,
         };
+        let ctrl_only = modifiers.is_some_and(|m| m.ctrl && !m.alt && !m.logo);
         let closed = match nav {
             Some(key) => data.menu_key(key),
+            None if sym.raw() == KEY_BackSpace => data.menu_map_key(MapKey::Backspace),
+            None if ctrl_only => match sym.key_char().filter(|c| is_ctrl_search_char(*c)) {
+                Some(c) => data.menu_map_key(MapKey::Ctrl(c)),
+                None => return,
+            },
             None => {
                 let plain = modifiers.is_none_or(|m| !m.ctrl && !m.alt && !m.logo);
                 match sym.key_char().filter(|c| plain && !c.is_control()) {

@@ -10,11 +10,11 @@ fn data(cols: Vec<ColData>, fullscreen: Vec<u32>) -> MapData {
 }
 
 fn cfg() -> BarMapConfig {
-    BarMapConfig { width: Some(1000.0), height: Some(500.0), max_columns: None, row_height: 26.0, icon_size: 18.0, keys: BarMapKeys::Arrows }
+    BarMapConfig { width: Some(1000.0), height: Some(500.0), row_height: 26.0, icon_size: 18.0, keys: BarMapKeys::Arrows, terminal: "kitty".into(), max_results: 12, search_sources: vec![SearchSource::Windows, SearchSource::Apps, SearchSource::Commands], history: true }
 }
 
 fn params<'a>(d: &'a MapData, c: &'a BarMapConfig, side: EdgeSide, anchor: LocalRect) -> LayoutParams<'a> {
-    LayoutParams { data: d, selected: None, group: None, anchor, side, out: (1920.0, 1080.0), cfg: c }
+    LayoutParams { data: d, selected: None, anchor, side, out: (1920.0, 1080.0), cfg: c }
 }
 
 #[test]
@@ -71,18 +71,59 @@ fn the_active_group_of_every_column_sits_on_the_center_line() {
     assert!(x(crate::bar_minimap::cell_key(2, 0)) > x(crate::bar_minimap::cell_key(1, 1)));
 }
 
+fn assert_all_inside(l: &MapLayout) {
+    let g = l.grid;
+    for p in &l.panels {
+        assert!(p.rect.x >= g.x - 0.01 && p.rect.x + p.rect.w <= g.x + g.w + 0.01, "panel x {:?} outside {:?}", p.rect, g);
+        assert!(p.rect.y >= g.y - 0.01 && p.rect.y + p.rect.h <= g.y + g.h + 0.01, "panel y {:?} outside {:?}", p.rect, g);
+        assert_eq!(p.fade, 1.0);
+    }
+}
+
 #[test]
-fn panels_shrink_to_a_floor_then_far_columns_are_clipped_and_faded() {
+fn a_wide_grid_scales_every_column_to_fit() {
     let cols: Vec<ColData> = (0..12).map(|i| col(i + 1, 0, &[&[i + 1]])).collect();
     let d = data(cols, vec![]);
     let c = cfg();
     let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
-    assert!((l.scale - MIN_SCALE).abs() < 0.001);
-    assert!(l.panels.len() < 12);
-    assert!(l.clipped.1 && !l.clipped.0);
-    let right = l.grid.x + l.grid.w + 0.01;
-    assert!(l.panels.iter().all(|p| p.rect.x + p.rect.w <= right));
-    assert!(l.panels.last().unwrap().fade < 1.0);
+    assert_eq!(l.panels.len(), 12);
+    assert!(l.scale < 0.6, "no floor: it keeps shrinking, scale {}", l.scale);
+    assert_all_inside(&l);
+}
+
+#[test]
+fn a_tall_stack_scales_every_group_to_fit() {
+    let groups: Vec<Vec<u32>> = (0..20).map(|i| vec![i + 1]).collect();
+    let refs: Vec<&[u32]> = groups.iter().map(Vec::as_slice).collect();
+    let d = data(vec![col(1, 7, &refs)], vec![]);
+    let c = cfg();
+    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    assert_eq!(l.panels.len(), 20);
+    assert_all_inside(&l);
+    let center = |r: usize| l.panels.iter().find(|p| p.row == r).map(|p| p.rect.y).unwrap();
+    assert!(center(0) < center(7) && center(7) < center(19), "order kept around the active row");
+}
+
+#[test]
+fn a_wide_and_tall_grid_fits_with_off_center_actives() {
+    let d = data(vec![col(1, 0, &[&[1], &[2], &[3], &[4], &[5], &[6]]), col(2, 5, &[&[7], &[8], &[9], &[10], &[11], &[12]]), col(3, 2, &[&[13]]), col(4, 0, &[&[14]]), col(5, 0, &[&[15]]), col(6, 0, &[&[16]]), col(7, 0, &[&[17]]), col(8, 0, &[&[18]])], vec![]);
+    let c = cfg();
+    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    assert_eq!(l.panels.len(), 6 + 6 + 1 + 5);
+    assert_all_inside(&l);
+}
+
+#[test]
+fn every_panel_and_window_is_a_navigation_target() {
+    let groups: Vec<Vec<u32>> = (0..15).map(|i| vec![i + 1]).collect();
+    let refs: Vec<&[u32]> = groups.iter().map(Vec::as_slice).collect();
+    let d = data(vec![col(1, 0, &refs)], vec![]);
+    let c = cfg();
+    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    let targets = nav_targets(&l);
+    assert!((1..=15).all(|id| targets.iter().any(|t| t.sel == MapSelection::Window(id))));
+    let last = l.panels.last().unwrap().rows[0].rect;
+    assert_eq!(l.hit(last.x + last.w / 2.0, last.y + last.h / 2.0), MapHit::Row(15));
 }
 
 #[test]
@@ -91,33 +132,6 @@ fn a_few_columns_keep_full_size() {
     let c = cfg();
     let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
     assert!((l.scale - 1.0).abs() < 0.001);
-    assert_eq!(l.clipped, (false, false));
-}
-
-#[test]
-fn max_columns_caps_how_many_are_shown() {
-    let cols: Vec<ColData> = (0..6).map(|i| col(i + 1, 0, &[&[i + 1]])).collect();
-    let d = data(cols, vec![]);
-    let mut c = cfg();
-    c.max_columns = Some(2);
-    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
-    assert_eq!(l.panels.len(), 2);
-}
-
-#[test]
-fn the_column_window_follows_its_anchor_and_stays_in_range() {
-    assert_eq!(col_window(10, 4, 0), 0..4);
-    assert_eq!(col_window(10, 4, 5), 3..7);
-    assert_eq!(col_window(10, 4, 9), 6..10);
-    assert_eq!(col_window(3, 8, 1), 0..3);
-}
-
-#[test]
-fn a_tall_group_scrolls_to_keep_the_selection_visible() {
-    assert_eq!(visible_range(3, 5, Some(2)), 0..3);
-    assert_eq!(visible_range(10, 4, Some(0)), 0..4);
-    assert_eq!(visible_range(10, 4, Some(7)), 4..8);
-    assert_eq!(visible_range(10, 4, Some(99)), 6..10);
 }
 
 #[test]
@@ -258,17 +272,38 @@ fn the_side_panel_joins_the_search() {
 
 #[test]
 fn the_arrows_scheme_reserves_printable_keys_for_search() {
-    let k = |key| map_command(BarMapKeys::Arrows, false, key);
-    assert_eq!(k(MapKey::Nav(NavKey::Left)), MapCommand::Move(Dir::Left));
-    assert_eq!(k(MapKey::Nav(NavKey::Enter)), MapCommand::Commit);
-    assert_eq!(k(MapKey::Nav(NavKey::Escape)), MapCommand::Close);
-    assert_eq!(k(MapKey::Char('h')), MapCommand::SearchChar('h'));
-    assert_eq!(k(MapKey::Char('/')), MapCommand::SearchChar('/'));
+    let k = |searching, has_query, key| map_command(BarMapKeys::Arrows, searching, has_query, key);
+    assert_eq!(k(false, false, MapKey::Nav(NavKey::Left)), MapCommand::Move(Dir::Left));
+    assert_eq!(k(false, false, MapKey::Nav(NavKey::Down)), MapCommand::Move(Dir::Down));
+    assert_eq!(k(false, false, MapKey::Nav(NavKey::Enter)), MapCommand::Commit);
+    assert_eq!(k(false, false, MapKey::Nav(NavKey::Escape)), MapCommand::Close);
+    assert_eq!(k(false, false, MapKey::Char('h')), MapCommand::SearchChar('h'));
+    assert_eq!(k(false, false, MapKey::Char('/')), MapCommand::SearchChar('/'));
+    assert_eq!(k(false, false, MapKey::Backspace), MapCommand::None, "nothing to edit before typing");
+}
+
+#[test]
+fn arrows_search_keys_pick_commit_edit_and_escape_in_steps() {
+    let k = |searching, has_query, key| map_command(BarMapKeys::Arrows, searching, has_query, key);
+    assert_eq!(k(true, true, MapKey::Nav(NavKey::Down)), MapCommand::ResultMove(1));
+    assert_eq!(k(true, true, MapKey::Nav(NavKey::Up)), MapCommand::ResultMove(-1));
+    assert_eq!(k(true, true, MapKey::Ctrl('j')), MapCommand::ResultMove(1));
+    assert_eq!(k(true, true, MapKey::Ctrl('n')), MapCommand::ResultMove(1));
+    assert_eq!(k(true, true, MapKey::Ctrl('k')), MapCommand::ResultMove(-1));
+    assert_eq!(k(true, true, MapKey::Ctrl('p')), MapCommand::ResultMove(-1));
+    assert_eq!(k(true, true, MapKey::Ctrl('u')), MapCommand::ClearQuery);
+    assert_eq!(k(true, true, MapKey::Backspace), MapCommand::Backspace);
+    assert_eq!(k(true, true, MapKey::Char('j')), MapCommand::SearchChar('j'), "hjkl are text");
+    assert_eq!(k(true, true, MapKey::Nav(NavKey::Enter)), MapCommand::Commit);
+    assert_eq!(k(true, true, MapKey::Nav(NavKey::Escape)), MapCommand::CancelSearch, "clears a query first");
+    assert_eq!(k(true, false, MapKey::Nav(NavKey::Escape)), MapCommand::Close, "then closes");
+    assert_eq!(k(true, false, MapKey::Nav(NavKey::Down)), MapCommand::Move(Dir::Down), "no query, the map moves");
+    assert_eq!(k(false, false, MapKey::Ctrl('n')), MapCommand::None);
 }
 
 #[test]
 fn the_vim_scheme_moves_on_hjkl_and_searches_after_a_slash() {
-    let k = |searching, key| map_command(BarMapKeys::Vim, searching, key);
+    let k = |searching, key| map_command(BarMapKeys::Vim, searching, false, key);
     assert_eq!(k(false, MapKey::Char('h')), MapCommand::Move(Dir::Left));
     assert_eq!(k(false, MapKey::Char('j')), MapCommand::Move(Dir::Down));
     assert_eq!(k(false, MapKey::Char('k')), MapCommand::Move(Dir::Up));
@@ -279,7 +314,31 @@ fn the_vim_scheme_moves_on_hjkl_and_searches_after_a_slash() {
     assert_eq!(k(false, MapKey::Nav(NavKey::Escape)), MapCommand::Close);
     assert_eq!(k(true, MapKey::Char('h')), MapCommand::SearchChar('h'), "hjkl type letters while searching");
     assert_eq!(k(true, MapKey::Nav(NavKey::Escape)), MapCommand::EndSearch);
-    assert_eq!(k(true, MapKey::Nav(NavKey::Enter)), MapCommand::EndSearch);
+    assert_eq!(k(true, MapKey::Nav(NavKey::Enter)), MapCommand::EndSearch, "nothing typed, nothing to commit");
+    assert_eq!(k(true, MapKey::Backspace), MapCommand::Backspace);
+}
+
+#[test]
+fn vim_search_with_a_query_commits_and_escape_keeps_the_query() {
+    let k = |searching, key| map_command(BarMapKeys::Vim, searching, true, key);
+    assert_eq!(k(true, MapKey::Nav(NavKey::Enter)), MapCommand::Commit);
+    assert_eq!(k(true, MapKey::Nav(NavKey::Escape)), MapCommand::EndSearch);
+    assert_eq!(k(true, MapKey::Nav(NavKey::Down)), MapCommand::ResultMove(1));
+    assert_eq!(k(true, MapKey::Ctrl('u')), MapCommand::ClearQuery);
+    assert_eq!(k(false, MapKey::Nav(NavKey::Enter)), MapCommand::Commit, "the kept results still commit");
+    assert_eq!(k(false, MapKey::Nav(NavKey::Escape)), MapCommand::Close);
+    assert_eq!(k(false, MapKey::Char('j')), MapCommand::Move(Dir::Down), "back to navigating the map");
+}
+
+#[test]
+fn a_launch_targets_the_highlighted_group_or_the_active_one() {
+    let mut d = data(vec![col(1, 0, &[&[1, 2]]), col(2, 1, &[&[3], &[]])], vec![9]);
+    d.focus_col = 1;
+    assert_eq!(launch_group(Some(MapSelection::Window(1)), &d), Some((0, 0)));
+    assert_eq!(launch_group(Some(MapSelection::Group(1, 1)), &d), Some((1, 1)));
+    assert_eq!(launch_group(Some(MapSelection::Window(9)), &d), Some((1, 1)), "fullscreen: the active group");
+    assert_eq!(launch_group(None, &d), Some((1, 1)));
+    assert_eq!(launch_group(None, &MapData::default()), None);
 }
 
 #[test]

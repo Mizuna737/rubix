@@ -511,10 +511,13 @@ const BAR_MINIMAP_SCHEMA: &[(&str, Schema)] = &[
 const BAR_MAP_SCHEMA: &[(&str, Schema)] = &[
     ("width", Schema::Leaf),
     ("height", Schema::Leaf),
-    ("max_columns", Schema::Leaf),
     ("row_height", Schema::Leaf),
     ("icon_size", Schema::Leaf),
     ("keys", Schema::Leaf),
+    ("terminal", Schema::Leaf),
+    ("max_results", Schema::Leaf),
+    ("search_sources", Schema::Leaf),
+    ("history", Schema::Leaf),
 ];
 
 const BAR_SCHEMA: &[(&str, Schema)] = &[

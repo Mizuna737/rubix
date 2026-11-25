@@ -259,14 +259,13 @@ reverse_scroll = false
 # fullscreen entry or side-panel item in that direction (no wrap), Enter or a
 # click focuses it (an empty group is focused as a group), and Escape, the
 # keybind again or a click outside closes the map. Any key can be repeated
-# under [bar.output."<name>".map] to size the map per output.
+# under [bar.output."<name>".map] to size the map per output. The whole cube
+# always shows: panels shrink uniformly until every column and group fits, with
+# titles and then icons dropped when they get too small (hover shows the title).
 #
 # Size in logical pixels. Left out, 60% (width) and 50% (height) of the output.
 # width = 1200
 # height = 600
-# Most columns shown at once. Left out, as many as fit; panels shrink first,
-# then the far columns are cut off and fade out.
-# max_columns = 6
 # Height of one window row, and the icon's edge inside it.
 row_height = 26
 icon_size = 18
@@ -274,6 +273,26 @@ icon_size = 18
 # search. "Vim": h/j/k/l also move and "/" starts search (Escape or Enter
 # leaves it).
 keys = "Arrows"
+# Search replaces a launcher such as rofi. In "Arrows" typing starts it; in
+# "Vim" "/" does. The result list sits beside the map: matching windows stay lit
+# in the map and the rest dim. Up/Down (or Ctrl+j/k, Ctrl+n/p) pick a result,
+# Enter commits it, Backspace edits and Ctrl+u clears. Escape clears the query
+# ("Arrows", then closes the map when it is empty) or leaves search with the
+# query kept ("Vim"). A window is focused; an app or command is started in the
+# group that was highlighted when the search began. The OpenMapSearch keybind
+# opens the map with search already active.
+#
+# Terminal that runs apps marked Terminal=true as "<terminal> -e <command>".
+# terminal = "kitty"
+# Most results listed.
+# max_results = 12
+# What search matches, in rank order: "windows" (every window on every output),
+# "apps" (desktop entries) and "commands" (executables on $PATH). Within a
+# source, results sort by match score, then launch count, then name.
+# search_sources = ["windows", "apps", "commands"]
+# Count launches (in $XDG_CACHE_HOME/rubix/launch_history.toml) so the apps and
+# commands you use most come first among equal matches.
+# history = true
 
 [bar.volume]
 # Wheel over the module changes the volume by step percent, up to max_volume.

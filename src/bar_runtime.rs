@@ -239,7 +239,7 @@ impl BarRuntime {
                 .map
                 .as_ref()
                 .filter(|m| m.output == name)
-                .map(|_| crate::bar_map::collect_inputs(state, &name, grid));
+                .map(|m| crate::bar_map::collect_inputs(state, &name, grid, !m.query.is_empty()));
             let inputs = OutputInputs {
                 map: map_inputs.as_ref(),
                 transition,

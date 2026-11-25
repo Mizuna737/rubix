@@ -103,6 +103,8 @@ pub enum NavAction {
     ToggleEffectsLock,
     // Open or close the map view grown out of the active output's minimap.
     ToggleMap,
+    // Open the map with search active (a launcher chord); the chord again closes it.
+    OpenMapSearch,
 }
 
 /// Per-press adjustment for the IncreaseSdrWhite/DecreaseSdrWhite chords, in
@@ -238,13 +240,21 @@ impl RubixState {
                         let matched_kb = state.config.keybinds.iter().find(|kb| kb.matches(mods, sym));
                         // An open bar menu owns plain keys; a chord closes it and runs normally.
                         if state.menu_is_open() {
-                            let chord = matched_kb.is_some()
-                                || ((mods.logo || mods.ctrl || mods.alt) && !is_modifier_keysym(sym));
+                            // Ctrl+j/k/n/p/u edit the map's search instead of ending the grab.
+                            let map_edit = state.map_is_open()
+                                && mods.ctrl
+                                && !mods.alt
+                                && !mods.logo
+                                && matched_kb.is_none()
+                                && char::from_u32(sym).is_some_and(crate::bar_map::is_ctrl_search_char);
+                            let chord = !map_edit
+                                && (matched_kb.is_some()
+                                    || ((mods.logo || mods.ctrl || mods.alt) && !is_modifier_keysym(sym)));
                             if key_state != KeyState::Pressed || !chord {
                                 return FilterResult::Forward;
                             }
                             // The map's own keybind toggles it from dispatch_nav instead.
-                            let toggles_map = state.map_is_open() && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::ToggleMap));
+                            let toggles_map = state.map_is_open() && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::ToggleMap | NavAction::OpenMapSearch));
                             if !toggles_map {
                                 state.bar_runtime.popup.grabs_stale = true;
                             }
@@ -665,7 +675,7 @@ impl RubixState {
             }
             Some(ModuleAction::OpenMap) => {
                 if let Some((anchor, side)) = self.bar_runtime.module_anchor(&output.name(), local) {
-                    self.open_map(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), anchor, side);
+                    self.open_map(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), anchor, side, false);
                 }
             }
             Some(ModuleAction::Tray(request)) => {
@@ -722,8 +732,8 @@ impl RubixState {
     /// `dispatch_nav`, with the caller deciding whether mouse-follows-focus
     /// applies: a pointer-driven action leaves the pointer where it is.
     pub(crate) fn dispatch_nav_with(&mut self, action: NavAction, warp: PointerWarp) {
-        if matches!(action, NavAction::ToggleMap) {
-            self.toggle_map();
+        if matches!(action, NavAction::ToggleMap | NavAction::OpenMapSearch) {
+            self.toggle_map(matches!(action, NavAction::OpenMapSearch));
             return;
         }
         // Captured before dispatch so the tail can tell whether this action
@@ -928,7 +938,7 @@ impl RubixState {
                     self.toggle_window_effects_lock(id);
                 }
             },
-            NavAction::ToggleMap => {}
+            NavAction::ToggleMap | NavAction::OpenMapSearch => {}
         }
         self.apply_layout();
         if refocus {

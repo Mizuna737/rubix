@@ -7,23 +7,23 @@
 //! cell's rect. The layout and the navigation rules are pure; the compositor side at the
 //! bottom owns the grabs and the commit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use crate::bar_geometry::EdgeSide;
-use crate::bar_minimap::{layout_cells, palette_color, strip_length, ColumnSnap, Metrics, Snapshot, FRAME_PAD};
+use crate::bar_minimap::{cell_key, palette_color, FRAME_PAD};
 use crate::bar_modules::TextMetrics;
 use crate::bar_popup::{clamp_into, place_beside, MenuItem, MenuItemKind, MenuOutside, NavKey, PopupColors, MARGIN};
 use crate::bar_status::with_user_items;
 use crate::bar_scene::{AnimHint, BarScene, FontStyle, ItemKind, LocalRect, Rgba};
-use crate::config::{BarMapConfig, BarMapKeys, BarMenuEntry, BarMinimapConfig};
+use crate::config::{BarMapConfig, BarMapKeys, BarMenuEntry, BarMinimapConfig, SearchSource};
+use crate::map_search::{self, ResultKind, SearchResult, SearchWindow};
 use crate::state::{PointerWarp, RubixState};
 
 const PANEL_W: f32 = 260.0;
-const MIN_SCALE: f32 = 0.6;
 const PANEL_GAP: f32 = 8.0;
-const MAX_PANEL_H: f32 = 0.6;
 const PANEL_PAD: f32 = 6.0;
 const MAP_PAD: f32 = 10.0;
 const MIN_MAP: f32 = 120.0;
@@ -31,7 +31,6 @@ const STRIP_GAP: f32 = 8.0;
 const STRIP_ENTRY_W: f32 = 220.0;
 const STRIP_MIN_ENTRY_W: f32 = 120.0;
 const STRIP_SIDE_W: f32 = 240.0;
-const FADE: f32 = 0.4;
 const MAP_RADIUS: f32 = 12.0;
 const PANEL_RADIUS: f32 = 8.0;
 const ROW_RADIUS: f32 = 5.0;
@@ -39,6 +38,8 @@ const ICON_GAP: f32 = 6.0;
 const TILE_RADIUS: f32 = 3.0;
 const MIN_TEXT_W: f32 = 24.0;
 const ROW_PAD_X: f32 = 6.0;
+/// Smallest icon drawn; below it the icon is dropped (the tooltip names the window).
+const MIN_ICON: f32 = 4.0;
 const ELLIPSIS: &str = "\u{2026}";
 
 const K_PANEL: u64 = 1 << 60;
@@ -50,6 +51,7 @@ const K_STRIP: u64 = K_MISC + 16;
 const K_STRIP_LABEL: u64 = K_MISC + 24;
 const K_GROUP_SEL: u64 = K_MISC + 32;
 const K_SIDE: u64 = K_MISC + (1 << 40);
+const K_SEARCH: u64 = K_MISC + (2 << 40);
 
 const SIDE_GAP: f32 = 4.0;
 const SIDE_PAD: f32 = 6.0;
@@ -57,6 +59,11 @@ const SIDE_PAD_X: f32 = 8.0;
 const SIDE_MARK_W: f32 = 16.0;
 const SIDE_ROW_PAD_Y: f32 = 4.0;
 const SIDE_SEP_H: f32 = 7.0;
+
+const SEARCH_W: f32 = 340.0;
+const SEARCH_GAP: f32 = 6.0;
+/// What a window or group that does not match the search keeps of its opacity.
+const DIM: f32 = 0.3;
 
 // ---- data ----
 
@@ -94,10 +101,12 @@ pub(crate) struct WindowInfo {
 pub(crate) struct MapInputs {
     pub data: MapData,
     pub windows: HashMap<u32, WindowInfo>,
+    /// Every window on every output, for search; filled only while a query is typed.
+    pub search_windows: Vec<SearchWindow>,
 }
 
 /// Reads the grid and window identities of `output` out of the compositor state.
-pub(crate) fn collect_inputs(state: &RubixState, output: &str, grid: Option<&crate::model::grid::Monitor>) -> MapInputs {
+pub(crate) fn collect_inputs(state: &RubixState, output: &str, grid: Option<&crate::model::grid::Monitor>, search: bool) -> MapInputs {
     let mut windows = HashMap::new();
     let mut note = |id: u32| {
         let (app_id, title) = state.window_identity(id);
@@ -130,7 +139,16 @@ pub(crate) fn collect_inputs(state: &RubixState, output: &str, grid: Option<&cra
     full.sort_unstable();
     full.iter().for_each(|&id| note(id));
     data.fullscreen = full;
-    MapInputs { data, windows }
+    let mut search_windows = Vec::new();
+    if search {
+        let mut ids: Vec<u32> = state.windows.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let (app_id, title) = state.window_identity(id);
+            search_windows.push(SearchWindow { id, title, app_id });
+        }
+    }
+    MapInputs { data, windows, search_windows }
 }
 
 /// Where each window of a group's split tree sits inside one column slot, tiled exactly as
@@ -250,14 +268,10 @@ pub(crate) fn nav_targets(layout: &MapLayout) -> Vec<NavTarget> {
     let mut out = Vec::new();
     for panel in &layout.panels {
         if !panel.filled {
-            if let Some(rect) = panel.rect.clamped_to(&layout.grid) {
-                out.push(NavTarget { sel: MapSelection::Group(panel.col, panel.row), rect });
-            }
+            out.push(NavTarget { sel: MapSelection::Group(panel.col, panel.row), rect: panel.rect });
         }
         for row in &panel.rows {
-            if let Some(rect) = row.rect.clamped_to(&layout.grid) {
-                out.push(NavTarget { sel: MapSelection::Window(row.id), rect });
-            }
+            out.push(NavTarget { sel: MapSelection::Window(row.id), rect: row.rect });
         }
     }
     for row in layout.strip.iter().flat_map(|s| &s.rows) {
@@ -301,6 +315,14 @@ pub(crate) fn pick_direction(targets: &[NavTarget], cur: MapSelection, dir: Dir)
 pub(crate) enum MapKey {
     Nav(NavKey),
     Char(char),
+    Backspace,
+    /// A printable key held with Ctrl alone (only `is_ctrl_search_char` ones reach the map).
+    Ctrl(char),
+}
+
+/// The Ctrl chords the search answers to: j/n next result, k/p previous, u clear.
+pub(crate) fn is_ctrl_search_char(c: char) -> bool {
+    matches!(c, 'j' | 'k' | 'n' | 'p' | 'u')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,20 +331,42 @@ pub(crate) enum MapCommand {
     Commit,
     Close,
     StartSearch,
+    /// Leave typing mode, keeping the query.
     EndSearch,
+    /// Clear the query and leave search.
+    CancelSearch,
+    ClearQuery,
+    Backspace,
+    /// Move the result selection by this many rows.
+    ResultMove(i32),
     SearchChar(char),
     None,
 }
 
-/// What a key means under a key scheme, given whether search mode is active.
-pub(crate) fn map_command(keys: BarMapKeys, searching: bool, key: MapKey) -> MapCommand {
+/// What a key means under a key scheme. `searching` is typing mode (always on in `Arrows`
+/// once the first character is typed or the map opens into search); `has_query` is a
+/// non-empty query, whose result list takes Up/Down and Enter.
+pub(crate) fn map_command(keys: BarMapKeys, searching: bool, has_query: bool, key: MapKey) -> MapCommand {
+    let vim = keys == BarMapKeys::Vim;
     match key {
-        MapKey::Nav(NavKey::Up) => MapCommand::Move(Dir::Up),
-        MapKey::Nav(NavKey::Down) => MapCommand::Move(Dir::Down),
-        MapKey::Nav(NavKey::Left) => MapCommand::Move(Dir::Left),
-        MapKey::Nav(NavKey::Right) => MapCommand::Move(Dir::Right),
-        MapKey::Nav(NavKey::Enter) => if searching { MapCommand::EndSearch } else { MapCommand::Commit },
-        MapKey::Nav(NavKey::Escape) => if searching { MapCommand::EndSearch } else { MapCommand::Close },
+        MapKey::Nav(NavKey::Up) => if has_query { MapCommand::ResultMove(-1) } else { MapCommand::Move(Dir::Up) },
+        MapKey::Nav(NavKey::Down) => if has_query { MapCommand::ResultMove(1) } else { MapCommand::Move(Dir::Down) },
+        MapKey::Nav(NavKey::Left) => if searching && has_query { MapCommand::None } else { MapCommand::Move(Dir::Left) },
+        MapKey::Nav(NavKey::Right) => if searching && has_query { MapCommand::None } else { MapCommand::Move(Dir::Right) },
+        MapKey::Nav(NavKey::Enter) => if vim && searching && !has_query { MapCommand::EndSearch } else { MapCommand::Commit },
+        MapKey::Nav(NavKey::Escape) => match (vim, searching, has_query) {
+            (true, true, _) => MapCommand::EndSearch,
+            (false, _, true) => MapCommand::CancelSearch,
+            _ => MapCommand::Close,
+        },
+        MapKey::Backspace => if searching { MapCommand::Backspace } else { MapCommand::None },
+        MapKey::Ctrl(c) if searching => match c {
+            'u' => MapCommand::ClearQuery,
+            'j' | 'n' => MapCommand::ResultMove(1),
+            'k' | 'p' => MapCommand::ResultMove(-1),
+            _ => MapCommand::None,
+        },
+        MapKey::Ctrl(_) => MapCommand::None,
         MapKey::Char(c) => match keys {
             BarMapKeys::Arrows => MapCommand::SearchChar(c),
             BarMapKeys::Vim if searching => MapCommand::SearchChar(c),
@@ -336,6 +380,12 @@ pub(crate) fn map_command(keys: BarMapKeys, searching: bool, key: MapKey) -> Map
             },
         },
     }
+}
+
+/// The group a launch goes to: the one the selection sits in, else the output's active group.
+pub(crate) fn launch_group(sel: Option<MapSelection>, data: &MapData) -> Option<(usize, usize)> {
+    sel.and_then(|s| s.group(data))
+        .or_else(|| data.cols.get(data.focus_col).map(|c| (data.focus_col, c.active)))
 }
 
 // ---- layout ----
@@ -369,16 +419,15 @@ pub(crate) struct StripLayout {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MapLayout {
     pub rect: LocalRect,
-    /// Where the columns are drawn and clipped.
+    /// Where the columns are drawn.
     pub grid: LocalRect,
     pub scale: f32,
     pub panels: Vec<PanelLayout>,
     pub frame: Option<LocalRect>,
     pub strip: Option<StripLayout>,
-    /// Columns cut off before the first and after the last shown one.
-    pub clipped: (bool, bool),
     /// The minimap's menu items, beside the map.
     pub side_panel: Option<SidePanel>,
+    pub search: Option<SearchPanel>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -397,8 +446,19 @@ pub(crate) struct SidePanel {
     pub rows: Vec<SideRow>,
 }
 
+/// The search field with its result rows, a panel beside the map.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SearchPanel {
+    pub rect: LocalRect,
+    pub field: LocalRect,
+    /// One per listed result.
+    pub rows: Vec<LocalRect>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum MapHit {
+    /// A row of the search result list.
+    Result(usize),
     Row(u32),
     /// An empty group's panel: (column, row).
     Group(usize, usize),
@@ -411,6 +471,9 @@ pub(crate) enum MapHit {
 impl MapLayout {
     pub(crate) fn hit(&self, x: f32, y: f32) -> MapHit {
         let inside = |r: &LocalRect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        if let Some(sp) = self.search.as_ref().filter(|sp| inside(&sp.rect)) {
+            return sp.rows.iter().position(inside).map_or(MapHit::Inside, MapHit::Result);
+        }
         if let Some(sp) = self.side_panel.as_ref().filter(|sp| inside(&sp.rect)) {
             return sp.rows.iter().position(|r| r.selectable && inside(&r.rect)).map_or(MapHit::Inside, MapHit::Item);
         }
@@ -419,13 +482,13 @@ impl MapLayout {
         }
         for panel in &self.panels {
             for row in &panel.rows {
-                if row.rect.clamped_to(&self.grid).is_some_and(|r| inside(&r)) {
+                if inside(&row.rect) {
                     return MapHit::Row(row.id);
                 }
             }
         }
         for panel in self.panels.iter().filter(|p| !p.filled) {
-            if panel.rect.clamped_to(&self.grid).is_some_and(|r| inside(&r)) {
+            if inside(&panel.rect) {
                 return MapHit::Group(panel.col, panel.row);
             }
         }
@@ -440,18 +503,10 @@ pub(crate) struct LayoutParams<'a> {
     pub data: &'a MapData,
     pub selected: Option<u32>,
     /// A selected empty group, which then anchors the column window instead of `selected`.
-    pub group: Option<(usize, usize)>,
     pub anchor: LocalRect,
     pub side: EdgeSide,
     pub out: (f32, f32),
     pub cfg: &'a BarMapConfig,
-}
-
-/// The `shown` columns to draw out of `n`, around `anchor`, clamped to the ends.
-pub(crate) fn col_window(n: usize, shown: usize, anchor: usize) -> Range<usize> {
-    let shown = shown.clamp(1, n.max(1)).min(n);
-    let start = anchor.saturating_sub(shown / 2).min(n - shown);
-    start..start + shown
 }
 
 /// Which `cap` of `n` rows to draw, keeping the selected one in view.
@@ -510,8 +565,8 @@ pub(crate) fn layout_map(p: &LayoutParams) -> MapLayout {
         }
     };
 
-    let mut layout = MapLayout { rect, grid, scale: 1.0, panels: Vec::new(), frame: None, strip: None, clipped: (false, false), side_panel: None };
-    layout_grid(p, &mut layout, sel);
+    let mut layout = MapLayout { rect, grid, scale: 1.0, panels: Vec::new(), frame: None, strip: None, side_panel: None, search: None };
+    layout_grid(p, &mut layout);
     layout.strip = strip_rect.map(|r| layout_strip(p, r, dir, sel));
     layout
 }
@@ -553,79 +608,85 @@ pub(crate) fn layout_side_panel(
     Some(SidePanel { rect: LocalRect::new(x, y, w, h), dir, items, rows })
 }
 
-fn layout_grid(p: &LayoutParams, layout: &mut MapLayout, sel: Option<Loc>) {
+/// The search panel beside the map, on the side the user's side panel does not use.
+pub(crate) fn layout_search(
+    map: LocalRect,
+    side_panel: Option<&SidePanel>,
+    rows: usize,
+    row_h: f32,
+    field_h: f32,
+    out: (f32, f32),
+) -> SearchPanel {
+    let w = SEARCH_W.min(out.0 - 2.0 * MARGIN).max(1.0);
+    let h = 2.0 * SIDE_PAD + field_h + if rows > 0 { SEARCH_GAP + rows as f32 * row_h } else { 0.0 };
+    let base = side_dir(map, out.0);
+    let dir = match side_panel {
+        Some(sp) if sp.dir == base => if base == Dir::Right { Dir::Left } else { Dir::Right },
+        _ => base,
+    };
+    let x = if dir == Dir::Right { map.x + map.w + SIDE_GAP } else { map.x - SIDE_GAP - w };
+    let (x, y) = clamp_into(x, map.y, w, h, out);
+    let field = LocalRect::new(x + SIDE_PAD, y + SIDE_PAD, w - 2.0 * SIDE_PAD, field_h);
+    let top = field.y + field_h + SEARCH_GAP;
+    let rows = (0..rows).map(|i| LocalRect::new(x + SIDE_PAD, top + i as f32 * row_h, w - 2.0 * SIDE_PAD, row_h)).collect();
+    SearchPanel { rect: LocalRect::new(x, y, w, h), field, rows }
+}
+
+fn layout_grid(p: &LayoutParams, layout: &mut MapLayout) {
     let data = p.data;
     let n = data.cols.len();
     if n == 0 {
         return;
     }
     let grid = layout.grid;
-    let avail_w = (grid.w - 2.0 * FRAME_PAD).max(1.0);
-    let cap = p.cfg.max_columns.unwrap_or(n).clamp(1, n);
-    let fit_scale = ((avail_w + PANEL_GAP) / cap as f32 - PANEL_GAP) / PANEL_W;
-    let scale = fit_scale.clamp(MIN_SCALE, 1.0);
-    let panel_w = PANEL_W * scale;
-    let cols_fit = (((avail_w + PANEL_GAP) / (panel_w + PANEL_GAP)).floor() as usize).clamp(1, cap);
-    let sel_cell = p.group.filter(|&(c, r)| data.cols.get(c).is_some_and(|col| r < col.groups.len())).or(match sel {
-        Some(Loc::Tile { c, g, .. }) => Some((c, g)),
-        _ => None,
-    });
-    let anchor_col = sel_cell.map_or(data.focus_col, |(c, _)| c).min(n - 1);
-    let range = col_window(n, cols_fit, anchor_col);
+    let active = |col: &ColData| col.active.min(col.groups.len().saturating_sub(1));
+    // Every column's active group sits on one center line, so the stack's extent is the most
+    // groups any column has above it plus the most any has below it, plus the line itself.
+    let above = data.cols.iter().map(active).max().unwrap_or(0);
+    let below = data.cols.iter().map(|c| c.groups.len().saturating_sub(1 + active(c))).max().unwrap_or(0);
+    let rows = above + 1 + below;
 
     let slot = slot_of(data);
     let aspect = slot.1 / slot.0;
-    let panel_h = (panel_w * aspect).min(((grid.h - 2.0 * FRAME_PAD) * MAX_PANEL_H).max(1.0));
-    let panel_w = panel_h / aspect;
-    let scale = (panel_w / PANEL_W).clamp(MIN_SCALE, 1.0);
-    let m = Metrics { along: panel_w, across: panel_h, gap: PANEL_GAP, extent: grid.h, max_depth: None };
-    let depth = m.depth_limit() as i64;
-
-    let columns: Vec<ColumnSnap> = data.cols[range.clone()]
-        .iter()
-        .enumerate()
-        .map(|(i, col)| {
-            let mut active = col.active.min(col.groups.len().saturating_sub(1));
-            if let Some((_, sg)) = sel_cell.filter(|(sc, _)| *sc == range.start + i) {
-                if (sg as i64 - active as i64).abs() > depth {
-                    active = sg;
-                }
-            }
-            ColumnSnap { id: col.id, filled: col.groups.iter().map(|g| !g.is_empty()).collect(), active }
-        })
-        .collect();
-    let band = data.band.start.max(range.start)..data.band.end.min(range.end);
-    let snap = Snapshot {
-        columns,
-        band: if band.start < band.end { band.start - range.start..band.end - range.start } else { 0..0 },
-        focus_col: 0,
-    };
-    let total = strip_length(range.len(), &m);
-    let x0 = grid.x + ((grid.w - total) / 2.0).max(0.0);
+    let avail_w = (grid.w - 2.0 * FRAME_PAD).max(1.0);
+    let avail_h = (grid.h - 2.0 * FRAME_PAD).max(1.0);
+    let w_cap = (avail_w - (n - 1) as f32 * PANEL_GAP) / n as f32;
+    let h_cap = (avail_h - (rows - 1) as f32 * PANEL_GAP) / rows as f32;
+    // Everything fits, however small that makes the panels: nothing is cut off.
+    let panel_w = PANEL_W.min(w_cap).min(h_cap / aspect).max(1.0);
+    let panel_h = panel_w * aspect;
+    let scale = panel_w / PANEL_W;
     layout.scale = scale;
-    layout.clipped = (range.start > 0, range.end < n);
 
-    for cell in layout_cells(&snap, &m) {
-        let col_idx = range.start + cell.col;
-        let col = &data.cols[col_idx];
-        let row = (cell.key & 0xF_FFFF) as usize;
-        let group = &col.groups[row];
-        let rect = LocalRect::new(x0 + cell.along, grid.y + cell.across, panel_w, panel_h);
-        let mut fade = if cell.tip { FADE } else { 1.0 };
-        if (cell.col == 0 && layout.clipped.0) || (cell.col + 1 == range.len() && layout.clipped.1) {
-            fade = fade.min(FADE);
+    let total_w = n as f32 * panel_w + (n - 1) as f32 * PANEL_GAP + 2.0 * FRAME_PAD;
+    let total_h = rows as f32 * panel_h + (rows - 1) as f32 * PANEL_GAP;
+    let x0 = grid.x + ((grid.w - total_w) / 2.0).max(0.0);
+    let y0 = grid.y + ((grid.h - total_h) / 2.0).max(0.0);
+    let center_y = y0 + above as f32 * (panel_h + PANEL_GAP);
+
+    for (c, col) in data.cols.iter().enumerate() {
+        let act = active(col);
+        for (row, group) in col.groups.iter().enumerate() {
+            let offset = row as f32 - act as f32;
+            let rect = LocalRect::new(
+                x0 + FRAME_PAD + c as f32 * (panel_w + PANEL_GAP),
+                center_y + offset * (panel_h + PANEL_GAP),
+                panel_w,
+                panel_h,
+            );
+            let rows = group
+                .iter()
+                .map(|&id| RowLayout { id, rect: scale_into_panel(rect, slot, data.rects.get(&id).copied().unwrap_or([0.0, 0.0, slot.0, slot.1])) })
+                .collect();
+            layout.panels.push(PanelLayout { key: cell_key(col.id, row), rect, filled: !group.is_empty(), col: c, row, fade: 1.0, rows });
         }
-        let rows = group
-            .iter()
-            .map(|&id| RowLayout { id, rect: scale_into_panel(rect, slot, data.rects.get(&id).copied().unwrap_or([0.0, 0.0, slot.0, slot.1])) })
-            .collect();
-        layout.panels.push(PanelLayout { key: cell.key, rect, filled: !group.is_empty(), col: col_idx, row, fade, rows });
     }
 
-    if !snap.band.is_empty() {
-        let along = x0 + FRAME_PAD + snap.band.start as f32 * (panel_w + PANEL_GAP) - FRAME_PAD;
-        let a_len = snap.band.len() as f32 * panel_w + (snap.band.len() - 1) as f32 * PANEL_GAP + 2.0 * FRAME_PAD;
-        layout.frame = Some(LocalRect::new(along, grid.y + m.center_across() - FRAME_PAD, a_len, panel_h + 2.0 * FRAME_PAD));
+    let band = data.band.start.min(n)..data.band.end.min(n);
+    if band.start < band.end {
+        let along = x0 + FRAME_PAD + band.start as f32 * (panel_w + PANEL_GAP) - FRAME_PAD;
+        let a_len = band.len() as f32 * panel_w + (band.len() - 1) as f32 * PANEL_GAP + 2.0 * FRAME_PAD;
+        layout.frame = Some(LocalRect::new(along, center_y - FRAME_PAD, a_len, panel_h + 2.0 * FRAME_PAD));
     }
 }
 
@@ -745,6 +806,32 @@ pub(crate) struct SceneParams<'a> {
     /// The map is still growing out of the minimap: panels carry their `from_rect`.
     pub opening: bool,
     pub text: &'a dyn TextMetrics,
+    /// While searching: the windows that match; everything else dims. `None` leaves the map lit.
+    pub lit: Option<&'a HashSet<u32>>,
+    pub search: Option<SearchView<'a>>,
+}
+
+/// What the search panel shows.
+pub(crate) struct SearchView<'a> {
+    pub query: &'a str,
+    pub results: &'a [SearchResult],
+    pub sel: usize,
+}
+
+impl SceneParams<'_> {
+    fn dim(&self, id: u32) -> f32 {
+        match self.lit {
+            Some(lit) if !lit.contains(&id) => DIM,
+            _ => 1.0,
+        }
+    }
+
+    fn panel_fade(&self, panel: &PanelLayout) -> f32 {
+        match self.lit {
+            Some(lit) if panel.rows.iter().all(|r| !lit.contains(&r.id)) => panel.fade * DIM,
+            _ => panel.fade,
+        }
+    }
 }
 
 fn alpha(mut c: Rgba, a: f32) -> Rgba {
@@ -756,11 +843,11 @@ fn cell_rect(cells: &[(u64, LocalRect)], key: u64, fallback: LocalRect) -> Local
     cells.iter().find(|(k, _)| *k == key).map_or(fallback, |(_, r)| *r)
 }
 
-fn panel_kind(panel: &PanelLayout, colors: &PopupColors) -> ItemKind {
+fn panel_kind(panel: &PanelLayout, colors: &PopupColors, fade: f32) -> ItemKind {
     if panel.filled {
-        ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: alpha(colors.text, 0.10 * panel.fade), nits: None }
+        ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: alpha(colors.text, 0.10 * fade), nits: None }
     } else {
-        ItemKind::Outline { radii: [PANEL_RADIUS; 4], color: alpha(colors.text, 0.4 * panel.fade), width: 1.0, nits: None }
+        ItemKind::Outline { radii: [PANEL_RADIUS; 4], color: alpha(colors.text, 0.4 * fade), width: 1.0, nits: None }
     }
 }
 
@@ -789,13 +876,13 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
         } else {
             AnimHint::default()
         };
-        grid.push_hinted(K_PANEL | panel.key, panel.rect, panel_kind(panel, colors), hint);
+        grid.push_hinted(K_PANEL | panel.key, panel.rect, panel_kind(panel, colors, p.panel_fade(panel)), hint);
     }
     if let Some(panel) = layout.panels.iter().find(|pn| !pn.filled && p.group_sel == Some((pn.col, pn.row))) {
         grid.push_hinted(
             K_GROUP_SEL,
             panel.rect,
-            ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: alpha(colors.accent, 0.35 * panel.fade), nits: None },
+            ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: alpha(colors.accent, 0.35 * p.panel_fade(panel)), nits: None },
             AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() },
         );
     }
@@ -804,10 +891,9 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
     }
     for panel in &layout.panels {
         for row in &panel.rows {
-            window_row(&mut grid, p, row, panel.fade, layout.scale, true);
+            window_row(&mut grid, p, row, panel.fade * p.dim(row.id), layout.scale, true);
         }
     }
-    grid.clip_to(&layout.grid);
     scene.items.extend(grid.items);
 
     if let Some(strip) = &layout.strip {
@@ -827,7 +913,7 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
             ItemKind::Text { text: label.to_owned(), font, color: colors.muted },
         );
         for row in &strip.rows {
-            window_row(&mut s, p, row, 1.0, 1.0, false);
+            window_row(&mut s, p, row, p.dim(row.id), 1.0, false);
         }
         s.clip_to(&strip.rect);
         scene.items.extend(s.items);
@@ -835,7 +921,60 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
     if let Some(sp) = &layout.side_panel {
         side_panel_scene(&mut scene, sp, p, grow(p.anchor));
     }
+    if let (Some(panel), Some(view)) = (&layout.search, &p.search) {
+        search_scene(&mut scene, panel, view, p);
+    }
     scene
+}
+
+fn search_scene(scene: &mut BarScene, panel: &SearchPanel, view: &SearchView, p: &SceneParams) {
+    let colors = p.colors;
+    let snap = AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() };
+    background(scene, K_SEARCH, panel.rect, colors, AnimHint::default());
+    let f = panel.field;
+    scene.push_hinted(K_SEARCH + 2, f, ItemKind::Shape { radii: [ROW_RADIUS; 4], color: alpha(colors.text, 0.10), nits: None }, snap);
+    let line_h = p.text.measure("Ag", &colors.font).1;
+    let ty = f.y + (f.h - line_h) / 2.0;
+    let max_w = (f.w - 2.0 * SIDE_PAD_X - 2.0).max(1.0);
+    let mut caret_x = f.x + SIDE_PAD_X;
+    if view.query.is_empty() {
+        let hint = "Search windows, apps, commands";
+        let (w, h) = p.text.measure(hint, &colors.font);
+        scene.push_hinted(K_SEARCH + 3, LocalRect::new(caret_x + 4.0, ty, w.min(max_w), h), ItemKind::Text { text: hint.to_owned(), font: colors.font.clone(), color: colors.muted }, snap);
+    } else {
+        // Over-long queries show their tail, where the caret is.
+        let tail: String = view.query.chars().rev().take(256).collect::<Vec<_>>().into_iter().rev().collect();
+        let mut start = 0;
+        let chars: Vec<(usize, char)> = tail.char_indices().collect();
+        while start < chars.len() && p.text.measure(&tail[chars[start].0..], &colors.font).0 > max_w {
+            start += 1;
+        }
+        let shown = &tail[chars.get(start).map_or(tail.len(), |c| c.0)..];
+        let (w, h) = p.text.measure(shown, &colors.font);
+        scene.push_hinted(K_SEARCH + 3, LocalRect::new(caret_x, ty, w, h), ItemKind::Text { text: shown.to_owned(), font: colors.font.clone(), color: colors.text }, snap);
+        caret_x += w;
+    }
+    scene.push_hinted(K_SEARCH + 4, LocalRect::new(caret_x + 1.0, ty, 1.5, line_h), ItemKind::Shape { radii: [0.0; 4], color: colors.accent, nits: None }, snap);
+    if let Some(r) = panel.rows.get(view.sel) {
+        scene.push_hinted(K_SEARCH + 5, *r, ItemKind::Shape { radii: [ROW_RADIUS; 4], color: alpha(colors.accent, 0.35), nits: None }, snap);
+    }
+    let icon_size = p.cfg.icon_size.min(panel.rows.first().map_or(p.cfg.icon_size, |r| r.h - 4.0)).max(1.0);
+    for (i, (result, r)) in view.results.iter().zip(&panel.rows).enumerate() {
+        let key = K_SEARCH + 16 + i as u64 * 8;
+        let mut x = r.x + SIDE_PAD_X;
+        if let Some(icon) = result.icon.as_deref().and_then(app_icon) {
+            scene.push_hinted(key + 1, LocalRect::new(x, r.y + (r.h - icon_size) / 2.0, icon_size, icon_size), ItemKind::Icon { image: icon, size: icon_size }, snap);
+        }
+        x += icon_size + ICON_GAP;
+        let tag = result.tag();
+        let (tw, th) = p.text.measure(tag, &colors.font);
+        let tag_x = r.x + r.w - SIDE_PAD_X - tw;
+        scene.push_hinted(key + 2, LocalRect::new(tag_x, r.y + (r.h - th) / 2.0, tw, th), ItemKind::Text { text: tag.to_owned(), font: colors.font.clone(), color: colors.muted }, snap);
+        let name_w = (tag_x - ICON_GAP - x).max(MIN_TEXT_W);
+        let name = truncate_to(&result.name, name_w, &|t| p.text.measure(t, &colors.font).0);
+        let (nw, nh) = p.text.measure(&name, &colors.font);
+        scene.push_hinted(key, LocalRect::new(x, r.y + (r.h - nh) / 2.0, nw, nh), ItemKind::Text { text: name, font: colors.font.clone(), color: colors.text }, snap);
+    }
 }
 
 fn side_panel_scene(scene: &mut BarScene, sp: &SidePanel, p: &SceneParams, hint: AnimHint) {
@@ -926,7 +1065,7 @@ fn plan_row(r: LocalRect, info: Option<&WindowInfo>, scale: f32, icon_size: f32,
     let icon_size = (icon_size * scale).min(r.h - 2.0).max(1.0);
     let mut x = r.x + ROW_PAD_X;
     let mut icon = None;
-    if r.w >= icon_size + 2.0 * ROW_PAD_X && r.h >= icon_size + 2.0 {
+    if icon_size >= MIN_ICON && r.w >= icon_size + 2.0 * ROW_PAD_X && r.h >= icon_size + 2.0 {
         if let Some(key) = info.and_then(|i| i.app_id.as_deref()).and_then(app_icon) {
             icon = Some((key, LocalRect::new(x, r.y + (r.h - icon_size) / 2.0, icon_size, icon_size), icon_size));
             x += icon_size + ICON_GAP;
@@ -964,7 +1103,7 @@ pub(crate) fn closing_scene(last: &MapLayout, anchor: LocalRect, cells: &[(u64, 
         background(&mut scene, K_SIDE, anchor, colors, gone);
     }
     for panel in &last.panels {
-        scene.push_hinted(K_PANEL | panel.key, cell_rect(cells, panel.key, anchor), panel_kind(panel, colors), gone);
+        scene.push_hinted(K_PANEL | panel.key, cell_rect(cells, panel.key, anchor), panel_kind(panel, colors, panel.fade), gone);
     }
     scene
 }
@@ -1000,6 +1139,23 @@ pub(crate) struct MapState {
     pub searching: bool,
     /// The status probes have been started for this opening.
     pub probed: bool,
+    /// The search text. Non-empty shows the result list and dims the map.
+    pub query: String,
+    pub results: Vec<SearchResult>,
+    /// Index into `results` of the highlighted row; always 0 after the query changes.
+    pub result_sel: usize,
+    /// Windows that match the query (before the result cap); `None` while the query is empty
+    /// or windows are not a source.
+    pub lit: Option<HashSet<u32>>,
+    /// What `results` was ranked for: query, catalog version, window list hash.
+    pub ranked_for: Option<(String, u64, u64)>,
+    /// The group a launch goes to, captured when the search started.
+    pub launch_group: Option<(usize, usize)>,
+    /// The map opened into search: capture `launch_group` on the first step, when data exists.
+    pub launch_pending: bool,
+    /// From the config, refreshed each step.
+    pub terminal: String,
+    pub use_history: bool,
 }
 
 impl MapState {
@@ -1008,6 +1164,11 @@ impl MapState {
             .map(MapSelection::Item)
             .or(self.group_sel.map(|(c, r)| MapSelection::Group(c, r)))
             .or(self.selected.map(MapSelection::Window))
+    }
+
+    /// The search panel is up: typing mode, or a query kept after leaving it.
+    pub(crate) fn search_visible(&self) -> bool {
+        self.searching || !self.query.is_empty()
     }
 
     fn select(&mut self, sel: MapSelection) {
@@ -1052,6 +1213,13 @@ pub(crate) fn step_map(map: &mut MapState, s: &StepInputs) -> Option<BarScene> {
         map.selected = default_selection(&map.data);
     }
     map.keys = s.cfg.keys;
+    map.terminal = s.cfg.terminal.clone();
+    map.use_history = s.cfg.history;
+    if map.launch_pending {
+        map.launch_pending = false;
+        map.launch_group = launch_group(map.selection(), &map.data);
+    }
+    update_results(map, s);
     if map.user.as_slice() != s.menu {
         map.user = s.menu.to_vec();
     }
@@ -1068,18 +1236,34 @@ pub(crate) fn step_map(map: &mut MapState, s: &StepInputs) -> Option<BarScene> {
     let mut layout = layout_map(&LayoutParams {
         data: &map.data,
         selected: map.selected,
-        group: map.group_sel,
         anchor: s.anchor,
         side: s.side,
         out: s.out,
         cfg: s.cfg,
     });
     layout.side_panel = layout_side_panel(layout.rect, &map.user, s.out, &|t| s.text.measure(t, &s.colors.font));
+    if map.search_visible() {
+        let line_h = s.text.measure("Ag", &s.colors.font).1;
+        let field_h = line_h + 2.0 * SIDE_ROW_PAD_Y;
+        let row_h = (line_h + 2.0 * SIDE_ROW_PAD_Y).max(s.cfg.icon_size + 6.0);
+        layout.search = Some(layout_search(layout.rect, layout.side_panel.as_ref(), map.results.len(), row_h, field_h, s.out));
+    }
+    let searching_results = !map.query.is_empty();
+    let result_window = match map.results.get(map.result_sel).map(|r| &r.kind) {
+        Some(ResultKind::Window(id)) if searching_results => Some(*id),
+        _ => None,
+    };
     let scene = map_scene(&SceneParams {
         layout: &layout,
         data: &map.data,
         windows: &s.inputs.windows,
-        selected: if map.panel_sel.is_some() || map.group_sel.is_some() { None } else { map.selected },
+        selected: if searching_results {
+            result_window
+        } else if map.panel_sel.is_some() || map.group_sel.is_some() {
+            None
+        } else {
+            map.selected
+        },
         panel_sel: map.panel_sel,
         group_sel: map.group_sel,
         anchor: s.anchor,
@@ -1090,10 +1274,11 @@ pub(crate) fn step_map(map: &mut MapState, s: &StepInputs) -> Option<BarScene> {
         cfg: s.cfg,
         opening: s.now < map.opened + s.duration,
         text: s.text,
+        lit: map.lit.as_ref(),
+        search: map.search_visible().then(|| SearchView { query: &map.query, results: &map.results, sel: map.result_sel }),
     });
     map.tip = map.hover.and_then(|(id, _)| {
         let (_, rect) = layout.panels.iter().flat_map(|p| &p.rows).find(|r| r.id == id).map(|r| (r.id, r.rect))?;
-        let rect = rect.clamped_to(&layout.grid)?;
         let info = s.inputs.windows.get(&id);
         let plan = plan_row(rect, info, layout.scale, s.cfg.icon_size, s.colors, s.text);
         (!plan.complete).then(|| (rect, tip_body(info)))
@@ -1102,12 +1287,45 @@ pub(crate) fn step_map(map: &mut MapState, s: &StepInputs) -> Option<BarScene> {
     Some(scene)
 }
 
+/// Re-ranks the search results when the query, the catalog or the window list changed.
+fn update_results(map: &mut MapState, s: &StepInputs) {
+    if map.query.is_empty() {
+        map.results.clear();
+        map.lit = None;
+        map.ranked_for = None;
+        map.result_sel = 0;
+        return;
+    }
+    let (version, apps, commands) = map_search::catalog();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.inputs.search_windows.iter().for_each(|w| (w.id, &w.title, &w.app_id).hash(&mut hasher));
+    let key = (map.query.clone(), version, hasher.finish());
+    if map.ranked_for.as_ref() == Some(&key) {
+        return;
+    }
+    let history = if s.cfg.history { map_search::history_snapshot() } else { map_search::History::default() };
+    let ranked = map_search::rank(&map.query, &s.cfg.search_sources, &s.inputs.search_windows, &apps, &commands, &history, s.cfg.max_results);
+    map.lit = s.cfg.search_sources.contains(&SearchSource::Windows).then_some(ranked.windows);
+    let selected = map.results.get(map.result_sel).map(|r| r.kind.clone());
+    map.results = ranked.results;
+    // A re-rank for the same query (a rescan landed, a title changed) keeps the highlighted
+    // result where it still is; a new query starts at the top.
+    let same_query = map.ranked_for.as_ref().is_some_and(|(q, _, _)| *q == key.0);
+    map.result_sel = selected
+        .filter(|_| same_query)
+        .and_then(|k| map.results.iter().position(|r| r.kind == k))
+        .unwrap_or(0);
+    map.ranked_for = Some(key);
+}
+
 /// What the map commits to once its grabs are released.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CommitTarget {
     Window(u32),
     /// An empty group on `output`: (column index, row).
     Group { output: String, col: usize, row: usize },
+    /// Start `command` in `group` (column, row) of `output`'s grid, or in the active group.
+    Launch { output: String, group: Option<(usize, usize)>, command: String, kind: ResultKind },
 }
 
 // ---- compositor side ----
@@ -1120,8 +1338,9 @@ impl RubixState {
         self.bar_runtime.popup.map.as_ref().is_some_and(|m| m.closing.is_none())
     }
 
-    /// The `ToggleMap` keybind: close the map, or open it on the active output's first minimap.
-    pub(crate) fn toggle_map(&mut self) {
+    /// The `ToggleMap` / `OpenMapSearch` keybind: close the map, or open it on the active
+    /// output's first minimap, with search active when `search` is set.
+    pub(crate) fn toggle_map(&mut self, search: bool) {
         if self.map_is_open() {
             self.menu_close();
             self.menu_release_grabs();
@@ -1131,16 +1350,17 @@ impl RubixState {
         let Some(geo) = self.space.output_geometry(&output) else { return };
         let name = output.name();
         let Some((anchor, side)) = self.bar_runtime.minimap_anchor(&name) else { return };
-        self.open_map(&name, (geo.loc.x as f64, geo.loc.y as f64), anchor, side);
+        self.open_map(&name, (geo.loc.x as f64, geo.loc.y as f64), anchor, side, search);
     }
 
     /// Open the map on `output`, grown from the minimap at `anchor`, and take the pointer and keyboard.
-    pub(crate) fn open_map(&mut self, output: &str, origin: (f64, f64), anchor: LocalRect, side: EdgeSide) {
+    pub(crate) fn open_map(&mut self, output: &str, origin: (f64, f64), anchor: LocalRect, side: EdgeSide, search: bool) {
         use smithay::input::{keyboard::GrabStartData as KeyboardStart, pointer::Focus, pointer::GrabStartData as PointerStart};
         use smithay::utils::{Point, SERIAL_COUNTER};
         if self.map_is_open() || self.menu_is_open() {
             return;
         }
+        crate::map_search::refresh_catalog();
         let (Some(pointer), Some(keyboard)) = (self.seat.get_pointer(), self.seat.get_keyboard()) else { return };
         // Start on the model's active slot: the focused window, or the active
         // group itself when that group is empty.
@@ -1175,8 +1395,17 @@ impl RubixState {
             panel_sel: None,
             group_sel: empty_active,
             keys: BarMapKeys::default(),
-            searching: false,
+            searching: search,
             probed: false,
+            query: String::new(),
+            results: Vec::new(),
+            result_sel: 0,
+            lit: None,
+            ranked_for: None,
+            launch_group: None,
+            launch_pending: search,
+            terminal: String::new(),
+            use_history: true,
         });
         let serial = SERIAL_COUNTER.next_serial();
         let location = Point::from((origin.0 + (anchor.x + anchor.w / 2.0) as f64, origin.1 + (anchor.y + anchor.h / 2.0) as f64));
@@ -1217,6 +1446,12 @@ impl RubixState {
         let Some(map) = self.bar_runtime.popup.map.as_mut().filter(|m| m.closing.is_none()) else { return };
         let over = if let MapHit::Row(id) = hit { Some(id) } else { None };
         let mut redraw = false;
+        if let MapHit::Result(i) = hit {
+            if map.result_sel != i {
+                map.result_sel = i;
+                redraw = true;
+            }
+        }
         if map.hover.map(|(id, _)| id) != over {
             map.hover = over.map(|id| (id, Instant::now()));
             redraw = true;
@@ -1274,6 +1509,7 @@ impl RubixState {
                 true
             }
             MapHit::Item(i) if button == BTN_LEFT => self.map_activate_item(i),
+            MapHit::Result(i) if button == BTN_LEFT => self.map_commit_result(i),
             _ => false,
         }
     }
@@ -1295,10 +1531,14 @@ impl RubixState {
     pub(crate) fn map_key(&mut self, key: MapKey) -> bool {
         let Some(map) = self.bar_runtime.popup.map.as_mut() else { return false };
         map.hover = None;
-        match map_command(map.keys, map.searching, key) {
+        match map_command(map.keys, map.searching, !map.query.is_empty(), key) {
             MapCommand::Close => {
                 self.map_begin_close();
                 true
+            }
+            MapCommand::Commit if !map.query.is_empty() => {
+                let i = map.result_sel;
+                self.map_commit_result(i)
             }
             MapCommand::Commit => {
                 let sel = map.selection();
@@ -1332,23 +1572,72 @@ impl RubixState {
                 false
             }
             MapCommand::StartSearch => {
+                map.launch_group = launch_group(map.selection(), &map.data);
                 map.searching = true;
+                self.nudge_render();
                 false
             }
             MapCommand::EndSearch => {
                 map.searching = false;
+                self.nudge_render();
+                false
+            }
+            MapCommand::CancelSearch => {
+                map.searching = false;
+                map.query.clear();
+                self.nudge_render();
+                false
+            }
+            MapCommand::ClearQuery => {
+                map.query.clear();
+                self.nudge_render();
+                false
+            }
+            MapCommand::Backspace => {
+                map.query.pop();
+                map.result_sel = 0;
+                self.nudge_render();
+                false
+            }
+            MapCommand::ResultMove(by) => {
+                let n = map.results.len() as i32;
+                if n > 0 {
+                    map.result_sel = (map.result_sel as i32 + by).rem_euclid(n) as usize;
+                    self.nudge_render();
+                }
                 false
             }
             MapCommand::SearchChar(c) => {
-                self.search_input(c);
+                if !map.searching {
+                    map.launch_group = launch_group(map.selection(), &map.data);
+                    map.searching = true;
+                }
+                map.query.push(c);
+                map.result_sel = 0;
+                self.nudge_render();
                 false
             }
             MapCommand::None => false,
         }
     }
 
-    /// Search typing lands here; the search itself arrives with 8b.
-    fn search_input(&mut self, _c: char) {}
+    /// Commits search result `i`: a window is focused; an app or command starts in the group
+    /// the search began on. True when the map closed.
+    fn map_commit_result(&mut self, i: usize) -> bool {
+        let Some(map) = self.bar_runtime.popup.map.as_ref() else { return false };
+        let Some(result) = map.results.get(i) else { return false };
+        let commit = match &result.kind {
+            ResultKind::Window(id) => (CommitTarget::Window(*id), PointerWarp::Follow),
+            kind => {
+                let Some(command) = map_search::launch_command(kind, &map.terminal) else { return false };
+                let target = CommitTarget::Launch { output: map.output.clone(), group: map.launch_group, command, kind: kind.clone() };
+                (target, PointerWarp::Stay)
+            }
+        };
+        self.bar_runtime.popup.map_commit = Some(commit);
+        self.map_begin_close();
+        true
+    }
 
     /// Focus the window the map committed to. Runs once the grabs are released: the keyboard
     /// grab holds the keyboard lock while it handles a key, and a warp is skipped under a grab.
@@ -1370,6 +1659,20 @@ impl RubixState {
                     .and_then(|o| o.user_data().get::<crate::state::MonitorId>().map(|m| m.0));
                 let Some(monitor) = monitor else { return };
                 self.focus_group_at(monitor, col, row);
+            }
+            CommitTarget::Launch { output, group, command, kind } => {
+                let monitor = self
+                    .space
+                    .outputs()
+                    .find(|o| o.name() == output)
+                    .and_then(|o| o.user_data().get::<crate::state::MonitorId>().map(|m| m.0));
+                if let (Some(monitor), Some((col, row))) = (monitor, group) {
+                    self.focus_group_at(monitor, col, row);
+                }
+                self.spawn_command(&command);
+                if self.config.bar.for_output(&output).map.history {
+                    map_search::record_launch(&kind);
+                }
             }
         }
         self.ipc_dirty = true;

@@ -848,6 +848,11 @@ impl crate::state::RubixState {
         self.map_is_open() && self.map_key(crate::bar_map::MapKey::Char(c))
     }
 
+    /// An editing key (Backspace, a Ctrl chord) while the map is open. True when the map closed.
+    pub(crate) fn menu_map_key(&mut self, key: crate::bar_map::MapKey) -> bool {
+        self.map_is_open() && self.map_key(key)
+    }
+
     /// The pointer grab was taken away from under the menu.
     pub(crate) fn menu_abort(&mut self) {
         self.map_abort();
