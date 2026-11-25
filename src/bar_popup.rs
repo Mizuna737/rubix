@@ -547,6 +547,19 @@ pub(crate) struct PopupLayer {
     pub hover: Option<Hover>,
     pub menu: Option<MenuState>,
     pub surface: Rgba,
+    /// A press that closed the menu on another bar module: replayed to that module once the
+    /// pointer grab has let go (global position, button code).
+    pub press_pass: Option<((f64, f64), u32)>,
+    /// A chord arrived while the menu was open; the menu closes and the grabs go once the keyboard filter returns.
+    pub grabs_stale: bool,
+}
+
+/// Where a point falls relative to the open menu.
+pub(crate) enum MenuOutside {
+    Inside,
+    /// On a bar module; `same` when it is the module that owns the menu.
+    Bar { same: bool },
+    Away,
 }
 
 // ---- compositor side ----
@@ -760,6 +773,38 @@ impl crate::state::RubixState {
         if let Some(menu) = self.bar_runtime.popup.menu.as_mut() {
             menu.stack.pointer(hit, Instant::now());
             self.nudge_render();
+        }
+    }
+
+    pub(crate) fn menu_outside(&self, global: smithay::utils::Point<f64, smithay::utils::Logical>) -> MenuOutside {
+        let Some(menu) = self.bar_runtime.popup.menu.as_ref() else { return MenuOutside::Away };
+        if self.menu_hit(global).is_some() {
+            return MenuOutside::Inside;
+        }
+        let Some(output) = self.output_at(global) else { return MenuOutside::Away };
+        let Some(geo) = self.space.output_geometry(&output) else { return MenuOutside::Away };
+        let name = output.name();
+        let local = (global.x - geo.loc.x as f64, global.y - geo.loc.y as f64);
+        match self.bar_runtime.module_anchor(&name, local) {
+            Some((rect, _)) => MenuOutside::Bar { same: name == menu.output && rect == menu.anchor },
+            None => MenuOutside::Away,
+        }
+    }
+
+    /// Close the menu without picking anything. The grabs are the caller's to release.
+    pub(crate) fn menu_close(&mut self) {
+        self.menu_apply(MenuOutcome::Close);
+    }
+
+    /// Let go of both menu grabs from outside either of them.
+    pub(crate) fn menu_release_grabs(&mut self) {
+        use smithay::utils::SERIAL_COUNTER;
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(pointer) = self.seat.get_pointer().filter(|p| p.is_grabbed()) {
+            pointer.unset_grab(self, serial, 0);
+        }
+        if let Some(keyboard) = self.seat.get_keyboard().filter(|k| k.is_grabbed()) {
+            keyboard.unset_grab(self);
         }
     }
 

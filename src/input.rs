@@ -233,11 +233,16 @@ impl RubixState {
                             let vt = (sym - KEY_XF86Switch_VT_1 + 1) as i32;
                             return FilterResult::Intercept(KeyAction::SwitchVt(vt));
                         }
-                        // An open bar menu owns the keyboard; chords must not act behind it.
-                        if state.menu_is_open() {
-                            return FilterResult::Forward;
-                        }
                         let matched_kb = state.config.keybinds.iter().find(|kb| kb.matches(mods, sym));
+                        // An open bar menu owns plain keys; a chord closes it and runs normally.
+                        if state.menu_is_open() {
+                            let chord = matched_kb.is_some()
+                                || ((mods.logo || mods.ctrl || mods.alt) && !is_modifier_keysym(sym));
+                            if key_state != KeyState::Pressed || !chord {
+                                return FilterResult::Forward;
+                            }
+                            state.bar_runtime.popup.grabs_stale = true;
+                        }
 
                         // SECURITY: chord-echo is IPC-visible to any process that can
                         // open the socket (see `Request::SubscribeChords`), so it must
@@ -263,6 +268,11 @@ impl RubixState {
                         }
                     },
                 );
+
+                if std::mem::take(&mut self.bar_runtime.popup.grabs_stale) {
+                    self.menu_close();
+                    self.menu_release_grabs();
+                }
 
                 // Act on the press edge only; the release was swallowed above purely
                 // to keep the client's key state consistent.
@@ -527,6 +537,19 @@ impl RubixState {
                     },
                 );
                 pointer.frame(self);
+
+                if let Some((pos, button)) = self.bar_runtime.popup.press_pass.take() {
+                    use crate::bar_modules::{ClickButton, ModuleEvent};
+                    let which = match button {
+                        0x110 => Some(ClickButton::Left),
+                        0x111 => Some(ClickButton::Right),
+                        0x112 => Some(ClickButton::Middle),
+                        _ => None,
+                    };
+                    if let Some(which) = which {
+                        self.bar_pointer_event(pos.into(), |x, y| ModuleEvent::Click { button: which, x, y });
+                    }
+                }
             }
             InputEvent::PointerAxis { event, .. } => {
                 let source = event.source();
@@ -571,7 +594,21 @@ impl RubixState {
                     })
                 });
                 if self.menu_is_open() {
-                    return;
+                    match self.menu_outside(pos) {
+                        crate::bar_popup::MenuOutside::Inside => return,
+                        crate::bar_popup::MenuOutside::Away => {
+                            self.menu_close();
+                            self.menu_release_grabs();
+                            return;
+                        }
+                        crate::bar_popup::MenuOutside::Bar { same } => {
+                            self.menu_close();
+                            self.menu_release_grabs();
+                            if same {
+                                return;
+                            }
+                        }
+                    }
                 }
                 if on_bar {
                     // One step is 15 units (a wheel notch, see the fallback above).

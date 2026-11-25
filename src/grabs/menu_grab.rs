@@ -1,4 +1,4 @@
-use crate::bar_popup::NavKey;
+use crate::bar_popup::{MenuOutside, NavKey};
 use crate::RubixState;
 use smithay::{
     backend::input::{ButtonState, KeyState},
@@ -19,8 +19,8 @@ use smithay::{
 };
 
 /// Holds the pointer while a bar menu is open: no client sees it, motion
-/// highlights menu rows, and every press is the menu's (a press outside closes
-/// it and goes nowhere).
+/// highlights menu rows, and every press is the menu's. A press outside closes
+/// it: on a bar module it is replayed to that module, elsewhere it goes nowhere.
 pub struct MenuPointerGrab {
     pub start_data: PointerGrabStartData<RubixState>,
 }
@@ -56,7 +56,19 @@ impl PointerGrab<RubixState> for MenuPointerGrab {
         if event.state != ButtonState::Pressed {
             return;
         }
-        if data.menu_pointer_press(handle.current_location(), event.button) {
+        let pos = handle.current_location();
+        if let MenuOutside::Bar { same } = data.menu_outside(pos) {
+            data.menu_close();
+            if let Some(keyboard) = data.seat.get_keyboard() {
+                keyboard.unset_grab(data);
+            }
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            if !same {
+                data.bar_runtime.popup.press_pass = Some(((pos.x, pos.y), event.button));
+            }
+            return;
+        }
+        if data.menu_pointer_press(pos, event.button) {
             if let Some(keyboard) = data.seat.get_keyboard() {
                 keyboard.unset_grab(data);
             }
