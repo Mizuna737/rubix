@@ -279,8 +279,7 @@ keys = "Arrows"
 # Enter commits it, Backspace edits and Ctrl+u clears. Escape clears the query
 # ("Arrows", then closes the map when it is empty) or leaves search with the
 # query kept ("Vim"). A window is focused; an app or command is started in the
-# group that was highlighted when the search began. The OpenMapSearch keybind
-# opens the map with search already active.
+# group that was highlighted when the search began.
 #
 # Terminal that runs apps marked Terminal=true as "<terminal> -e <command>".
 # terminal = "kitty"

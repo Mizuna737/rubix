@@ -96,9 +96,6 @@ mouse_follows_focus = false
 # Open the map view: the minimap grown into a panel listing every window, with
 # arrows to pick one and Enter to focus it. Pressing the chord again closes it.
 # "Alt+Shift+M" = "ToggleMap"
-# Open the map with search already active: type to match windows, apps and
-# commands, Enter to focus or launch. A launcher chord, for example:
-# "Super+space" = "OpenMapSearch"
 # Exit the compositor. On the TTY backend this is the only in-session quit (winit
 # also closes on the host window's close button). Ctrl+Alt+Fn switches VTs.
 # Uppercase Q: with Shift held, xkb resolves the key to its shifted symbol, so the

@@ -1154,8 +1154,6 @@ pub(crate) struct MapState {
     pub ranked_for: Option<(String, u64, u64)>,
     /// The group a launch goes to, captured when the search started.
     pub launch_group: Option<(usize, usize)>,
-    /// The map opened into search: capture `launch_group` on the first step, when data exists.
-    pub launch_pending: bool,
     /// From the config, refreshed each step.
     pub terminal: String,
     pub use_history: bool,
@@ -1218,10 +1216,6 @@ pub(crate) fn step_map(map: &mut MapState, s: &StepInputs) -> Option<BarScene> {
     map.keys = s.cfg.keys;
     map.terminal = s.cfg.terminal.clone();
     map.use_history = s.cfg.history;
-    if map.launch_pending {
-        map.launch_pending = false;
-        map.launch_group = launch_group(map.selection(), &map.data);
-    }
     update_results(map, s);
     if map.user.as_slice() != s.menu {
         map.user = s.menu.to_vec();
@@ -1341,9 +1335,8 @@ impl RubixState {
         self.bar_runtime.popup.map.as_ref().is_some_and(|m| m.closing.is_none())
     }
 
-    /// The `ToggleMap` / `OpenMapSearch` keybind: close the map, or open it on the active
-    /// output's first minimap, with search active when `search` is set.
-    pub(crate) fn toggle_map(&mut self, search: bool) {
+    /// The `ToggleMap` keybind: close the map, or open it on the active output's first minimap.
+    pub(crate) fn toggle_map(&mut self) {
         if self.map_is_open() {
             self.menu_close();
             self.menu_release_grabs();
@@ -1353,11 +1346,11 @@ impl RubixState {
         let Some(geo) = self.space.output_geometry(&output) else { return };
         let name = output.name();
         let Some((anchor, side)) = self.bar_runtime.minimap_anchor(&name) else { return };
-        self.open_map(&name, (geo.loc.x as f64, geo.loc.y as f64), anchor, side, search);
+        self.open_map(&name, (geo.loc.x as f64, geo.loc.y as f64), anchor, side);
     }
 
     /// Open the map on `output`, grown from the minimap at `anchor`, and take the pointer and keyboard.
-    pub(crate) fn open_map(&mut self, output: &str, origin: (f64, f64), anchor: LocalRect, side: EdgeSide, search: bool) {
+    pub(crate) fn open_map(&mut self, output: &str, origin: (f64, f64), anchor: LocalRect, side: EdgeSide) {
         use smithay::input::{keyboard::GrabStartData as KeyboardStart, pointer::Focus, pointer::GrabStartData as PointerStart};
         use smithay::utils::{Point, SERIAL_COUNTER};
         if self.map_is_open() || self.menu_is_open() {
@@ -1398,7 +1391,7 @@ impl RubixState {
             panel_sel: None,
             group_sel: empty_active,
             keys: BarMapKeys::default(),
-            searching: search,
+            searching: false,
             probed: false,
             query: String::new(),
             results: Vec::new(),
@@ -1406,7 +1399,6 @@ impl RubixState {
             lit: None,
             ranked_for: None,
             launch_group: None,
-            launch_pending: search,
             terminal: String::new(),
             use_history: true,
         });

@@ -103,8 +103,6 @@ pub enum NavAction {
     ToggleEffectsLock,
     // Open or close the map view grown out of the active output's minimap.
     ToggleMap,
-    // Open the map with search active (a launcher chord); the chord again closes it.
-    OpenMapSearch,
 }
 
 /// Per-press adjustment for the IncreaseSdrWhite/DecreaseSdrWhite chords, in
@@ -254,7 +252,7 @@ impl RubixState {
                                 return FilterResult::Forward;
                             }
                             // The map's own keybind toggles it from dispatch_nav instead.
-                            let toggles_map = state.map_is_open() && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::ToggleMap | NavAction::OpenMapSearch));
+                            let toggles_map = state.map_is_open() && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::ToggleMap));
                             if !toggles_map {
                                 state.bar_runtime.popup.grabs_stale = true;
                             }
@@ -675,7 +673,7 @@ impl RubixState {
             }
             Some(ModuleAction::OpenMap) => {
                 if let Some((anchor, side)) = self.bar_runtime.module_anchor(&output.name(), local) {
-                    self.open_map(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), anchor, side, false);
+                    self.open_map(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), anchor, side);
                 }
             }
             Some(ModuleAction::Tray(request)) => {
@@ -732,8 +730,8 @@ impl RubixState {
     /// `dispatch_nav`, with the caller deciding whether mouse-follows-focus
     /// applies: a pointer-driven action leaves the pointer where it is.
     pub(crate) fn dispatch_nav_with(&mut self, action: NavAction, warp: PointerWarp) {
-        if matches!(action, NavAction::ToggleMap | NavAction::OpenMapSearch) {
-            self.toggle_map(matches!(action, NavAction::OpenMapSearch));
+        if matches!(action, NavAction::ToggleMap) {
+            self.toggle_map();
             return;
         }
         // Captured before dispatch so the tail can tell whether this action
@@ -938,7 +936,7 @@ impl RubixState {
                     self.toggle_window_effects_lock(id);
                 }
             },
-            NavAction::ToggleMap | NavAction::OpenMapSearch => {}
+            NavAction::ToggleMap => {}
         }
         self.apply_layout();
         if refocus {
