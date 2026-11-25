@@ -1,0 +1,560 @@
+//! The popup layer: tooltips and drop-down menus, drawn by the compositor above
+//! everything (windows included) from the same draw list the bar uses.
+//!
+//! The menu data (`MenuItem`, `MenuStack`) is plain data and pure logic, so the
+//! tray's dbusmenu and (later) Lua can produce the same items. Layout and scene
+//! building are pure functions of that data plus a text measurer; the runtime
+//! owns when they run.
+
+use std::time::{Duration, Instant};
+
+use crate::bar_geometry::EdgeSide;
+use crate::bar_scene::{BarScene, FontStyle, ItemKind, LocalRect, Rgba};
+
+/// How long the pointer rests on a module before its tooltip appears.
+pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+
+const GAP: f32 = 6.0;
+const MARGIN: f32 = 4.0;
+const RADIUS: f32 = 8.0;
+const PAD: f32 = 6.0;
+const ROW_PAD_X: f32 = 8.0;
+const ROW_PAD_Y: f32 = 4.0;
+const MARK_W: f32 = 16.0;
+const ARROW_W: f32 = 14.0;
+const SEP_H: f32 = 7.0;
+const MIN_WIDTH: f32 = 120.0;
+const TIP_PAD_X: f32 = 10.0;
+const TIP_PAD_Y: f32 = 6.0;
+const SUBMENU_OVERLAP: f32 = 2.0;
+/// Nesting bound for menus read from untrusted JSON.
+pub(crate) const MAX_NEST: usize = 8;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MenuItemKind {
+    Normal,
+    Separator,
+    Check { checked: bool },
+    Radio { checked: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MenuItem {
+    pub id: i32,
+    pub label: String,
+    pub kind: MenuItemKind,
+    pub enabled: bool,
+    pub children: Vec<MenuItem>,
+}
+
+impl MenuItem {
+    fn selectable(&self) -> bool {
+        self.enabled && self.kind != MenuItemKind::Separator
+    }
+
+    fn opens_submenu(&self) -> bool {
+        self.selectable() && !self.children.is_empty()
+    }
+}
+
+/// Who receives an activation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MenuSource {
+    /// A custom command module; the item's `exec` is looked up by id in its latest output.
+    Custom { instance: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NavKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Escape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuOutcome {
+    Stay,
+    /// Close the whole stack.
+    Close,
+    /// An item was activated: close the stack and tell its source.
+    Pick(i32),
+}
+
+fn next_selectable(items: &[MenuItem], from: Option<usize>, down: bool) -> Option<usize> {
+    let n = items.len() as isize;
+    if n == 0 {
+        return None;
+    }
+    let start = match (from, down) {
+        (Some(i), _) => i as isize,
+        (None, true) => -1,
+        (None, false) => n,
+    };
+    (1..=n)
+        .map(|step| (start + if down { step } else { -step }).rem_euclid(n) as usize)
+        .find(|&i| items[i].selectable())
+}
+
+/// The open levels of a menu. `levels[d]` is the highlighted row of level `d`;
+/// level `d + 1` shows the children of that row.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MenuStack {
+    root: Vec<MenuItem>,
+    levels: Vec<Option<usize>>,
+}
+
+impl MenuStack {
+    pub(crate) fn new(root: Vec<MenuItem>) -> Self {
+        Self { root, levels: vec![None] }
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.levels.len()
+    }
+
+    pub(crate) fn items_at(&self, depth: usize) -> &[MenuItem] {
+        let mut items: &[MenuItem] = &self.root;
+        for level in self.levels.iter().take(depth) {
+            let Some(item) = level.and_then(|h| items.get(h)) else { return &[] };
+            items = &item.children;
+        }
+        items
+    }
+
+    pub(crate) fn highlight_at(&self, depth: usize) -> Option<usize> {
+        self.levels.get(depth).copied().flatten()
+    }
+
+    fn open_submenu(&mut self) -> bool {
+        let depth = self.levels.len() - 1;
+        let Some(item) = self.highlight_at(depth).and_then(|h| self.items_at(depth).get(h)) else { return false };
+        if !item.opens_submenu() {
+            return false;
+        }
+        let first = next_selectable(&item.children, None, true);
+        self.levels.push(first);
+        true
+    }
+
+    pub(crate) fn key(&mut self, key: NavKey) -> MenuOutcome {
+        let depth = self.levels.len() - 1;
+        match key {
+            NavKey::Up | NavKey::Down => {
+                let next = next_selectable(self.items_at(depth), self.levels[depth], key == NavKey::Down);
+                if next.is_some() {
+                    self.levels[depth] = next;
+                }
+            }
+            NavKey::Right => {
+                self.open_submenu();
+            }
+            NavKey::Left | NavKey::Escape => {
+                if depth == 0 {
+                    return MenuOutcome::Close;
+                }
+                self.levels.pop();
+            }
+            NavKey::Enter => {
+                let Some(item) = self.highlight_at(depth).and_then(|h| self.items_at(depth).get(h)) else {
+                    return MenuOutcome::Stay;
+                };
+                if item.opens_submenu() {
+                    self.open_submenu();
+                } else if item.selectable() {
+                    return MenuOutcome::Pick(item.id);
+                }
+            }
+        }
+        MenuOutcome::Stay
+    }
+
+    /// Pointer over row `row` of level `depth`: highlight it, and open its
+    /// submenu if it has one (closing deeper levels that belong to another row).
+    pub(crate) fn hover(&mut self, depth: usize, row: usize) {
+        if depth >= self.levels.len() {
+            return;
+        }
+        let Some(item) = self.items_at(depth).get(row) else { return };
+        if !item.selectable() {
+            return;
+        }
+        let opens = item.opens_submenu();
+        if self.levels[depth] == Some(row) && self.levels.len() > depth + 1 {
+            return;
+        }
+        self.levels.truncate(depth + 1);
+        self.levels[depth] = Some(row);
+        if opens {
+            self.levels.push(None);
+        }
+    }
+
+    pub(crate) fn click(&mut self, depth: usize, row: usize) -> MenuOutcome {
+        let Some(item) = self.items_at(depth).get(row) else { return MenuOutcome::Stay };
+        if !item.selectable() {
+            return MenuOutcome::Stay;
+        }
+        if item.opens_submenu() {
+            self.hover(depth, row);
+            return MenuOutcome::Stay;
+        }
+        MenuOutcome::Pick(item.id)
+    }
+}
+
+// ---- layout ----
+
+pub(crate) struct LevelLayout {
+    pub rect: LocalRect,
+    /// One rect per item, full level width, in output-local px.
+    pub rows: Vec<LocalRect>,
+}
+
+#[derive(Default)]
+pub(crate) struct MenuLayout {
+    pub levels: Vec<LevelLayout>,
+}
+
+impl MenuLayout {
+    /// The topmost level under the point, and the row in it, if any.
+    pub(crate) fn hit(&self, x: f32, y: f32) -> Option<(usize, Option<usize>)> {
+        let inside = |r: &LocalRect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        let (depth, level) = self.levels.iter().enumerate().rev().find(|(_, l)| inside(&l.rect))?;
+        Some((depth, level.rows.iter().position(inside)))
+    }
+}
+
+fn clamp_into(x: f32, y: f32, w: f32, h: f32, out: (f32, f32)) -> (f32, f32) {
+    (
+        x.min(out.0 - MARGIN - w).max(MARGIN),
+        y.min(out.1 - MARGIN - h).max(MARGIN),
+    )
+}
+
+/// Where a popup of size `w` x `h` goes next to `anchor`: inward from the bar's
+/// edge, centered on the anchor across the edge's axis when `centered`.
+fn place_beside(anchor: LocalRect, side: EdgeSide, w: f32, h: f32, centered: bool) -> (f32, f32) {
+    let along_x = if centered { anchor.x + (anchor.w - w) / 2.0 } else { anchor.x };
+    let along_y = if centered { anchor.y + (anchor.h - h) / 2.0 } else { anchor.y };
+    match side {
+        EdgeSide::Top => (along_x, anchor.y + anchor.h + GAP),
+        EdgeSide::Bottom => (along_x, anchor.y - GAP - h),
+        EdgeSide::Left => (anchor.x + anchor.w + GAP, along_y),
+        EdgeSide::Right => (anchor.x - GAP - w, along_y),
+    }
+}
+
+pub(crate) fn layout_menu(
+    stack: &MenuStack,
+    anchor: LocalRect,
+    side: EdgeSide,
+    out: (f32, f32),
+    measure: &dyn Fn(&str) -> (f32, f32),
+) -> MenuLayout {
+    let line_h = measure("Ag").1;
+    let row_h = line_h + 2.0 * ROW_PAD_Y;
+    let mut layout = MenuLayout::default();
+    for depth in 0..stack.depth() {
+        let items = stack.items_at(depth);
+        if items.is_empty() {
+            break;
+        }
+        let text_w = items.iter().map(|i| measure(&i.label).0).fold(0.0_f32, f32::max);
+        let w = (text_w + 2.0 * ROW_PAD_X + MARK_W + ARROW_W).max(MIN_WIDTH);
+        let heights: Vec<f32> =
+            items.iter().map(|i| if i.kind == MenuItemKind::Separator { SEP_H } else { row_h }).collect();
+        let h = heights.iter().sum::<f32>() + 2.0 * PAD;
+        let parent = if depth > 0 { layout.levels.last().zip(stack.highlight_at(depth - 1)) } else { None };
+        let (x, y) = match parent {
+            Some((parent, row)) => {
+                let row_y = parent.rows.get(row).map_or(parent.rect.y, |r| r.y);
+                let right = parent.rect.x + parent.rect.w - SUBMENU_OVERLAP;
+                let x = if right + w > out.0 - MARGIN { parent.rect.x - w + SUBMENU_OVERLAP } else { right };
+                (x, row_y - PAD)
+            }
+            None => place_beside(anchor, side, w, h, false),
+        };
+        let (x, y) = clamp_into(x, y, w, h, out);
+        let mut row_y = y + PAD;
+        let rows = heights
+            .iter()
+            .map(|&rh| {
+                let r = LocalRect::new(x, row_y, w, rh);
+                row_y += rh;
+                r
+            })
+            .collect();
+        layout.levels.push(LevelLayout { rect: LocalRect::new(x, y, w, h), rows });
+    }
+    layout
+}
+
+// ---- scenes ----
+
+pub(crate) struct PopupColors {
+    pub surface: Rgba,
+    pub border: Rgba,
+    pub text: Rgba,
+    pub muted: Rgba,
+    pub accent: Rgba,
+    pub font: FontStyle,
+}
+
+fn panel(scene: &mut BarScene, key: u64, rect: LocalRect, colors: &PopupColors) {
+    scene.push(key, rect, ItemKind::Shape { radii: [RADIUS; 4], color: colors.surface, nits: None });
+    scene.push(key + 1, rect, ItemKind::Outline { radii: [RADIUS; 4], color: colors.border, width: 1.0, nits: None });
+}
+
+fn text(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32, f32), label: &str, color: Rgba, colors: &PopupColors) {
+    scene.push(
+        key,
+        LocalRect::new(x, y, size.0, size.1),
+        ItemKind::Text { text: label.to_owned(), font: colors.font.clone(), color },
+    );
+}
+
+pub(crate) fn tooltip_scene(
+    body: &str,
+    anchor: LocalRect,
+    side: EdgeSide,
+    out: (f32, f32),
+    colors: &PopupColors,
+    measure: &dyn Fn(&str) -> (f32, f32),
+) -> BarScene {
+    let lines: Vec<&str> = body.lines().collect();
+    let line_h = measure("Ag").1;
+    let text_w = lines.iter().map(|l| measure(l).0).fold(0.0_f32, f32::max);
+    let (w, h) = (text_w + 2.0 * TIP_PAD_X, lines.len() as f32 * line_h + 2.0 * TIP_PAD_Y);
+    let (x, y) = place_beside(anchor, side, w, h, true);
+    let (x, y) = clamp_into(x, y, w, h, out);
+    let mut scene = BarScene::default();
+    panel(&mut scene, 1, LocalRect::new(x, y, w, h), colors);
+    for (i, line) in lines.iter().enumerate() {
+        let size = (measure(line).0, line_h);
+        text(&mut scene, 10 + i as u64, x + TIP_PAD_X, y + TIP_PAD_Y + i as f32 * line_h, size, line, colors.text, colors);
+    }
+    scene
+}
+
+pub(crate) fn menu_scene(
+    layout: &MenuLayout,
+    stack: &MenuStack,
+    colors: &PopupColors,
+    measure: &dyn Fn(&str) -> (f32, f32),
+) -> BarScene {
+    let mut scene = BarScene::default();
+    let line_h = measure("Ag").1;
+    for (depth, level) in layout.levels.iter().enumerate() {
+        let base = (depth as u64 + 1) << 32;
+        panel(&mut scene, base, level.rect, colors);
+        let items = stack.items_at(depth);
+        if let Some(r) = stack.highlight_at(depth).and_then(|h| level.rows.get(h)) {
+            let mut color = colors.accent;
+            color[3] *= 0.3;
+            let rect = LocalRect::new(r.x + 3.0, r.y, r.w - 6.0, r.h);
+            scene.push(base + 2, rect, ItemKind::Shape { radii: [5.0; 4], color, nits: None });
+        }
+        for (i, (item, row)) in items.iter().zip(&level.rows).enumerate() {
+            let key = base + 100 + i as u64 * 4;
+            if item.kind == MenuItemKind::Separator {
+                let mut color = colors.border;
+                color[3] *= 0.6;
+                scene.push(key, LocalRect::new(row.x + ROW_PAD_X, row.y + row.h / 2.0, row.w - 2.0 * ROW_PAD_X, 1.0), ItemKind::Shape { radii: [0.0; 4], color, nits: None });
+                continue;
+            }
+            let color = if item.enabled { colors.text } else { colors.muted };
+            let y = row.y + (row.h - line_h) / 2.0;
+            let mark = match item.kind {
+                MenuItemKind::Check { checked: true } => Some("\u{2713}"),
+                MenuItemKind::Radio { checked: true } => Some("\u{2022}"),
+                _ => None,
+            };
+            if let Some(mark) = mark {
+                text(&mut scene, key + 1, row.x + ROW_PAD_X, y, (measure(mark).0, line_h), mark, color, colors);
+            }
+            text(&mut scene, key, row.x + ROW_PAD_X + MARK_W, y, (measure(&item.label).0, line_h), &item.label, color, colors);
+            if !item.children.is_empty() {
+                let arrow = "\u{203A}";
+                let aw = measure(arrow).0;
+                text(&mut scene, key + 2, row.x + row.w - ROW_PAD_X - aw, y, (aw, line_h), arrow, color, colors);
+            }
+        }
+    }
+    scene
+}
+
+// ---- state ----
+
+/// The module the pointer is resting on, for the tooltip.
+pub(crate) struct Hover {
+    pub output: String,
+    pub module: usize,
+    pub since: Instant,
+    /// The delay has passed; the tooltip may show.
+    pub elapsed: bool,
+    /// A click hid the tooltip; it stays hidden until the pointer leaves the module.
+    pub dismissed: bool,
+}
+
+pub(crate) struct MenuState {
+    pub output: String,
+    pub source: MenuSource,
+    pub stack: MenuStack,
+    pub anchor: LocalRect,
+    pub side: EdgeSide,
+    /// The output's origin in global coordinates.
+    pub origin: (f64, f64),
+    /// From the last step; hit-testing reads it.
+    pub layout: Option<MenuLayout>,
+}
+
+#[derive(Default)]
+pub(crate) struct PopupLayer {
+    pub hover: Option<Hover>,
+    pub menu: Option<MenuState>,
+    pub surface: Rgba,
+}
+
+// ---- compositor side ----
+
+const BTN_LEFT: u32 = 0x110;
+
+impl crate::state::RubixState {
+    /// The pointer moved (global coordinates) with no grab: track the module it rests on.
+    pub(crate) fn bar_hover(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) {
+        let output = self.output_at(pos);
+        let geo = output.as_ref().and_then(|o| self.space.output_geometry(o));
+        let name = output.filter(|_| geo.is_some()).map(|o| o.name());
+        let local = geo.map_or((0.0, 0.0), |g| (pos.x - g.loc.x as f64, pos.y - g.loc.y as f64));
+        if self.bar_runtime.hover(name.as_deref(), local, Instant::now()) {
+            self.nudge_render();
+        }
+    }
+
+    /// A click hides the tooltip until the pointer leaves the module.
+    pub(crate) fn dismiss_tooltip(&mut self) {
+        if let Some(hover) = self.bar_runtime.popup.hover.as_mut() {
+            hover.dismissed = true;
+        }
+    }
+
+    pub(crate) fn menu_is_open(&self) -> bool {
+        self.bar_runtime.popup.menu.is_some()
+    }
+
+    /// Open `items` next to the module under `local` on `output`, and take the pointer and
+    /// keyboard until the menu closes.
+    pub(crate) fn open_bar_menu(
+        &mut self,
+        output: &str,
+        origin: (f64, f64),
+        local: (f64, f64),
+        source: MenuSource,
+        items: Vec<MenuItem>,
+    ) {
+        use smithay::input::{keyboard::GrabStartData as KeyboardStart, pointer::Focus, pointer::GrabStartData as PointerStart};
+        use smithay::utils::{Point, SERIAL_COUNTER};
+        let Some((anchor, side)) = self.bar_runtime.module_anchor(output, local) else { return };
+        if items.is_empty() {
+            return;
+        }
+        let (Some(pointer), Some(keyboard)) = (self.seat.get_pointer(), self.seat.get_keyboard()) else { return };
+        self.bar_runtime.popup.hover = None;
+        self.bar_runtime.popup.menu = Some(MenuState {
+            output: output.to_owned(),
+            source,
+            stack: MenuStack::new(items),
+            anchor,
+            side,
+            origin,
+            layout: None,
+        });
+        let serial = SERIAL_COUNTER.next_serial();
+        let location = Point::from((origin.0 + local.0, origin.1 + local.1));
+        pointer.set_grab(
+            self,
+            crate::grabs::MenuPointerGrab { start_data: PointerStart { focus: None, button: BTN_LEFT, location } },
+            serial,
+            Focus::Clear,
+        );
+        keyboard.set_grab(self, crate::grabs::MenuKeyboardGrab { start_data: KeyboardStart { focus: None } }, serial);
+        self.nudge_render();
+    }
+
+    /// Apply an outcome; true when the menu is closed and the grabs should go.
+    fn menu_apply(&mut self, outcome: MenuOutcome) -> bool {
+        let closed = match outcome {
+            MenuOutcome::Stay => false,
+            MenuOutcome::Close => {
+                self.bar_runtime.popup.menu = None;
+                true
+            }
+            MenuOutcome::Pick(id) => {
+                if let Some(menu) = self.bar_runtime.popup.menu.take() {
+                    self.activate_menu_item(&menu.source, id);
+                }
+                true
+            }
+        };
+        self.nudge_render();
+        closed
+    }
+
+    fn activate_menu_item(&mut self, source: &MenuSource, id: i32) {
+        match source {
+            MenuSource::Custom { instance } => {
+                let exec = self.bar_custom.feeds.latest(instance).and_then(|o| o.menu_execs.get(&id)).cloned();
+                if let Some(exec) = exec {
+                    let home = std::env::var("HOME").unwrap_or_default();
+                    self.spawn_command(&crate::bar_custom::expand_tilde(&exec, &home));
+                }
+            }
+        }
+    }
+
+    /// Where a global point falls in the open menu.
+    fn menu_hit(&self, global: smithay::utils::Point<f64, smithay::utils::Logical>) -> Option<(usize, Option<usize>)> {
+        let menu = self.bar_runtime.popup.menu.as_ref()?;
+        let (x, y) = ((global.x - menu.origin.0) as f32, (global.y - menu.origin.1) as f32);
+        menu.layout.as_ref()?.hit(x, y)
+    }
+
+    pub(crate) fn menu_pointer_motion(&mut self, global: smithay::utils::Point<f64, smithay::utils::Logical>) {
+        let Some((depth, Some(row))) = self.menu_hit(global) else { return };
+        if let Some(menu) = self.bar_runtime.popup.menu.as_mut() {
+            menu.stack.hover(depth, row);
+            self.nudge_render();
+        }
+    }
+
+    /// A button press while the menu is open. True when the menu closed.
+    pub(crate) fn menu_pointer_press(&mut self, global: smithay::utils::Point<f64, smithay::utils::Logical>, button: u32) -> bool {
+        let outcome = match (self.menu_hit(global), self.bar_runtime.popup.menu.as_mut()) {
+            (_, None) => MenuOutcome::Close,
+            (None, Some(_)) => MenuOutcome::Close,
+            (Some((depth, Some(row))), Some(menu)) if button == BTN_LEFT => menu.stack.click(depth, row),
+            _ => MenuOutcome::Stay,
+        };
+        self.menu_apply(outcome)
+    }
+
+    /// A key press while the menu is open. True when the menu closed.
+    pub(crate) fn menu_key(&mut self, key: NavKey) -> bool {
+        let outcome = self.bar_runtime.popup.menu.as_mut().map_or(MenuOutcome::Close, |m| m.stack.key(key));
+        self.menu_apply(outcome)
+    }
+
+    /// The pointer grab was taken away from under the menu.
+    pub(crate) fn menu_abort(&mut self) {
+        if self.bar_runtime.popup.menu.take().is_some() {
+            self.nudge_render();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "bar_popup_tests.rs"]
+mod tests;

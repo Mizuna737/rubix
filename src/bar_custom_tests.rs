@@ -33,3 +33,38 @@ fn missing_fields_default_and_percentage_is_clamped() {
     assert_eq!(out.classes, vec!["a".to_string(), "b".to_string()]);
     assert_eq!(parse_line("{}").unwrap(), CustomOutput::default());
 }
+
+#[test]
+fn a_menu_field_parses_items_in_reading_order_with_nesting_and_execs() {
+    let out = parse_line(
+        r#"{"text":"x","menu":[
+            {"label":"Open","exec":"app --open"},
+            {"separator":true},
+            {"label":"Mute","checked":true,"enabled":false},
+            {"label":"Pick","radio":true,"exec":"  "},
+            {"label":"More","children":[{"label":"Deep","exec":"deep"}]},
+            "junk"
+        ]}"#,
+    )
+    .unwrap();
+    let kinds: Vec<_> = out.menu.iter().map(|i| (i.id, i.kind.clone(), i.enabled)).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (0, MenuItemKind::Normal, true),
+            (1, MenuItemKind::Separator, false),
+            (2, MenuItemKind::Check { checked: true }, false),
+            (3, MenuItemKind::Radio { checked: false }, true),
+            (4, MenuItemKind::Normal, true),
+        ]
+    );
+    assert_eq!(out.menu[4].children[0].id, 5);
+    assert_eq!(out.menu_execs.get(&0).map(String::as_str), Some("app --open"));
+    assert_eq!(out.menu_execs.get(&5).map(String::as_str), Some("deep"));
+    assert_eq!(out.menu_execs.len(), 2);
+}
+
+#[test]
+fn a_malformed_menu_is_empty() {
+    assert!(parse_line(r#"{"text":"x","menu":"nope"}"#).unwrap().menu.is_empty());
+}

@@ -233,6 +233,10 @@ impl RubixState {
                             let vt = (sym - KEY_XF86Switch_VT_1 + 1) as i32;
                             return FilterResult::Intercept(KeyAction::SwitchVt(vt));
                         }
+                        // An open bar menu owns the keyboard; chords must not act behind it.
+                        if state.menu_is_open() {
+                            return FilterResult::Forward;
+                        }
                         let matched_kb = state.config.keybinds.iter().find(|kb| kb.matches(mods, sym));
 
                         // SECURITY: chord-echo is IPC-visible to any process that can
@@ -383,6 +387,9 @@ impl RubixState {
                 pointer.frame(self);
 
                 self.focus_follows_pointer(loc);
+                if !pointer.is_grabbed() {
+                    self.bar_hover(loc);
+                }
 
                 // Moving into a constraint's region arms it: a client may create
                 // the constraint while the pointer sits outside the region, and
@@ -437,6 +444,9 @@ impl RubixState {
                 pointer.frame(self);
 
                 self.focus_follows_pointer(pos);
+                if !pointer.is_grabbed() {
+                    self.bar_hover(pos);
+                }
             }
             InputEvent::PointerButton { event, .. } => {
                 let pointer = self.seat.get_pointer().expect("pointer added to seat at startup");
@@ -560,6 +570,9 @@ impl RubixState {
                         self.bar_runtime.module_at(&o.name(), (pos.x - geo.loc.x as f64, pos.y - geo.loc.y as f64))
                     })
                 });
+                if self.menu_is_open() {
+                    return;
+                }
                 if on_bar {
                     // One step is 15 units (a wheel notch, see the fallback above).
                     self.bar_scroll += vertical_amount;
@@ -597,8 +610,12 @@ impl RubixState {
                     self.focus_group_at(id, col, row);
                 }
             }
+            Some(ModuleAction::OpenMenu { source, items }) => {
+                self.open_bar_menu(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), local, source, items);
+            }
             None => {}
         }
+        self.dismiss_tooltip();
         self.nudge_render();
         true
     }

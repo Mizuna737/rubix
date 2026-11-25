@@ -239,6 +239,13 @@ where
         WrapMode::Sdr { .. } => bar,
     };
 
+    // Tooltips and menus: compositor chrome above windows, layer surfaces and the bar.
+    let mut popups = crate::bar::popup_elements(state, renderer, output, opts.scale, opts.space_mode);
+    if let WrapMode::HdrComposite { round, .. } = opts.wrap {
+        let bar_white = state.config.theme.sdr_white_nits;
+        popups = popups.into_iter().map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, bar_white)).collect();
+    }
+
     // Exclusive fullscreen: chrome above the game (layer-shell top/overlay,
     // animation ghosts/reveal-tweens, the bar) must not render, both because
     // it would be incorrect (a bar shouldn't paint over a fullscreen game)
@@ -252,6 +259,7 @@ where
         tweens.clear();
         tween_backdrops.clear();
         bar.clear();
+        popups.clear();
     }
 
     // Cursor built last (it also needs `renderer`), same "collect before the
@@ -371,6 +379,7 @@ where
     let mut elements: Vec<RubixRenderElement<R>> = Vec::new();
     elements.extend(cursor_elements);
     elements.extend(dnd_icon_elements);
+    elements.extend(popups);
     elements.extend(pulse_elements);
     elements.extend(overlay);
     elements.extend(top);

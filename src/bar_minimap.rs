@@ -182,11 +182,14 @@ pub(crate) struct MinimapModule {
     snap: Snapshot,
     prev: Option<Snapshot>,
     motion: Option<Motion>,
+    /// Windows per group, per column, from the last tick; for the tooltip.
+    counts: Vec<Vec<usize>>,
+    hover: Option<(f32, f32)>,
 }
 
 impl MinimapModule {
     pub(crate) fn new(cfg: BarMinimapConfig) -> Self {
-        Self { cfg, snap: Snapshot::default(), prev: None, motion: None }
+        Self { cfg, snap: Snapshot::default(), prev: None, motion: None, counts: Vec::new(), hover: None }
     }
 
     fn metrics(&self, thickness: f32) -> Metrics {
@@ -207,6 +210,18 @@ impl MinimapModule {
             BarPaletteColor::Glow => ctx.palette.glow,
             BarPaletteColor::Fixed(c) => [c.r(), c.g(), c.b(), c.a()],
         }
+    }
+
+    /// The drawn cell under a module-local point.
+    fn cell_at(&self, x: f32, y: f32, edge: &EdgeInfo) -> Option<Cell> {
+        let m = self.metrics(edge.thickness);
+        let (along, across) = match edge.orientation {
+            Orientation::Horizontal => (x, y),
+            Orientation::Vertical => (y, x),
+        };
+        layout_cells(&self.snap, &m).into_iter().find(|c| {
+            (c.along..c.along + m.along).contains(&along) && (c.across..c.across + m.across).contains(&across)
+        })
     }
 
     fn cell_kind(&self, cell: &Cell, snap: &Snapshot, ctx: &ModuleContext, m: &Metrics) -> ItemKind {
@@ -238,6 +253,10 @@ impl MinimapModule {
 
 impl BarModule for MinimapModule {
     fn tick(&mut self, ctx: &ModuleContext) {
+        self.counts = ctx
+            .grid
+            .map(|m| m.columns().iter().map(|c| c.groups().iter().map(|g| g.count_windows()).collect()).collect())
+            .unwrap_or_default();
         let now = snapshot_of(ctx.grid);
         if now == self.snap {
             return;
@@ -255,19 +274,26 @@ impl BarModule for MinimapModule {
     }
 
     fn event(&mut self, event: &ModuleEvent, edge: &EdgeInfo) -> Option<ModuleAction> {
+        if let ModuleEvent::Hover { x, y } = *event {
+            self.hover = Some((x, y));
+            return None;
+        }
         let ModuleEvent::Click { button: ClickButton::Left, x, y } = *event else { return None };
-        let m = self.metrics(edge.thickness);
-        let (along, across) = match edge.orientation {
-            Orientation::Horizontal => (x, y),
-            Orientation::Vertical => (y, x),
-        };
-        let hit = layout_cells(&self.snap, &m).into_iter().find(|c| {
-            (c.along..c.along + m.along).contains(&along) && (c.across..c.across + m.across).contains(&across)
-        })?;
+        let hit = self.cell_at(x, y, edge)?;
         let col = self.snap.columns.get(hit.col)?;
         let active = col.active.min(col.filled.len().saturating_sub(1)) as i32;
         let row = usize::try_from(active + hit.offset).ok()?;
         Some(ModuleAction::FocusCell { col: hit.col, row })
+    }
+
+    fn tooltip(&self, _ctx: &ModuleContext, edge: &EdgeInfo) -> Option<String> {
+        let (x, y) = self.hover?;
+        let hit = self.cell_at(x, y, edge)?;
+        let col = self.snap.columns.get(hit.col)?;
+        let active = col.active.min(col.filled.len().saturating_sub(1)) as i32;
+        let row = usize::try_from(active + hit.offset).ok()?;
+        let count = *self.counts.get(hit.col)?.get(row)?;
+        Some(format!("Column {}, row {}: {} window{}", hit.col + 1, row + 1, count, if count == 1 { "" } else { "s" }))
     }
 
     fn size_request(&self, _ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {

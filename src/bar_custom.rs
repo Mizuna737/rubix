@@ -16,6 +16,7 @@ use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 
+use crate::bar_popup::{MenuItem, MenuItemKind, MAX_NEST};
 use crate::state::RubixState;
 
 /// Module lists name an instance as `custom.<name>`, matching its
@@ -33,14 +34,50 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CustomOutput {
     pub text: String,
-    /// Kept for the phase 4 tooltip; not drawn yet.
-    #[allow(dead_code)]
     pub tooltip: Option<String>,
     pub classes: Vec<String>,
     /// 0..=100.
     pub percentage: Option<f32>,
     #[allow(dead_code)]
     pub alt: Option<String>,
+    /// The right-click menu; item ids run in reading order from 0.
+    pub menu: Vec<MenuItem>,
+    /// `exec` of each menu item that has one, by item id.
+    pub menu_execs: BTreeMap<i32, String>,
+}
+
+/// `[{label, exec?, enabled?, checked?, radio?, separator?, children?}]`. Non-objects are
+/// skipped; nesting past `MAX_NEST` is dropped.
+fn parse_menu(value: &serde_json::Value, depth: usize, next_id: &mut i32, execs: &mut BTreeMap<i32, String>) -> Vec<MenuItem> {
+    let (serde_json::Value::Array(entries), true) = (value, depth < MAX_NEST) else { return Vec::new() };
+    let mut items = Vec::new();
+    for entry in entries {
+        let serde_json::Value::Object(map) = entry else { continue };
+        let flag = |key: &str| map.get(key).and_then(|v| v.as_bool());
+        let id = *next_id;
+        *next_id += 1;
+        let item = if flag("separator") == Some(true) {
+            MenuItem { id, label: String::new(), kind: MenuItemKind::Separator, enabled: false, children: Vec::new() }
+        } else {
+            let kind = match (flag("radio"), flag("checked")) {
+                (Some(true), checked) => MenuItemKind::Radio { checked: checked.unwrap_or(false) },
+                (_, Some(checked)) => MenuItemKind::Check { checked },
+                _ => MenuItemKind::Normal,
+            };
+            if let Some(exec) = map.get("exec").and_then(|v| v.as_str()).filter(|e| !e.trim().is_empty()) {
+                execs.insert(id, exec.to_owned());
+            }
+            MenuItem {
+                id,
+                label: map.get("label").and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
+                kind,
+                enabled: flag("enabled").unwrap_or(true),
+                children: map.get("children").map(|c| parse_menu(c, depth + 1, next_id, execs)).unwrap_or_default(),
+            }
+        };
+        items.push(item);
+    }
+    items
 }
 
 /// A line that is a JSON object is read field by field (unknown fields ignored,
@@ -60,12 +97,16 @@ pub(crate) fn parse_line(line: &str) -> Option<CustomOutput> {
         Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
         _ => Vec::new(),
     };
+    let mut menu_execs = BTreeMap::new();
+    let menu = map.get("menu").map(|m| parse_menu(m, 0, &mut 0, &mut menu_execs)).unwrap_or_default();
     Some(CustomOutput {
         text: string("text").unwrap_or_default(),
         tooltip: string("tooltip"),
         classes,
         percentage: map.get("percentage").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0) as f32),
         alt: string("alt"),
+        menu,
+        menu_execs,
     })
 }
 

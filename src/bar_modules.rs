@@ -11,6 +11,7 @@ use crate::bar_layout::Orientation;
 use crate::bar_scene::{BarScene, FontStyle, ItemKind, LocalRect, Rgba};
 use crate::bar_custom::{CustomFeeds, CustomOutput};
 use crate::config::{BarClockConfig, BarCpuConfig, BarCustomConfig, BarMemoryConfig, BarModuleConfigs};
+use crate::bar_popup::{MenuItem, MenuSource};
 use crate::state::Transition;
 use crate::model::grid::Monitor;
 
@@ -71,6 +72,8 @@ pub(crate) enum ModuleEvent {
     Click { button: ClickButton, x: f32, y: f32 },
     /// One discrete wheel step.
     Scroll { up: bool, x: f32, y: f32 },
+    /// The pointer moved within the module.
+    Hover { x: f32, y: f32 },
 }
 
 /// What the compositor should do for a module that handled an event.
@@ -80,6 +83,8 @@ pub(crate) enum ModuleAction {
     Spawn(String),
     /// Focus the group at this column and row of the output's grid.
     FocusCell { col: usize, row: usize },
+    /// Open a drop-down menu anchored to the module.
+    OpenMenu { source: MenuSource, items: Vec<MenuItem> },
 }
 
 pub(crate) trait BarModule {
@@ -103,6 +108,10 @@ pub(crate) trait BarModule {
     fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene;
     fn next_tick(&self, ctx: &ModuleContext) -> Option<Instant>;
     fn event(&mut self, _event: &ModuleEvent, _edge: &EdgeInfo) -> Option<ModuleAction> {
+        None
+    }
+    /// The tooltip for the spot the last `Hover` event reported; multi-line allowed.
+    fn tooltip(&self, _ctx: &ModuleContext, _edge: &EdgeInfo) -> Option<String> {
         None
     }
 }
@@ -545,6 +554,10 @@ impl BarModule for ClockModule {
         let per_second = shows_seconds(&self.cfg.format);
         Some(ctx.now + clock_delay(ctx.wall.local.second, ctx.wall.nanos, per_second))
     }
+
+    fn tooltip(&self, ctx: &ModuleContext, _edge: &EdgeInfo) -> Option<String> {
+        Some(format_clock("%A, %B %-d%o %Y", &ctx.wall.local))
+    }
 }
 
 // ---- cpu ----
@@ -593,6 +606,10 @@ impl BarModule for CpuModule {
 
     fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
         self.due
+    }
+
+    fn tooltip(&self, _ctx: &ModuleContext, _edge: &EdgeInfo) -> Option<String> {
+        Some(format!("CPU {}%", self.usage.round() as u32))
     }
 }
 
@@ -649,6 +666,11 @@ impl BarModule for MemoryModule {
     fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
         self.due
     }
+
+    fn tooltip(&self, _ctx: &ModuleContext, _edge: &EdgeInfo) -> Option<String> {
+        let info = self.info?;
+        Some(format!("Memory {:.1} / {:.1} GiB", info.used_gib(), info.total_kib as f32 / (1024.0 * 1024.0)))
+    }
 }
 
 // ---- custom command ----
@@ -656,7 +678,7 @@ impl BarModule for MemoryModule {
 struct CustomModule {
     instance: String,
     cfg: BarCustomConfig,
-    /// The last output the command printed, including the tooltip phase 4 will draw.
+    /// The last output the command printed.
     output: CustomOutput,
 }
 
@@ -705,10 +727,23 @@ impl BarModule for CustomModule {
         None
     }
 
+    fn tooltip(&self, _ctx: &ModuleContext, _edge: &EdgeInfo) -> Option<String> {
+        self.output.tooltip.clone()
+    }
+
     fn event(&mut self, event: &ModuleEvent, _edge: &EdgeInfo) -> Option<ModuleAction> {
         let command = match event {
+            ModuleEvent::Hover { .. } => return None,
             ModuleEvent::Click { button: ClickButton::Left, .. } => &self.cfg.on_click,
-            ModuleEvent::Click { button: ClickButton::Right, .. } => &self.cfg.on_click_right,
+            ModuleEvent::Click { button: ClickButton::Right, .. } => {
+                if self.cfg.on_click_right.is_none() && !self.output.menu.is_empty() {
+                    return Some(ModuleAction::OpenMenu {
+                        source: MenuSource::Custom { instance: self.instance.clone() },
+                        items: self.output.menu.clone(),
+                    });
+                }
+                &self.cfg.on_click_right
+            }
             ModuleEvent::Click { button: ClickButton::Middle, .. } => &self.cfg.on_click_middle,
             ModuleEvent::Scroll { up: true, .. } => &self.cfg.on_scroll_up,
             ModuleEvent::Scroll { up: false, .. } => &self.cfg.on_scroll_down,

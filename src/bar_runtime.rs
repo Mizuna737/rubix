@@ -15,6 +15,7 @@ use crate::bar_layout::{layout_slots, Orientation};
 use crate::bar_modules::{
     build_module, BarModule, BarPalette, EdgeInfo, ModuleAction, ModuleContext, ModuleEvent, TextMetrics, WallTime,
 };
+use crate::bar_popup::{layout_menu, menu_scene, tooltip_scene, PopupColors, PopupLayer, TOOLTIP_DELAY};
 use crate::bar_scene::{AnimHint, BarScene, Drawn, FontStyle, ItemKind, LocalRect, Rgba, SceneTween};
 use crate::config::{BarModuleConfigs, BarModuleLists, BarOutputConfig, BarSlots, BarStyle};
 use crate::model::geometry::Rect;
@@ -42,6 +43,7 @@ const FALLBACK_TEXT: Rgba = [0.9, 0.9, 0.92, 1.0];
 const FALLBACK_ACCENT: Rgba = [0.55, 0.7, 1.0, 1.0];
 const FALLBACK_MUTED: Rgba = [0.6, 0.6, 0.65, 1.0];
 const FALLBACK_GLOW: Rgba = [1.0, 0.49, 0.27, 1.0];
+const FALLBACK_SURFACE: Rgba = [0.12, 0.12, 0.14, 1.0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
@@ -112,11 +114,14 @@ struct OutputBar {
     modules: Vec<PlacedModule>,
     /// The deadline of the timer already pending for this output, if any.
     armed: Option<Instant>,
+    tooltip_tween: SceneTween,
+    menu_tween: SceneTween,
 }
 
 #[derive(Default)]
 pub(crate) struct BarRuntime {
     outputs: HashMap<String, OutputBar>,
+    pub(crate) popup: PopupLayer,
 }
 
 /// What one output's step reads.
@@ -196,8 +201,14 @@ impl BarRuntime {
     pub(crate) fn step_all(&mut self, state: &RubixState, transition: Option<Transition>) -> bool {
         if !state.config.bar.enabled {
             self.outputs.clear();
+            self.popup.hover = None;
+            self.popup.menu = None;
             return false;
         }
+        self.popup.surface = state.theme().map_or(FALLBACK_SURFACE, |t| {
+            let [r, g, b] = abs10k_to_display_srgb(t.surface.abs10k, state.config.theme.sdr_white_nits);
+            [r, g, b, 1.0]
+        });
         let now = Instant::now();
         let wall = WallTime::now();
         let metrics = RendererMetrics(&state.text);
@@ -262,6 +273,7 @@ impl BarRuntime {
         if bar.setup.as_ref() != Some(&setup) {
             bar.modules = build_modules(&setup, &ctx);
             bar.setup = Some(setup);
+            self.popup.hover = None;
             dirty = true;
         }
 
@@ -303,8 +315,11 @@ impl BarRuntime {
         }
 
         update_edge_glow(bar, inp);
+        update_popups(bar, &mut self.popup, inp, &ctx, &font);
 
         let mut live = bar.glow.step(inp.now);
+        live |= bar.tooltip_tween.step(inp.now);
+        live |= bar.menu_tween.step(inp.now);
         for placed in &mut bar.modules {
             live |= placed.tween.step(inp.now);
         }
@@ -325,6 +340,13 @@ impl BarRuntime {
             std::iter::once((EDGE_GLOW_MODULE, bar.glow.drawn()))
                 .filter(|(_, d)| !d.is_empty())
                 .chain(bar.modules.iter().enumerate().map(|(i, m)| (i, m.tween.drawn())))
+        })
+    }
+
+    /// The tooltip and menu draw lists for `output`, tooltip first so the menu sits above it.
+    pub(crate) fn popup_drawn(&self, output: &str) -> impl Iterator<Item = (usize, &[Drawn])> {
+        self.outputs.get(output).into_iter().flat_map(|bar| {
+            [(0, bar.tooltip_tween.drawn()), (1, bar.menu_tween.drawn())].into_iter().filter(|(_, d)| !d.is_empty())
         })
     }
 
@@ -351,19 +373,59 @@ impl BarRuntime {
 
     /// Whether any module of `output` lies under `pos` (output-local logical px).
     pub(crate) fn module_at(&self, output: &str, pos: (f64, f64)) -> bool {
+        self.module_index_at(output, pos).is_some()
+    }
+
+    fn module_index_at(&self, output: &str, pos: (f64, f64)) -> Option<usize> {
         let (px, py) = (pos.0 as f32, pos.1 as f32);
-        self.outputs.get(output).is_some_and(|bar| {
-            bar.modules.iter().any(|m| {
-                m.tween.clip.is_some_and(|c| px >= c.x && px < c.x + c.w && py >= c.y && py < c.y + c.h)
-            })
+        self.outputs.get(output)?.modules.iter().position(|m| {
+            m.tween.clip.is_some_and(|c| px >= c.x && px < c.x + c.w && py >= c.y && py < c.y + c.h)
         })
+    }
+
+    /// The hit rect and bar edge of the module under `pos`: what a popup anchors to.
+    pub(crate) fn module_anchor(&self, output: &str, pos: (f64, f64)) -> Option<(LocalRect, EdgeSide)> {
+        let placed = &self.outputs.get(output)?.modules[self.module_index_at(output, pos)?];
+        Some((placed.tween.clip?, placed.side))
+    }
+
+    /// The pointer moved to `pos` (output-local; `None` off every output). Tracks the module it
+    /// rests on for the tooltip and tells the module. True when the tooltip may need a redraw.
+    pub(crate) fn hover(&mut self, output: Option<&str>, pos: (f64, f64), now: Instant) -> bool {
+        let index = output.and_then(|o| self.module_index_at(o, pos));
+        let (Some(output), Some(index)) = (output, index) else {
+            return self.popup.hover.take().is_some();
+        };
+        let same = self.popup.hover.as_ref().is_some_and(|h| h.output == output && h.module == index);
+        if !same {
+            self.popup.hover = Some(crate::bar_popup::Hover {
+                output: output.to_owned(),
+                module: index,
+                since: now,
+                elapsed: false,
+                dismissed: false,
+            });
+        }
+        if let Some(placed) = self.outputs.get_mut(output).map(|b| &mut b.modules[index]) {
+            if let Some(edge) = placed.edge {
+                let hover = ModuleEvent::Hover { x: pos.0 as f32 - placed.origin.0, y: pos.1 as f32 - placed.origin.1 };
+                placed.module.event(&hover, &edge);
+            }
+        }
+        !same || self.popup.hover.as_ref().is_some_and(|h| h.elapsed && !h.dismissed)
     }
 
     /// How long until `output` next needs a render for its modules' sake, if a
     /// timer is not already pending for it. See `wake_delay`.
     pub(crate) fn wake_delay(&mut self, output: &str, now: Instant) -> Option<Duration> {
+        let hover_due = self
+            .popup
+            .hover
+            .as_ref()
+            .filter(|h| h.output == output && !h.elapsed)
+            .map(|h| h.since + TOOLTIP_DELAY);
         let bar = self.outputs.get_mut(output)?;
-        let earliest = earliest_tick(bar.modules.iter().map(|m| m.next_tick));
+        let earliest = earliest_tick(bar.modules.iter().map(|m| m.next_tick).chain([hover_due]));
         wake_delay(&mut bar.armed, earliest, now)
     }
 }
@@ -380,7 +442,7 @@ pub(crate) fn grid_signature(grid: Option<&Monitor>) -> u64 {
         for c in m.columns() {
             (c.id(), c.active_row(), c.groups().len()).hash(&mut h);
             for g in c.groups() {
-                (g.count_windows() > 0).hash(&mut h);
+                g.count_windows().hash(&mut h);
             }
         }
     }
@@ -486,6 +548,46 @@ fn update_edge_glow(bar: &mut OutputBar, inp: &OutputInputs) {
     bar.glow.white_nits = inp.palette.white_nits;
     bar.glow.apply(inp.now, &scene, inp.default_duration);
     bar.glow_key = Some(key);
+}
+
+/// Rebuild the tooltip and menu scenes for this output and feed them to their tweens. A popup
+/// that is gone gets an empty scene, which fades its items out.
+fn update_popups(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs, ctx: &ModuleContext, font: &FontStyle) {
+    let colors = PopupColors {
+        surface: popup.surface,
+        border: inp.palette.muted,
+        text: inp.palette.text,
+        muted: inp.palette.muted,
+        accent: inp.palette.accent,
+        font: font.clone(),
+    };
+    let measure = |t: &str| inp.text.measure(t, font);
+    let out = (inp.size.0 as f32, inp.size.1 as f32);
+    let mut tooltip = BarScene::default();
+    let mut menu_scene_out = BarScene::default();
+    if let Some(menu) = popup.menu.as_mut() {
+        if menu.output == inp.name {
+            let layout = layout_menu(&menu.stack, menu.anchor, menu.side, out, &measure);
+            menu_scene_out = menu_scene(&layout, &menu.stack, &colors, &measure);
+            menu.layout = Some(layout);
+        }
+    } else if let Some(hover) = popup.hover.as_mut().filter(|h| h.output == inp.name) {
+        if inp.now >= hover.since + TOOLTIP_DELAY {
+            hover.elapsed = true;
+        }
+        if hover.elapsed && !hover.dismissed {
+            if let Some(placed) = bar.modules.get(hover.module) {
+                let body = placed.edge.and_then(|edge| placed.module.tooltip(ctx, &edge)).filter(|t| !t.is_empty());
+                if let (Some(body), Some(anchor)) = (body, placed.tween.clip) {
+                    tooltip = tooltip_scene(&body, anchor, placed.side, out, &colors, &measure);
+                }
+            }
+        }
+    }
+    bar.tooltip_tween.white_nits = inp.palette.white_nits;
+    bar.tooltip_tween.apply(inp.now, &tooltip, inp.default_duration);
+    bar.menu_tween.white_nits = inp.palette.white_nits;
+    bar.menu_tween.apply(inp.now, &menu_scene_out, inp.default_duration);
 }
 
 fn build_modules(setup: &Setup, ctx: &ModuleContext) -> Vec<PlacedModule> {

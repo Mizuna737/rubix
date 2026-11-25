@@ -22,7 +22,7 @@ use smithay::wayland::shell::wlr_layer::{Anchor, ExclusiveZone};
 use smithay::utils::{Logical, Physical, Point, Rectangle, Size};
 
 use crate::bar_geometry::{cap_geometry, BarInsets, CapGeometry};
-use crate::bar_scene::{ItemKind, Rgba, Visual};
+use crate::bar_scene::{Drawn, ItemKind, Rgba, Visual};
 use crate::config::BarMaterial;
 use crate::cursor::RubixRenderElement;
 use crate::decoration::BorderRingElement;
@@ -279,10 +279,49 @@ where
     R::TextureId: Texture + Clone + Send + 'static,
     RubixRenderElement<R>: RenderElement<R>,
 {
+    draw_list_elements(state, renderer, output_name, state.bar_runtime.drawn(output_name), scale, hdr, bar_white_nits)
+}
+
+/// The popup layer's render elements for one output (tooltip, then menu above it), front of
+/// the Vec topmost. Empty when nothing is showing or fading.
+pub(crate) fn popup_elements<R>(
+    state: &RubixState,
+    renderer: &mut R,
+    output: &Output,
+    scale: f64,
+    mode: SpaceMode,
+) -> Vec<RubixRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem + GlesAccess,
+    R::TextureId: Texture + Clone + Send + 'static,
+    RubixRenderElement<R>: RenderElement<R>,
+{
+    let name = output.name();
+    // Its own cache key, so it never prunes the bar's shapes (and the bar never prunes its).
+    let cache_name = format!("{name}#popup");
+    let hdr = matches!(mode, SpaceMode::Fixed(RoundMode::Decode(_)) | SpaceMode::HdrComposite);
+    let white = state.config.theme.sdr_white_nits;
+    draw_list_elements(state, renderer, &cache_name, state.bar_runtime.popup_drawn(&name), scale, hdr, white)
+}
+
+fn draw_list_elements<'a, R>(
+    state: &RubixState,
+    renderer: &mut R,
+    output_name: &str,
+    lists: impl Iterator<Item = (usize, &'a [Drawn])>,
+    scale: f64,
+    hdr: bool,
+    bar_white_nits: f32,
+) -> Vec<RubixRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem + GlesAccess,
+    R::TextureId: Texture + Clone + Send + 'static,
+    RubixRenderElement<R>: RenderElement<R>,
+{
     let mut out: Vec<RubixRenderElement<R>> = Vec::new();
     let mut live_shapes: Vec<(usize, u64)> = Vec::new();
     let program = shape_program(renderer.gles_renderer());
-    for (module, drawn) in state.bar_runtime.drawn(output_name) {
+    for (module, drawn) in lists {
         for d in drawn {
             let v = &d.visual;
             match &v.kind {
