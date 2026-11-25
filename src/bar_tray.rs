@@ -17,14 +17,14 @@
 //! watcher and mirrors its item list and signals. When that watcher's name
 //! vanishes, the thread tries to take the name over.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
-use futures_lite::StreamExt;
+use futures_lite::{FutureExt, StreamExt};
 use zbus::fdo::{self, DBusProxy, RequestNameFlags, RequestNameReply};
 use zbus::message::Type as MessageType;
 use zbus::names::BusName;
@@ -34,7 +34,9 @@ use zbus::{interface, Connection, MatchRule, MessageStream};
 
 use crate::bar_icons::{argb_to_rgba, best_pixmap, IconSource};
 use crate::bar_layout::Orientation;
+use crate::bar_dbusmenu;
 use crate::bar_modules::{BarModule, ClickButton, EdgeInfo, ModuleAction, ModuleContext, ModuleEvent};
+use crate::bar_popup::{IconRef, MenuItem};
 use crate::bar_scene::{BarScene, ItemKind, LocalRect};
 use crate::config::BarTrayConfig;
 
@@ -125,8 +127,7 @@ pub(crate) struct TrayItem {
     pub tooltip_title: String,
     pub tooltip_text: String,
     pub item_is_menu: bool,
-    /// The dbusmenu object path; unused until batch 6b.
-    #[allow(dead_code)]
+    /// The dbusmenu object path; empty when the item has none.
     pub menu: String,
 }
 
@@ -163,10 +164,97 @@ enum Call {
     ContextMenu(i32, i32),
 }
 
-fn call(item: &TrayItem, call: Call) {
+fn send(event: Event) {
     if let Some(tx) = EVENTS.get() {
-        let _ = tx.try_send(Event::Call { service: item.service.clone(), path: item.path.clone(), call });
+        let _ = tx.try_send(event);
     }
+}
+
+/// What a click on a tray icon asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrayClick {
+    Activate,
+    Secondary,
+    /// The item's own context menu, drawn by the app.
+    ContextMenu,
+    /// The item's dbusmenu, drawn by the bar.
+    Menu,
+}
+
+/// A click the compositor finishes: it knows the screen position and the anchor.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TrayRequest {
+    pub service: String,
+    pub path: String,
+    pub menu: String,
+    pub click: TrayClick,
+}
+
+/// An item has a dbusmenu worth asking for.
+fn has_menu(menu: &str) -> bool {
+    !menu.is_empty() && menu != "/" && menu != "/NO_DBUSMENU"
+}
+
+/// Runs a request at screen position `(x, y)`. `token` identifies a `Menu` request's answer.
+pub(crate) fn run_request(req: &TrayRequest, x: i32, y: i32, token: u64) {
+    let (service, path) = (req.service.clone(), req.path.clone());
+    match req.click {
+        TrayClick::Activate => send(Event::Call { service, path, call: Call::Activate(x, y) }),
+        TrayClick::Secondary => send(Event::Call { service, path, call: Call::SecondaryActivate(x, y) }),
+        TrayClick::ContextMenu => send(Event::Call { service, path, call: Call::ContextMenu(x, y) }),
+        TrayClick::Menu => send(Event::OpenMenu { token, service, path, menu: req.menu.clone(), x, y }),
+    }
+}
+
+// ---- menu results ----
+
+/// What the bus thread hands the compositor about tray menus.
+pub(crate) enum MenuResult {
+    Open { token: u64, service: String, menu: String, items: Vec<MenuItem> },
+    /// The children of item `parent` (0 is the whole menu) changed.
+    Update { service: String, menu: String, parent: i32, items: Vec<MenuItem> },
+}
+
+static RESULTS: Mutex<VecDeque<MenuResult>> = Mutex::new(VecDeque::new());
+static TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn next_token() -> u64 {
+    TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn take_menu_results() -> Vec<MenuResult> {
+    RESULTS.lock().map(|mut r| r.drain(..).collect()).unwrap_or_default()
+}
+
+fn push_result(result: MenuResult) {
+    if let Ok(mut results) = RESULTS.lock() {
+        results.push_back(result);
+    }
+    crate::bar_status::bump();
+}
+
+/// A submenu is about to open: the menu may want to refresh it.
+pub(crate) fn menu_about_to_show(service: &str, menu: &str, id: i32) {
+    send(Event::MenuAboutToShow { service: service.to_owned(), menu: menu.to_owned(), id });
+}
+
+/// The menu closed (or was never shown): stop listening to it.
+pub(crate) fn menu_close(service: &str, menu: &str) {
+    send(Event::MenuClose { service: service.to_owned(), menu: menu.to_owned() });
+}
+
+pub(crate) fn menu_click(service: &str, menu: &str, id: i32) {
+    send(Event::MenuClick { service: service.to_owned(), menu: menu.to_owned(), id });
+}
+
+/// A registered icon for a menu row from an icon name (or absolute path) and/or PNG bytes.
+pub(crate) fn menu_icon(name: Option<&str>, data: Option<&[u8]>) -> Option<IconRef> {
+    if let Some(path) = name.filter(|n| !n.is_empty()).and_then(|n| resolve_icon(n, "")) {
+        return Some(IconRef(crate::bar_icons::register(IconSource::File(path))));
+    }
+    let rgba = image::load_from_memory(data.filter(|d| !d.is_empty())?).ok()?.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(IconRef(crate::bar_icons::register(IconSource::Raw { width, height, rgba: rgba.into_raw() })))
 }
 
 // ---- bus thread ----
@@ -179,6 +267,15 @@ enum Event {
     NameOwner { name: String, new_owner: String },
     ItemSignal { sender: String, path: String, member: String },
     Call { service: String, path: String, call: Call },
+    OpenMenu { token: u64, service: String, path: String, menu: String, x: i32, y: i32 },
+    /// The fetched menu is ready: remember it as the open one and publish it.
+    MenuReady { token: u64, service: String, menu: String, items: Vec<MenuItem> },
+    MenuAboutToShow { service: String, menu: String, id: i32 },
+    MenuClose { service: String, menu: String },
+    MenuClick { service: String, menu: String, id: i32 },
+    /// A dbusmenu signal for the open menu: `parent` is the subtree to re-read.
+    MenuSignal { service: String, menu: String, parent: i32 },
+    MenuUpdate { service: String, menu: String, parent: i32, items: Vec<MenuItem> },
 }
 
 struct Watcher {
@@ -286,6 +383,14 @@ struct Core {
     registered: Arc<Mutex<Vec<String>>>,
     hosts: Arc<Mutex<Vec<String>>>,
     host_name: String,
+    /// The menu the compositor has open; dropping it stops the signal listener.
+    open_menu: Option<OpenMenu>,
+}
+
+struct OpenMenu {
+    service: String,
+    menu: String,
+    _listener: zbus::Task<()>,
 }
 
 async fn run(events: Receiver<Event>, tx: Sender<Event>) -> zbus::Result<()> {
@@ -331,6 +436,7 @@ async fn run(events: Receiver<Event>, tx: Sender<Event>) -> zbus::Result<()> {
         registered,
         hosts,
         host_name,
+        open_menu: None,
     };
     if let Err(e) = core.conn.request_name(core.host_name.as_str()).await {
         tracing::debug!("tray host name not taken: {e}");
@@ -338,7 +444,11 @@ async fn run(events: Receiver<Event>, tx: Sender<Event>) -> zbus::Result<()> {
     core.become_watcher_or_host().await;
 
     while let Ok(event) = events.recv().await {
-        core.handle(event).await;
+        // A bad event must not end the tray thread.
+        let handled = std::panic::AssertUnwindSafe(core.handle(event)).catch_unwind().await;
+        if handled.is_err() {
+            tracing::warn!("tray: panic while handling an event; ignored");
+        }
     }
     Ok(())
 }
@@ -466,7 +576,130 @@ impl Core {
                 }
             }
             Event::Call { service, path, call } => self.spawn_call(service, path, call),
+            Event::OpenMenu { token, service, path, menu, x, y } => self.spawn_open_menu(token, service, path, menu, (x, y)),
+            Event::MenuReady { token, service, menu, items } => {
+                let listener = self.listen(&service, &menu).await;
+                self.open_menu = listener.map(|_listener| OpenMenu { service: service.clone(), menu: menu.clone(), _listener });
+                push_result(MenuResult::Open { token, service, menu, items });
+            }
+            Event::MenuAboutToShow { service, menu, id } => {
+                if self.is_open(&service, &menu) {
+                    self.spawn_refresh(service, menu, id, true);
+                }
+            }
+            Event::MenuClose { service, menu } => {
+                if self.is_open(&service, &menu) {
+                    self.open_menu = None;
+                }
+            }
+            Event::MenuClick { service, menu, id } => {
+                let conn = self.conn.clone();
+                conn.clone().executor().spawn(async move { bar_dbusmenu::clicked(&conn, &service, &menu, id).await }, "tray-menu-click").detach();
+            }
+            Event::MenuSignal { service, menu, parent } => {
+                if self.is_open(&service, &menu) {
+                    self.spawn_refresh(service, menu, parent, false);
+                }
+            }
+            Event::MenuUpdate { service, menu, parent, items } => {
+                if self.is_open(&service, &menu) {
+                    push_result(MenuResult::Update { service, menu, parent, items });
+                }
+            }
         }
+    }
+
+    fn is_open(&self, service: &str, menu: &str) -> bool {
+        self.open_menu.as_ref().is_some_and(|o| o.service == service && o.menu == menu)
+    }
+
+    /// Listens to `LayoutUpdated` and `ItemsPropertiesUpdated` of one menu until the task is dropped.
+    async fn listen(&self, service: &str, menu: &str) -> Option<zbus::Task<()>> {
+        let rule = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .sender(service.to_owned())
+            .ok()?
+            .interface(bar_dbusmenu::IFACE)
+            .ok()?
+            .path(menu.to_owned())
+            .ok()?
+            .build();
+        let mut stream = MessageStream::for_match_rule(rule, &self.conn, None).await.ok()?;
+        let events = EVENTS.get()?.clone();
+        let (service, menu) = (service.to_owned(), menu.to_owned());
+        Some(self.conn.executor().spawn(
+            async move {
+                while let Some(Ok(message)) = stream.next().await {
+                    let header = message.header();
+                    let parent = match header.member().map(|m| m.as_str()) {
+                        Some("LayoutUpdated") => message.body().deserialize::<(u32, i32)>().map_or(0, |(_, parent)| parent),
+                        Some("ItemsPropertiesUpdated") => 0,
+                        _ => continue,
+                    };
+                    let event = Event::MenuSignal { service: service.clone(), menu: menu.clone(), parent };
+                    if events.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            },
+            "tray-menu-signals",
+        ))
+    }
+
+    /// Re-reads the subtree under `parent` (after `AboutToShow` when `ask`, and only if it says the
+    /// layout changed) and reports it as an update.
+    fn spawn_refresh(&self, service: String, menu: String, parent: i32, ask: bool) {
+        let conn = self.conn.clone();
+        conn.clone()
+            .executor()
+            .spawn(
+                async move {
+                    if ask && bar_dbusmenu::about_to_show(&conn, &service, &menu, parent).await != Some(true) {
+                        return;
+                    }
+                    let Some(node) = bar_dbusmenu::get_layout(&conn, &service, &menu, parent).await else { return };
+                    let Some(items) = bar_dbusmenu::convert_guarded(&node.children, &|p| menu_icon(p.icon_name.as_deref(), p.icon_data.as_deref())) else { return };
+                    if parent == 0 && items.is_empty() {
+                        return;
+                    }
+                    send(Event::MenuUpdate { service, menu, parent, items });
+                },
+                "tray-menu-refresh",
+            )
+            .detach();
+    }
+
+    /// Fetches the item's menu; on failure asks the item to show its own.
+    fn spawn_open_menu(&self, token: u64, service: String, path: String, menu: String, at: (i32, i32)) {
+        let conn = self.conn.clone();
+        conn.clone()
+            .executor()
+            .spawn(
+                async move {
+                    let mut items = Vec::new();
+                    // Electron's indicators fill the menu on the first layout after AboutToShow,
+                    // and can answer an empty root before that: retry once.
+                    for attempt in 0..2 {
+                        if attempt > 0 {
+                            async_io::Timer::after(Duration::from_millis(100)).await;
+                        }
+                        let _ = bar_dbusmenu::about_to_show(&conn, &service, &menu, 0).await;
+                        if let Some(node) = bar_dbusmenu::get_layout(&conn, &service, &menu, 0).await {
+                            items = bar_dbusmenu::convert_guarded(&node.children, &|p| menu_icon(p.icon_name.as_deref(), p.icon_data.as_deref())).unwrap_or_default();
+                        }
+                        if !items.is_empty() {
+                            break;
+                        }
+                    }
+                    if items.is_empty() {
+                        send(Event::Call { service, path, call: Call::ContextMenu(at.0, at.1) });
+                    } else {
+                        send(Event::MenuReady { token, service, menu, items });
+                    }
+                },
+                "tray-menu-open",
+            )
+            .detach();
     }
 
     async fn add(&mut self, service: String, path: String, announce: bool) {
@@ -836,14 +1069,14 @@ impl BarModule for TrayModule {
             }
             ModuleEvent::Click { button, .. } => {
                 let item = self.items.get(index?)?;
-                let (px, py) = (x.round() as i32, y.round() as i32);
-                match button {
-                    ClickButton::Left if !item.item_is_menu => call(item, Call::Activate(px, py)),
-                    // TODO(6b): replace this with the item's dbusmenu as a MenuSource::Tray menu.
-                    // Menu-only items take the same path.
-                    ClickButton::Left | ClickButton::Right => call(item, Call::ContextMenu(px, py)),
-                    ClickButton::Middle => call(item, Call::SecondaryActivate(px, py)),
-                }
+                let click = match button {
+                    ClickButton::Left if !item.item_is_menu => TrayClick::Activate,
+                    ClickButton::Left | ClickButton::Right if has_menu(&item.menu) => TrayClick::Menu,
+                    ClickButton::Left | ClickButton::Right => TrayClick::ContextMenu,
+                    ClickButton::Middle => TrayClick::Secondary,
+                };
+                let menu = if has_menu(&item.menu) { item.menu.clone() } else { String::new() };
+                return Some(ModuleAction::Tray(TrayRequest { service: item.service.clone(), path: item.path.clone(), menu, click }));
             }
         }
         None

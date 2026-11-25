@@ -571,9 +571,18 @@ fn update_popups(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs
     let mut menu_scene_out = BarScene::default();
     if let Some(menu) = popup.menu.as_mut() {
         if menu.output == inp.name {
-            let layout = layout_menu(&menu.stack, menu.anchor, menu.side, out, &measure);
-            menu_scene_out = menu_scene(&layout, &menu.stack, &colors, &measure);
-            menu.layout = Some(layout);
+            let built = crate::bar_dbusmenu::guarded("laying out a menu", || {
+                let layout = layout_menu(&menu.stack, menu.anchor, menu.side, out, &measure);
+                (menu_scene(&layout, &menu.stack, &colors, &measure), layout)
+            });
+            match built {
+                Some((scene, layout)) => {
+                    menu_scene_out = scene;
+                    menu.layout = Some(layout);
+                }
+                // The grabs see the missing menu on the next event and let go.
+                None => popup.menu = None,
+            }
         }
     } else if let Some(hover) = popup.hover.as_mut().filter(|h| h.output == inp.name) {
         if inp.now >= hover.since + TOOLTIP_DELAY {

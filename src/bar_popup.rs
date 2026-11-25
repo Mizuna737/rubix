@@ -24,6 +24,8 @@ const ROW_PAD_Y: f32 = 4.0;
 const MARK_W: f32 = 16.0;
 const ARROW_W: f32 = 14.0;
 const SEP_H: f32 = 7.0;
+/// Space between a row's icon and its label.
+const ICON_GAP: f32 = 6.0;
 const MIN_WIDTH: f32 = 120.0;
 const TIP_PAD_X: f32 = 10.0;
 const TIP_PAD_Y: f32 = 6.0;
@@ -39,6 +41,10 @@ pub(crate) enum MenuItemKind {
     Radio { checked: bool },
 }
 
+/// An image registered with `bar_icons::register`, drawn left of a menu row's label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IconRef(pub u64);
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MenuItem {
     pub id: i32,
@@ -46,6 +52,7 @@ pub(crate) struct MenuItem {
     pub kind: MenuItemKind,
     pub enabled: bool,
     pub children: Vec<MenuItem>,
+    pub icon: Option<IconRef>,
 }
 
 impl MenuItem {
@@ -69,6 +76,9 @@ pub(crate) enum MenuSource {
     Network,
     /// A menu made only of the user's stateful entries.
     None,
+    /// A tray item's dbusmenu: `service` is the item's bus name, `menu` its dbusmenu object path.
+    /// Item ids are the dbusmenu ids.
+    Tray { service: String, menu: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +98,19 @@ pub(crate) enum MenuOutcome {
     Close,
     /// An item was activated: close the stack and tell its source.
     Pick(i32),
+}
+
+fn replace_in(items: &mut [MenuItem], id: i32, children: Vec<MenuItem>) -> bool {
+    for item in items {
+        if item.id == id {
+            item.children = children;
+            return true;
+        }
+        if replace_in(&mut item.children, id, children.clone()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn next_selectable(items: &[MenuItem], from: Option<usize>, down: bool) -> Option<usize> {
@@ -132,6 +155,37 @@ impl MenuStack {
             }
             _ => false,
         }
+    }
+
+    /// Ids of the rows whose submenus are open, outermost first.
+    pub(crate) fn open_parents(&self) -> Vec<i32> {
+        (0..self.levels.len().saturating_sub(1))
+            .filter_map(|d| self.highlight_at(d).and_then(|h| self.items_at(d).get(h)).map(|i| i.id))
+            .collect()
+    }
+
+    /// Replaces the children of item `parent` (0 replaces the root, as dbusmenu's root id does)
+    /// and keeps the highlighted rows that still exist, found again by id.
+    pub(crate) fn replace_children(&mut self, parent: i32, children: Vec<MenuItem>) {
+        let path: Vec<Option<i32>> = (0..self.levels.len())
+            .map(|d| self.highlight_at(d).and_then(|h| self.items_at(d).get(h)).map(|i| i.id))
+            .collect();
+        if parent == 0 {
+            self.root = children;
+        } else if !replace_in(&mut self.root, parent, children) {
+            return;
+        }
+        let mut levels = Vec::new();
+        let mut items: &[MenuItem] = &self.root;
+        for (d, id) in path.iter().enumerate() {
+            let index = id.and_then(|id| items.iter().position(|i| i.id == id));
+            levels.push(index);
+            match index {
+                Some(i) if d + 1 < path.len() && items[i].opens_submenu() => items = &items[i].children,
+                _ => break,
+            }
+        }
+        self.levels = levels;
     }
 
     pub(crate) fn items_at(&self, depth: usize) -> &[MenuItem] {
@@ -246,6 +300,11 @@ impl MenuLayout {
     }
 }
 
+/// Width of the icon column of a level: the text height plus a gap, or nothing when no row has an icon.
+fn icon_column(items: &[MenuItem], line_h: f32) -> f32 {
+    if items.iter().any(|i| i.icon.is_some()) { line_h + ICON_GAP } else { 0.0 }
+}
+
 fn clamp_into(x: f32, y: f32, w: f32, h: f32, out: (f32, f32)) -> (f32, f32) {
     (
         x.min(out.0 - MARGIN - w).max(MARGIN),
@@ -282,7 +341,7 @@ pub(crate) fn layout_menu(
             break;
         }
         let text_w = items.iter().map(|i| measure(&i.label).0).fold(0.0_f32, f32::max);
-        let w = (text_w + 2.0 * ROW_PAD_X + MARK_W + ARROW_W).max(MIN_WIDTH);
+        let w = (text_w + 2.0 * ROW_PAD_X + MARK_W + ARROW_W + icon_column(items, line_h)).max(MIN_WIDTH);
         let heights: Vec<f32> =
             items.iter().map(|i| if i.kind == MenuItemKind::Separator { SEP_H } else { row_h }).collect();
         let h = heights.iter().sum::<f32>() + 2.0 * PAD;
@@ -370,6 +429,7 @@ pub(crate) fn menu_scene(
         let base = (depth as u64 + 1) << 32;
         panel(&mut scene, base, level.rect, colors);
         let items = stack.items_at(depth);
+        let icon_col = icon_column(items, line_h);
         if let Some(r) = stack.highlight_at(depth).and_then(|h| level.rows.get(h)) {
             let mut color = colors.accent;
             color[3] *= 0.3;
@@ -394,7 +454,13 @@ pub(crate) fn menu_scene(
             if let Some(mark) = mark {
                 text(&mut scene, key + 1, row.x + ROW_PAD_X, y, (measure(mark).0, line_h), mark, color, colors);
             }
-            text(&mut scene, key, row.x + ROW_PAD_X + MARK_W, y, (measure(&item.label).0, line_h), &item.label, color, colors);
+            let mut label_x = row.x + ROW_PAD_X + MARK_W;
+            if let Some(icon) = item.icon {
+                let rect = LocalRect::new(label_x, y, line_h, line_h);
+                scene.push(key + 3, rect, ItemKind::Icon { image: icon.0, size: line_h });
+            }
+            label_x += icon_col;
+            text(&mut scene, key, label_x, y, (measure(&item.label).0, line_h), &item.label, color, colors);
             if !item.children.is_empty() {
                 let arrow = "\u{203A}";
                 let aw = measure(arrow).0;
@@ -432,8 +498,21 @@ pub(crate) struct MenuState {
     pub layout: Option<MenuLayout>,
 }
 
+/// A tray menu being fetched: where to open it when it arrives.
+pub(crate) struct TrayPending {
+    pub token: u64,
+    pub output: String,
+    pub origin: (f64, f64),
+    pub local: (f64, f64),
+}
+
 #[derive(Default)]
 pub(crate) struct PopupLayer {
+    pub tray_pending: Option<TrayPending>,
+    /// The tray menu whose signals the bus thread is listening to.
+    pub tray_open: Option<(String, String)>,
+    /// Submenu parent ids already announced with `AboutToShow`.
+    pub tray_asked: Vec<i32>,
     pub hover: Option<Hover>,
     pub menu: Option<MenuState>,
     pub surface: Rgba,
@@ -558,9 +637,68 @@ impl crate::state::RubixState {
         }
     }
 
+    /// A tray click: items get their call at the screen position; a menu request is fetched off
+    /// thread and opened by `poll_tray_menu` when it arrives.
+    pub(crate) fn tray_request(&mut self, output: &str, origin: (f64, f64), local: (f64, f64), request: crate::bar_tray::TrayRequest) {
+        let (x, y) = ((origin.0 + local.0).round() as i32, (origin.1 + local.1).round() as i32);
+        let token = crate::bar_tray::next_token();
+        if request.click == crate::bar_tray::TrayClick::Menu {
+            self.bar_runtime.popup.tray_pending = Some(TrayPending { token, output: output.to_owned(), origin, local });
+        }
+        if crate::bar_dbusmenu::guarded("sending a tray request", || crate::bar_tray::run_request(&request, x, y, token)).is_none() {
+            self.bar_runtime.popup.tray_pending = None;
+        }
+    }
+
+    /// Opens or updates tray menus the bus thread finished, and keeps it told which menu is open.
+    pub(crate) fn poll_tray_menu(&mut self) {
+        for result in crate::bar_tray::take_menu_results() {
+            match result {
+                crate::bar_tray::MenuResult::Open { token, service, menu, items } => {
+                    let pending = self.bar_runtime.popup.tray_pending.take_if(|p| p.token == token);
+                    if let Some(p) = pending {
+                        let source = MenuSource::Tray { service: service.clone(), menu: menu.clone() };
+                        self.open_bar_menu(&p.output, p.origin, p.local, source, items, Vec::new());
+                    }
+                    if !self.menu_is_open() {
+                        crate::bar_tray::menu_close(&service, &menu);
+                    }
+                }
+                crate::bar_tray::MenuResult::Update { service, menu, parent, items } => {
+                    let source = MenuSource::Tray { service, menu };
+                    if let Some(open) = self.bar_runtime.popup.menu.as_mut().filter(|m| m.source == source) {
+                        open.stack.replace_children(parent, items);
+                        self.nudge_render();
+                    }
+                }
+            }
+        }
+        let popup = &mut self.bar_runtime.popup;
+        let current = match popup.menu.as_ref().map(|m| &m.source) {
+            Some(MenuSource::Tray { service, menu }) => Some((service.clone(), menu.clone())),
+            _ => None,
+        };
+        if popup.tray_open != current {
+            if let Some((service, menu)) = &popup.tray_open {
+                crate::bar_tray::menu_close(service, menu);
+            }
+            popup.tray_open = current;
+            popup.tray_asked.clear();
+        }
+        if let (Some((service, menu)), Some(open)) = (popup.tray_open.as_ref(), popup.menu.as_ref()) {
+            for id in open.stack.open_parents() {
+                if !popup.tray_asked.contains(&id) {
+                    popup.tray_asked.push(id);
+                    crate::bar_tray::menu_about_to_show(service, menu, id);
+                }
+            }
+        }
+    }
+
     fn activate_menu_item(&mut self, source: &MenuSource, id: i32) {
         match source {
             MenuSource::None => {}
+            MenuSource::Tray { service, menu } => crate::bar_tray::menu_click(service, menu, id),
             MenuSource::Network => crate::bar_network::activate(id),
             MenuSource::Volume => {
                 let sinks = crate::bar_audio::snapshot().sinks;

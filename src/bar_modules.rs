@@ -89,6 +89,8 @@ pub(crate) enum ModuleAction {
     RotateColumns { right: bool },
     /// Open a drop-down menu anchored to the module.
     OpenMenu { source: MenuSource, items: Vec<MenuItem>, user: Vec<BarMenuEntry> },
+    /// A tray click the compositor completes with screen coordinates and the menu anchor.
+    Tray(crate::bar_tray::TrayRequest),
 }
 
 pub(crate) trait BarModule {
@@ -927,6 +929,7 @@ impl BarModule for VolumeModule {
                         kind: MenuItemKind::Radio { checked: sink.name == self.snap.default_sink },
                         enabled: true,
                         children: Vec::new(),
+                        icon: None,
                     })
                     .collect::<Vec<_>>();
                 menu_action(MenuSource::Volume, items, &self.menu)

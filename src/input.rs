@@ -618,6 +618,9 @@ impl RubixState {
             Some(ModuleAction::OpenMenu { source, items, user }) => {
                 self.open_bar_menu(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), local, source, items, user);
             }
+            Some(ModuleAction::Tray(request)) => {
+                self.tray_request(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), local, request);
+            }
             None => {}
         }
         self.dismiss_tooltip();

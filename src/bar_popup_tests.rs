@@ -1,11 +1,11 @@
 use super::*;
 
 fn item(id: i32, enabled: bool) -> MenuItem {
-    MenuItem { id, label: format!("i{id}"), kind: MenuItemKind::Normal, enabled, children: Vec::new() }
+    MenuItem { id, label: format!("i{id}"), kind: MenuItemKind::Normal, enabled, children: Vec::new(), icon: None }
 }
 
 fn sep() -> MenuItem {
-    MenuItem { id: -1, label: String::new(), kind: MenuItemKind::Separator, enabled: false, children: Vec::new() }
+    MenuItem { id: -1, label: String::new(), kind: MenuItemKind::Separator, enabled: false, children: Vec::new(), icon: None }
 }
 
 fn stack() -> MenuStack {

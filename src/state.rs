@@ -2016,6 +2016,9 @@ impl RubixState {
         // Taken out so the runtime can read the rest of the state while it mutates itself.
         let transition = self.bar_transition.take();
         self.refresh_menu_checks();
+        if crate::bar_dbusmenu::guarded("polling tray menus", || self.poll_tray_menu()).is_none() {
+            self.menu_abort();
+        }
         let wanted = crate::bar_custom::wanted_instances(self);
         self.bar_custom.reconcile(&wanted);
         let mut runtime = std::mem::take(&mut self.bar_runtime);

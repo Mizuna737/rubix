@@ -57,7 +57,7 @@ fn parse_menu(value: &serde_json::Value, depth: usize, next_id: &mut i32, execs:
         let id = *next_id;
         *next_id += 1;
         let item = if flag("separator") == Some(true) {
-            MenuItem { id, label: String::new(), kind: MenuItemKind::Separator, enabled: false, children: Vec::new() }
+            MenuItem { id, label: String::new(), kind: MenuItemKind::Separator, enabled: false, children: Vec::new(), icon: None }
         } else {
             let kind = match (flag("radio"), flag("checked")) {
                 (Some(true), checked) => MenuItemKind::Radio { checked: checked.unwrap_or(false) },
@@ -73,6 +73,7 @@ fn parse_menu(value: &serde_json::Value, depth: usize, next_id: &mut i32, execs:
                 kind,
                 enabled: flag("enabled").unwrap_or(true),
                 children: map.get("children").map(|c| parse_menu(c, depth + 1, next_id, execs)).unwrap_or_default(),
+                icon: map.get("icon").and_then(|v| v.as_str()).and_then(|name| crate::bar_tray::menu_icon(Some(name), None)),
             }
         };
         items.push(item);

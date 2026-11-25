@@ -13,6 +13,7 @@ mod bar_network;
 mod bar_network_wifi;
 mod bar_status;
 mod bar_tray;
+mod bar_dbusmenu;
 mod bar_popup;
 mod bar_runtime;
 mod bar_scene;
@@ -745,6 +746,21 @@ fn read_ipc_reply(stream: &mut std::os::unix::net::UnixStream) -> Option<serde_j
     serde_json::from_str(&line).ok()
 }
 
+/// Logs every panic (message, location, backtrace) through tracing so it lands in `rubix.log`,
+/// then runs the previous hook, which keeps its stderr output.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        tracing::error!(
+            "panic on thread '{}': {info}\n{backtrace}",
+            thread.name().unwrap_or("<unnamed>")
+        );
+        previous(info);
+    }));
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // MUST be the very first thing in `main`, before tracing init / event
     // loop / backend bring-up -- see the module doc above
@@ -781,6 +797,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing_subscriber::fmt().with_env_filter(filter).init();
         }
     }
+
+    install_panic_hook();
 
     let mut event_loop: EventLoop<RubixState> = EventLoop::try_new()?;
 

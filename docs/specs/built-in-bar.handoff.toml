@@ -3,8 +3,8 @@
 # Spec: docs/specs/built-in-bar.md
 
 [status]
-phase_done = "6a"  # tray + icon rendering done (see [tray], [icons]); was 5  # network module + stateful menu items added (see [network], [stateful_menu]); volume module added (see [volume]); 4a (clicks/scrolls) and 4b (tooltips + menu layer) done; 5 (volume, network) then 6 (tray) next
-tests = "791 passed, 1 ignored (788 + 3 icon tests: ARGB->RGBA, best pixmap size). Debug build and test; release not run."
+phase_done = "6"  # tray menus via dbusmenu done (see [dbusmenu]); 6a tray + icons, 5 volume/network, 4a/4b clicks/tooltips/menu layer earlier. NEXT: phase 7 = delete waybar and the waybarTray stopgap (Max verifies parity first).
+tests = "798 passed, 1 ignored (791 + 7 dbusmenu conversion tests). Debug build and test; release not run."
 build = "cargo build clean; only warning is cube.rs center_x/center_y"
 never_run = "Phases 1-3 were never run on a live compositor. Shaders validated offline with glslangValidator only; minimap look, edge-glow placement and wrap motion are unverified visually."
 
@@ -16,7 +16,7 @@ reconcile = "RubixState::step_bar calls bar_custom::wanted_instances + CustomHos
 [status.phase4_gaps]
 hit_testing = "DONE (4a): see [phase4a]. Cursor shape over modules is not built (default arrow)."
 tooltips = "DONE (4b): see [phase4b]. Minimap tooltip shows window counts only; no app ids/titles (no read-only accessor from the bar runtime to window titles)."
-menus = "DONE (4b): see [phase4b]. Not run live; icons in menu rows are not drawn."
+menus = "DONE (4b, icons 6b): see [phase4b], [dbusmenu]. Not run live."
 urgent = "Minimap draws no urgent pulse: the grid model has no urgency flag."
 
 [status.stubbed_or_gap]
@@ -52,7 +52,7 @@ tooltip_sources = "clock: '%A, %B %-d%o %Y'; cpu: 'CPU N%'; memory: 'Memory used
 menu_grab = "src/grabs/menu_grab.rs: MenuPointerGrab (PointerGrab, set with Focus::Clear: motion highlights rows via menu_pointer_motion, press runs menu_pointer_press: outside any level closes and is swallowed, left click on an item picks/opens, releases/axis/gestures swallowed) and MenuKeyboardGrab (KeyboardGrab: Up/Down/Left/Right/Return/KP_Enter/Escape -> NavKey, all other keys swallowed, set_focus forwarded). Both are set in open_bar_menu; whichever sees the menu close unsets the other (keyboard grab unsets via handle.unset_grab, never keyboard.unset_grab from inside itself: the keyboard mutex is held). Client keyboard focus is never changed, so close restores nothing; pointer unset restores pointer focus. input.rs: keybind filter forwards while menu_is_open (VT switch still works), axis swallowed while open."
 menu_actions = "ModuleAction::OpenMenu{source, items} returned by a module's event(); bar_pointer_event opens it. Picking an item closes the stack and calls activate_menu_item(source, id)."
 custom_menu_json = "Line field menu: [{label, exec?, enabled? (default true), checked? (bool -> Check), radio? (true -> Radio, with checked), separator? (true), children? [...]}]. Ids are assigned from 0 in reading order including nested items and separators; exec is stored in CustomOutput.menu_execs[id] and run through RubixState::spawn_command (~ expanded) when picked. Right click opens the menu unless on_click_right is set (then that command runs). Nesting capped at MAX_NEST (8); non-object entries skipped. Activation resolves exec from the instance's latest line, so a line printed while the menu is open can renumber ids."
-stubbed = "Menu rows have no icons (MenuItem has none yet). Not run live: grabs, hover timer arming and popup drawing are verified by build and unit tests only. No keyboard type-ahead or mnemonics. Pointer focus restore after close relies on smithay's unset_grab(restore_focus=true)."
+stubbed = "Not run live: grabs, hover timer arming and popup drawing are verified by build and unit tests only. No keyboard type-ahead or mnemonics. Pointer focus restore after close relies on smithay's unset_grab(restore_focus=true)."
 tray_hook = "Phase 6: add a MenuSource variant (e.g. Tray{service}) and a match arm in RubixState::activate_menu_item; produce MenuItem trees from dbusmenu (ids are the dbusmenu ids) and return ModuleAction::OpenMenu from the tray module's right-click event."
 
 [volume]
@@ -82,7 +82,7 @@ windscribe = "windscribe-cli status could not be run here ('Windscribe CLI is al
 [files.bar_scene]
 path = "src/bar_scene.rs"
 role = "Draw list (plain data) + SceneTween diff/tween engine; pure"
-tests = "src/bar_scene_tests.rs"
+tests = "798 passed, 1 ignored (791 + 7 dbusmenu conversion tests). Debug build and test; release not run."
 item_kind = "src/bar_scene.rs:89 ItemKind {Shape, Glow, Text, Icon}"
 bar_scene = "src/bar_scene.rs:147 BarScene (items back to front, SceneItem{key,rect,kind,anim})"
 clip_to = "src/bar_scene.rs:166 (shapes cut, text/icons dropped if not whole)"
@@ -93,7 +93,7 @@ nits = "Shape/Glow carry nits: Option<f32>; ItemKind::lerp tweens it, None = hdr
 [files.bar_minimap]
 path = "src/bar_minimap.rs"
 role = "Minimap module: pure stacked-column layout (abstract along/across, transposed on vertical edges) + MinimapModule"
-tests = "src/bar_minimap_tests.rs"
+tests = "798 passed, 1 ignored (791 + 7 dbusmenu conversion tests). Debug build and test; release not run."
 layout = "layout_cells, Metrics::depth_limit/center_across, strip_length, cell_key, to_local (transpose), wrap_delta (mirror of plan_rotate_move)"
 module = "MinimapModule: tick() snapshots ctx.grid (snapshot_of), keeps prev snapshot + Motion{until, transition}; scene() emits glow, frame (Outline), cells; during a motion window adds AnimHint from_rect/from_alpha/to_alpha and GHOST-keyed items"
 motion = "Rotate: columns moving against the rotation wrap (ghost slides out one end, live cell enters from the other); Scroll: cells entering/leaving a scrolled column slide one pitch in the scroll direction. Reveal: nothing special (keys tween in place)."
@@ -103,7 +103,7 @@ dirty = "bar_runtime::grid_signature hashed per frame in step_output; a change t
 [files.bar_custom]
 path = "src/bar_custom.rs"
 role = "Custom command modules: parse_line (waybar JSON line -> CustomOutput), CustomFeeds (what modules read via ModuleContext.custom), CustomHost (one sh -c child per instance, shared across outputs)"
-tests = "src/bar_custom_tests.rs (parse_line only)"
+tests = "798 passed, 1 ignored (791 + 7 dbusmenu conversion tests). Debug build and test; release not run."
 lifecycle = "spawn: sh -c with ~ expanded, own process group, PR_SET_PDEATHSIG; stdout/stderr are non-blocking OwnedFd in calloop Generic sources (state.bar_custom.on_lines / on_stderr). A changed line bumps the feed version and calls nudge_render. stdout EOF: kill group, reap on a throwaway thread (SIGTERM then SIGKILL after 2s), restart via calloop Timer with backoff 1s doubling to 60s (reset when the run lasted 60s). Removal/exec change: tokens removed, group killed and reaped. Drop of CustomHost SIGKILLs and waits."
 module = "bar_modules.rs CustomModule: tick copies ctx.custom.latest; BarModule::custom_instance lets bar_runtime re-tick it when the feed version changes (PlacedModule.custom_version) and relayout"
 state = "RubixState.bar_custom: CustomHost (feeds are state.bar_custom.feeds, passed as OutputInputs.custom -> ModuleContext.custom)"
@@ -113,13 +113,13 @@ config = "config.rs BarCustomConfig, RawBarCustom, RawBar.custom (HashMap), BarM
 [files.bar_layout]
 path = "src/bar_layout.rs"
 role = "Axis-agnostic slot layout: center placed first and fixed, start/end flush, collisions shrink"
-tests = "src/bar_layout_tests.rs"
+tests = "798 passed, 1 ignored (791 + 7 dbusmenu conversion tests). Debug build and test; release not run."
 layout_slots = "src/bar_layout.rs:66"
 
 [files.bar_modules]
 path = "src/bar_modules.rs"
 role = "BarModule trait, ModuleContext, clock/cpu/memory, strftime+ordinal, /proc parsers"
-tests = "src/bar_modules_tests.rs"
+tests = "798 passed, 1 ignored (791 + 7 dbusmenu conversion tests). Debug build and test; release not run."
 trait = "src/bar_modules.rs (tick, wants_grid, size_request, scene, next_tick, event, tooltip)"
 context = "src/bar_modules.rs ModuleContext {now, wall, output, palette, font, grid, transition, anim_duration, text:&dyn TextMetrics}"
 build_module = "src/bar_modules.rs:75; KNOWN_MODULES beside it (add new module names here)"
@@ -132,7 +132,7 @@ modules = "MinimapModule (bar_minimap.rs) ClockModule:387, CpuModule:440, Memory
 [files.bar_runtime]
 path = "src/bar_runtime.rs"
 role = "Per-output module instances, ticking, relayout, one SceneTween per module; no renderer"
-tests = "src/bar_runtime_tests.rs (Mono text metrics, config via config::bar_config_from_toml)"
+tests = "798 passed, 1 ignored (791 + 7 dbusmenu conversion tests). Debug build and test; release not run."
 step_all = "src/bar_runtime.rs:140 (called from RubixState::step_bar)"
 step_output = "src/bar_runtime.rs:177; relayout:266; module_scene:320 (clip + pill)"
 scheduler = "wake_delay:102 (pure, one pending timer per deadline); BarRuntime::wake_delay per output"
@@ -149,7 +149,7 @@ caches = "SHAPE_CACHE keyed (output, module idx, drawn id); text uses MemoryRend
 [files.bar_geometry]
 path = "src/bar_geometry.rs"
 role = "Pure cap outline, insets, EdgeSide, edge_rect (module layout rect per Full edge)"
-tests = "src/bar_geometry_tests.rs"
+tests = "798 passed, 1 ignored (791 + 7 dbusmenu conversion tests). Debug build and test; release not run."
 edge_rect = "src/bar_geometry.rs:69"
 
 [files.config]
@@ -160,7 +160,7 @@ bar_config = "src/config.rs:380 (+ module_configs: BarModuleConfigs)"
 raw = "RawBarSettings:932 (per-output overridable), RawBar:1021, layer_modules:1004"
 resolve = "resolve_bar:2085, resolve_bar_settings:2191, resolve_bar_modules:2147, resolve_bar_style:2162"
 schema = "src/config_loader.rs:393 BAR_MODULES_SCHEMA, BAR_SCHEMA:404; new Raw structs need pairs in the_schema_matches_the_raw_structs"
-tests = "src/config_tests.rs (bar_* at end; bar_reference_file_matches_the_built_in_defaults guards config/default/bar.toml)"
+tests = "798 passed, 1 ignored (791 + 7 dbusmenu conversion tests). Debug build and test; release not run."
 reference = "config/default/bar.toml"
 
 [files.edge_glow]
@@ -218,16 +218,19 @@ lifetime = "Items are keyed (service, path); registration with a bare name uses 
 props = "One fdo Properties.GetAll per read (3s timeout): Id, Title, Status, IconName, IconPixmap, AttentionIconName, AttentionIconPixmap, IconThemePath, ToolTip, ItemIsMenu, Menu. NewIcon/NewAttentionIcon/NewOverlayIcon/NewStatus/NewTitle/NewToolTip/NewIconThemePath re-read the whole item (a GetAll, not one property)."
 icon_lookup = "resolve_icon (on the bus thread): absolute IconName path; IconThemePath (flat or hicolor-shaped, 4 levels, SVG first else the raster nearest 64px); user theme from gtk-3.0/settings.ini gtk-icon-theme-name through freedesktop-icons (size 64, hicolor fallback). Item icon = resolved file, else the best pixmap (picked in scene() for 2x the icon size). NeedsAttention uses the attention icon when it has one. No icon at all draws a muted dot."
 module = "TrayModule: items filtered (Passive and [bar.tray] hidden by id/title, case-insensitive) and sorted (order, id) in tick. size_request is always slots icons + spacing (ModuleContext.spacing = [bar] spacing, new field), whatever the item count. Icon size = icon_size or thickness-8. Scene shows only the window [offset, offset+slots): keyed per item (hash of service+path), so kept icons slide and entering/leaving ones fade through the scene diff. A 2px accent mark at an end shows hidden icons that way. Offset is clamped in tick."
-events = "Left click: Activate(x,y) (ContextMenu for ItemIsMenu items); middle: SecondaryActivate; right: ContextMenu(x,y) (TODO(6b) in code); calls run as detached tasks with a 3s timeout. The wheel scrolls the window one icon per step (clamped, no wrap) and never calls SNI Scroll. Hover sets the tooltip item: ToolTip title (+ text, tags stripped), else Title, else Id. x,y passed are module-local, not screen coordinates."
+events = "Left click: Activate(x,y) (ContextMenu for ItemIsMenu items); middle: SecondaryActivate; right: dbusmenu or ContextMenu (see [dbusmenu]); calls run as detached tasks with a 3s timeout. The wheel scrolls the window one icon per step (clamped, no wrap) and never calls SNI Scroll. Hover sets the tooltip item: ToolTip title (+ text, tags stripped), else Title, else Id. x,y passed are screen coordinates (6b)."
 config = "[bar.tray] slots (default 5, 1..=64), icon_size, hidden; size/min_size/max_size on every module table (see [lengths]). config.rs BarTrayConfig/RawBarTray, config_loader.rs BAR_TRAY_SCHEMA, documented in config/default/bar.toml."
-gaps = "Not run live. An empty tray still reserves its slots (and gets a pill if the style has one). Entering icons fade rather than slide in. Activate/ContextMenu coordinates are not screen positions. Overlay icons are not drawn. Pixmaps are assumed straight ARGB."
+gaps = "Not run live. An empty tray still reserves its slots (and gets a pill if the style has one). Entering icons fade rather than slide in. Overlay icons are not drawn. Pixmaps are assumed straight ARGB."
 
 [lengths]
 config = "config.rs ModuleLength{size,min,max}::apply(request) (size wins, else clamp to [min,max]); BarModuleConfigs.lengths: BTreeMap keyed 'clock','cpu','memory','minimap','volume','network','tray','custom.<name>' (only non-default entries). size/min_size/max_size are Option<f32> fields of every Raw module struct and in each schema; documented once in config/default/bar.toml."
 runtime = "bar_runtime.rs PlacedModule.length is looked up at build_modules; relayout applies it to size_request before layout_slots. Modules get the resulting length in scene()."
 stretch = "Volume's level bar now fills length minus icon and percent (both orientations; on vertical edges size is the bar's height). cpu/memory/custom horizontal level bars already filled the length; on vertical edges they run across the edge, so they do not stretch."
 
-[gaps_6b]
-dbusmenu = "Replace the right-click ContextMenu call in bar_tray.rs (TODO(6b)) with the item's dbusmenu: TrayItem.menu holds the object path (com.canonical.dbusmenu). GetLayout builds a MenuItem tree (ids = dbusmenu ids), returned as ModuleAction::OpenMenu with a new MenuSource::Tray{service,path}; add its arm in RubixState::activate_menu_item."
-protocol = "Call AboutToShow(id) before showing a submenu/menu; on pick send Event(id, 'clicked', 0, timestamp); refresh the open menu on LayoutUpdated and ItemsPropertiesUpdated signals (bus thread forwarders like the item ones). Menu rows still have no icons in MenuItem."
-fallbacks = "ItemIsMenu items without a Menu path should keep calling ContextMenu; items with no dbusmenu fall back to ContextMenu too."
+[dbusmenu]
+files = "src/bar_dbusmenu.rs (+ _tests.rs): Node/Props tree, strip_mnemonic, convert(nodes, icon_resolver) -> Vec<MenuItem> (pure), and 1s-timeout calls about_to_show/get_layout/clicked. bar_tray.rs: TrayRequest/TrayClick, Event::OpenMenu/MenuReady/MenuAboutToShow/MenuClose/MenuClick/MenuSignal/MenuUpdate, MenuResult queue (take_menu_results), menu_icon(name, png)."
+flow = "TrayModule::event returns ModuleAction::Tray(TrayRequest); input.rs -> RubixState::tray_request(output, origin, local, req) computes screen coords (origin+local) for Activate/SecondaryActivate/ContextMenu. Click kinds: left (non-ItemIsMenu) Activate, middle SecondaryActivate, right or left on ItemIsMenu: Menu if the item has a Menu path (not empty, '/', '/NO_DBUSMENU') else ContextMenu. Menu: bus thread AboutToShow(0)+GetLayout(0,-1,[]); empty root retried once after 100ms; still empty or failed -> ContextMenu(x,y). RubixState::poll_tray_menu (top of step_bar) drains results: Open -> open_bar_menu(MenuSource::Tray{service, menu}) anchored at the clicked icon (PopupLayer.tray_pending holds output/origin/local by token); Update -> MenuStack::replace_children(parent, items) keeping highlighted rows by id."
+mapping = "label: mnemonic '_' stripped ('__' -> '_'); enabled (default true); visible=false dropped; type=separator -> Separator; toggle-type checkmark/radio + toggle-state==1 -> Check/Radio{checked}; children-display=submenu (or any children) -> children (MAX_NEST); icon-name (bar_tray::resolve_icon, no item theme path) or icon-data (PNG via image) -> MenuItem.icon: Option<IconRef(u64 bar_icons key)>. shortcut ignored. Ids are dbusmenu ids."
+live = "While a Tray menu is open the thread listens (MessageStream, dropped on close) to LayoutUpdated(parent) and ItemsPropertiesUpdated (re-reads the whole menu) for that service+menu path and publishes Update results. poll_tray_menu calls AboutToShow(id) once per newly opened submenu parent (MenuStack::open_parents); needsUpdate=true re-reads that subtree. Pick -> Event(id,'clicked',0,ts) then the menu closes via the normal path; closing sends MenuClose (detected by poll comparing PopupLayer.tray_open)."
+icons = "popup layer: MenuItem.icon drawn left of the label at text height (icon column only on levels where some row has one; ItemKind::Icon key+3). Custom-module JSON menus accept \"icon\": name or absolute path (resolved in parse_line via bar_tray::menu_icon)."
+stubbed = "Not run live: nothing here has met a real dbusmenu server. Item IconThemePath is not used for menu icons. Registry clear (1024) can drop a menu icon key. No shortcuts/mnemonic keys. Items with children but no children-display are treated as submenus. No test for replace_children."

@@ -224,11 +224,12 @@ pub(crate) fn with_user_items(mut base: Vec<MenuItem>, user: &[BarMenuEntry]) ->
             kind: if entry.is_stateful() { MenuItemKind::Check { checked: entry.is_on() } } else { MenuItemKind::Normal },
             enabled: entry.exec.is_some() || entry.exec_off.is_some(),
             children: Vec::new(),
+            icon: None,
         });
     }
     base
 }
 
 pub(crate) fn separator_item() -> MenuItem {
-    MenuItem { id: -1, label: String::new(), kind: MenuItemKind::Separator, enabled: false, children: Vec::new() }
+    MenuItem { id: -1, label: String::new(), kind: MenuItemKind::Separator, enabled: false, children: Vec::new(), icon: None }
 }

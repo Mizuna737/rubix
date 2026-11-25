@@ -343,6 +343,7 @@ impl NetworkModule {
             kind: MenuItemKind::Check { checked: state.enabled },
             enabled: true,
             children: Vec::new(),
+            icon: None,
         });
         if state.enabled {
             if !state.aps.is_empty() {
@@ -356,6 +357,7 @@ impl NetworkModule {
                         kind: MenuItemKind::Radio { checked: ap.active },
                         enabled: true,
                         children: Vec::new(),
+                        icon: None,
                     })
                     .collect();
                 items.push(MenuItem {
@@ -364,6 +366,7 @@ impl NetworkModule {
                     kind: MenuItemKind::Normal,
                     enabled: true,
                     children,
+                    icon: None,
                 });
             }
             items.push(MenuItem {
@@ -372,6 +375,7 @@ impl NetworkModule {
                 kind: MenuItemKind::Normal,
                 enabled: true,
                 children: Vec::new(),
+                icon: None,
             });
         }
         items
