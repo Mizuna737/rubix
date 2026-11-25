@@ -298,6 +298,8 @@ pub struct RubixState {
     // transient placeholder, never real).
     pub workspace: Workspace,
     pub windows: HashMap<u32, Window>,
+    /// Windows that held keyboard focus, most recent last.
+    pub focus_history: crate::model::focus_history::FocusHistory,
     pub next_id: u32,
 
     // Wayland toplevels that have been created (initial configure sent) but
@@ -763,6 +765,7 @@ impl RubixState {
 
             workspace,
             windows: HashMap::new(),
+            focus_history: Default::default(),
             next_id: 1,
             unmapped: HashMap::new(),
             ipc_dirty: false,
@@ -2715,6 +2718,7 @@ impl RubixState {
     // evict a batch (the Xwayland-crash sweep) need exactly one re-tile for the
     // whole batch, not one per window.
     pub(crate) fn remove_window_by_id(&mut self, id: u32) {
+        self.focus_history.remove(id);
         // A window may be on any monitor, not just the active one --
         // remove_window is id-based and a no-op when absent, so sweeping all
         // monitors is safe.
