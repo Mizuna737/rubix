@@ -69,6 +69,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xcursor = "0.3"
 zbus = "5"
+libpulse-binding = "2.30.1"
 
 # Rubix pins a fork of Smithay. Two deltas, in order:
 #

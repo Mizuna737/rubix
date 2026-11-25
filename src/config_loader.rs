@@ -411,6 +411,15 @@ const BAR_PERCENT_SCHEMA: &[(&str, Schema)] =
     ("emphasis_color", Schema::Leaf),
 ];
 
+const BAR_VOLUME_SCHEMA: &[(&str, Schema)] = &[
+    ("step", Schema::Leaf),
+    ("max_volume", Schema::Leaf),
+    ("show_percent", Schema::Leaf),
+    ("muted_color", Schema::Leaf),
+    ("level_bar_nits", Schema::Leaf),
+    ("level_bar_nits_track", Schema::Leaf),
+];
+
 const BAR_CUSTOM_SCHEMA: &[(&str, Schema)] = &[
     ("exec", Schema::Leaf),
     ("on_click", Schema::Leaf),
@@ -437,6 +446,7 @@ const BAR_MINIMAP_SCHEMA: &[(&str, Schema)] = &[
     ("focus_color", Schema::Leaf),
     ("on_screen_opacity", Schema::Leaf),
     ("offscreen_opacity", Schema::Leaf),
+    ("reverse_scroll", Schema::Leaf),
 ];
 
 const BAR_SCHEMA: &[(&str, Schema)] = &[
@@ -477,6 +487,7 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("cpu", Schema::Table(BAR_PERCENT_SCHEMA)),
     ("memory", Schema::Table(BAR_PERCENT_SCHEMA)),
     ("minimap", Schema::Table(BAR_MINIMAP_SCHEMA)),
+    ("volume", Schema::Table(BAR_VOLUME_SCHEMA)),
     ("custom", Schema::Keyed(BAR_CUSTOM_SCHEMA)),
     // Keyed by connector name, so the keys cannot be listed.
     ("output", Schema::FreeForm),

@@ -3,7 +3,7 @@
 # Spec: docs/specs/built-in-bar.md
 
 [status]
-phase_done = 4  # 4a (clicks/scrolls) and 4b (tooltips + menu layer) done; 5 (volume, network) then 6 (tray) next
+phase_done = 4  # volume module added (see [volume]); 4a (clicks/scrolls) and 4b (tooltips + menu layer) done; 5 (volume, network) then 6 (tray) next
 tests = "784 passed, 1 ignored (775 + 7 menu nav tests + 2 custom menu parse tests). Debug build and test; release not run."
 build = "cargo build clean; only warning is cube.rs center_x/center_y"
 never_run = "Phases 1-3 were never run on a live compositor. Shaders validated offline with glslangValidator only; minimap look, edge-glow placement and wrap motion are unverified visually."
@@ -54,6 +54,13 @@ menu_actions = "ModuleAction::OpenMenu{source, items} returned by a module's eve
 custom_menu_json = "Line field menu: [{label, exec?, enabled? (default true), checked? (bool -> Check), radio? (true -> Radio, with checked), separator? (true), children? [...]}]. Ids are assigned from 0 in reading order including nested items and separators; exec is stored in CustomOutput.menu_execs[id] and run through RubixState::spawn_command (~ expanded) when picked. Right click opens the menu unless on_click_right is set (then that command runs). Nesting capped at MAX_NEST (8); non-object entries skipped. Activation resolves exec from the instance's latest line, so a line printed while the menu is open can renumber ids."
 stubbed = "Menu rows have no icons (MenuItem has none yet). Not run live: grabs, hover timer arming and popup drawing are verified by build and unit tests only. No keyboard type-ahead or mnemonics. Pointer focus restore after close relies on smithay's unset_grab(restore_focus=true)."
 tray_hook = "Phase 6: add a MenuSource variant (e.g. Tray{service}) and a match arm in RubixState::activate_menu_item; produce MenuItem trees from dbusmenu (ids are the dbusmenu ids) and return ModuleAction::OpenMenu from the tray module's right-click event."
+
+[volume]
+backend = "src/bar_audio.rs: one 'bar-audio' thread (libpulse-binding standard mainloop, polled every 25ms with the command channel), lazily started by VolumeModule::new via ensure_started. Publishes AudioState into a static + VERSION counter and pings a calloop channel (installed in main.rs via install_wake -> nudge_render). Unavailable server: published as available=false, retried every 5s. Commands: set_volume, toggle_mute, set_default_sink."
+module = "bar_modules.rs VolumeModule; BarModule::uses_audio() makes bar_runtime re-tick it on audio VERSION changes (shares PlacedModule.custom_version). Optimistic: scroll/click change shown/muted at once and hold them 400ms before the server state wins. Horizontal: icon, 56px level bar, optional percent. Vertical: icon on top, 36px bar filling bottom-up, number below. Right click -> OpenMenu{MenuSource::Volume} of Radio sinks (id = index into snapshot().sinks, resolved in activate_menu_item)."
+config = "[bar.volume] step, max_volume, show_percent, muted_color, level_bar_nits, level_bar_nits_track (BarVolumeConfig)."
+minimap_scroll = "MinimapModule scroll -> ModuleAction::RotateColumns{right} -> dispatch_nav(RotateColumns*) on the ACTIVE monitor; [bar.minimap] reverse_scroll flips it."
+unverified = "Not run live; glyphs are Nerd Font code points (U+F075F muted, F057F/F0580/F057E)."
 
 [files.bar_scene]
 path = "src/bar_scene.rs"

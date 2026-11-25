@@ -289,6 +289,7 @@ fn the_schema_matches_the_raw_structs() {
         ("RawBarClock", BAR_CLOCK_SCHEMA),
         ("RawBarCpu", BAR_PERCENT_SCHEMA),
         ("RawBarMemory", BAR_PERCENT_SCHEMA),
+        ("RawBarVolume", BAR_VOLUME_SCHEMA),
         ("RawBarCustom", BAR_CUSTOM_SCHEMA),
     ];
 

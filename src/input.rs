@@ -610,6 +610,9 @@ impl RubixState {
                     self.focus_group_at(id, col, row);
                 }
             }
+            Some(ModuleAction::RotateColumns { right }) => {
+                self.dispatch_nav(if right { NavAction::RotateColumnsRight } else { NavAction::RotateColumnsLeft });
+            }
             Some(ModuleAction::OpenMenu { source, items }) => {
                 self.open_bar_menu(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), local, source, items);
             }

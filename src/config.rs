@@ -347,6 +347,17 @@ pub struct BarMemoryConfig {
     pub emphasis_color: Option<Color32F>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarVolumeConfig {
+    pub step: f32,
+    pub max_volume: f32,
+    pub show_percent: bool,
+    /// `None` takes the bar palette's muted color.
+    pub muted_color: Option<Color32F>,
+    pub level_bar_nits: Option<f32>,
+    pub level_bar_nits_track: bool,
+}
+
 /// One `[bar.custom.<name>]` instance: a long-lived command whose JSON lines
 /// feed a module that is referenced in module lists as `custom.<name>`.
 #[derive(Clone, Debug, PartialEq)]
@@ -384,6 +395,8 @@ pub struct BarMinimapConfig {
     pub on_screen_opacity: f32,
     /// Opacity of every other cell.
     pub offscreen_opacity: f32,
+    /// Scroll up rotates right and down rotates left, instead of the reverse.
+    pub reverse_scroll: bool,
 }
 
 /// A color named from the theme palette, so it follows wallpaper changes, or a
@@ -416,6 +429,7 @@ pub struct BarModuleConfigs {
     pub cpu: BarCpuConfig,
     pub memory: BarMemoryConfig,
     pub minimap: BarMinimapConfig,
+    pub volume: BarVolumeConfig,
     pub custom: std::collections::BTreeMap<String, BarCustomConfig>,
 }
 
@@ -1000,6 +1014,17 @@ struct RawBarMinimap {
     focus_color: Option<String>,
     on_screen_opacity: Option<f32>,
     offscreen_opacity: Option<f32>,
+    reverse_scroll: Option<bool>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarVolume {
+    step: Option<f32>,
+    max_volume: Option<f32>,
+    show_percent: Option<bool>,
+    muted_color: Option<String>,
+    level_bar_nits: Option<f32>,
+    level_bar_nits_track: Option<bool>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -1181,6 +1206,7 @@ struct RawBar {
     cpu: Option<RawBarCpu>,
     memory: Option<RawBarMemory>,
     minimap: Option<RawBarMinimap>,
+    volume: Option<RawBarVolume>,
     #[serde(default)]
     custom: HashMap<String, RawBarCustom>,
     // Singular to match the `[bar.output."<name>"]` header, same convention as
@@ -2226,7 +2252,7 @@ fn resolve_bar(raw: RawBar) -> BarConfig {
             (name, resolved)
         })
         .collect();
-    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.custom);
+    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.volume, &raw.custom);
     let mut defaults = defaults;
     let mut outputs: HashMap<String, BarOutputConfig> = outputs;
     prune_undefined_custom(&mut defaults.modules, &module_configs.custom, "");
@@ -2244,6 +2270,7 @@ fn resolve_bar_module_configs(
     cpu: &Option<RawBarCpu>,
     memory: &Option<RawBarMemory>,
     minimap: &Option<RawBarMinimap>,
+    volume: &Option<RawBarVolume>,
     custom: &HashMap<String, RawBarCustom>,
 ) -> BarModuleConfigs {
     let interval = |ms: Option<u64>| ms.unwrap_or(DEFAULT_MODULE_INTERVAL_MS).max(100);
@@ -2251,6 +2278,7 @@ fn resolve_bar_module_configs(
     let cpu = cpu.clone().unwrap_or_default();
     let memory = memory.clone().unwrap_or_default();
     let minimap = minimap.clone().unwrap_or_default();
+    let volume = volume.clone().unwrap_or_default();
     let size = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(1.0);
     let emphasis_above = |v: Option<f32>| v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
     let emphasis_color = |name: &str, text: &Option<String>| {
@@ -2317,6 +2345,7 @@ fn resolve_bar_module_configs(
             },
             on_screen_opacity: opacity(minimap.on_screen_opacity, 0.7),
             offscreen_opacity: opacity(minimap.offscreen_opacity, 0.5),
+            reverse_scroll: minimap.reverse_scroll.unwrap_or(false),
         },
         clock: BarClockConfig {
             format: clock.format.unwrap_or_else(|| "%A, %B %-d%o   %-I:%M %p".to_string()),
@@ -2329,6 +2358,20 @@ fn resolve_bar_module_configs(
             level_bar_nits_track: cpu.level_bar_nits_track.unwrap_or(true),
             emphasis_above: emphasis_above(cpu.emphasis_above),
             emphasis_color: emphasis_color("cpu", &cpu.emphasis_color),
+        },
+        volume: BarVolumeConfig {
+            step: size(volume.step, 5.0),
+            max_volume: size(volume.max_volume, 100.0),
+            show_percent: volume.show_percent.unwrap_or(true),
+            muted_color: volume.muted_color.as_deref().and_then(|t| {
+                let parsed = parse_color(t);
+                if parsed.is_none() {
+                    note_config_problem(format!("unparseable bar volume muted_color {t:?}; using the muted palette color"));
+                }
+                parsed
+            }),
+            level_bar_nits: resolve_luminance(volume.level_bar_nits),
+            level_bar_nits_track: volume.level_bar_nits_track.unwrap_or(true),
         },
         memory: BarMemoryConfig {
             interval_ms: interval(memory.interval_ms),

@@ -278,6 +278,9 @@ impl BarModule for MinimapModule {
             self.hover = Some((x, y));
             return None;
         }
+        if let ModuleEvent::Scroll { up, .. } = *event {
+            return Some(ModuleAction::RotateColumns { right: up == self.cfg.reverse_scroll });
+        }
         let ModuleEvent::Click { button: ClickButton::Left, x, y } = *event else { return None };
         let hit = self.cell_at(x, y, edge)?;
         let col = self.snap.columns.get(hit.col)?;

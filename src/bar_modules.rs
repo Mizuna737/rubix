@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use crate::bar_layout::Orientation;
 use crate::bar_scene::{BarScene, FontStyle, ItemKind, LocalRect, Rgba};
 use crate::bar_custom::{CustomFeeds, CustomOutput};
-use crate::config::{BarClockConfig, BarCpuConfig, BarCustomConfig, BarMemoryConfig, BarModuleConfigs};
-use crate::bar_popup::{MenuItem, MenuSource};
+use crate::config::{BarClockConfig, BarCpuConfig, BarCustomConfig, BarMemoryConfig, BarModuleConfigs, BarVolumeConfig};
+use crate::bar_popup::{MenuItem, MenuItemKind, MenuSource};
 use crate::state::Transition;
 use crate::model::grid::Monitor;
 
@@ -83,6 +83,8 @@ pub(crate) enum ModuleAction {
     Spawn(String),
     /// Focus the group at this column and row of the output's grid.
     FocusCell { col: usize, row: usize },
+    /// Rotate the active monitor's columns, as the rotate-columns chord does.
+    RotateColumns { right: bool },
     /// Open a drop-down menu anchored to the module.
     OpenMenu { source: MenuSource, items: Vec<MenuItem> },
 }
@@ -101,6 +103,11 @@ pub(crate) trait BarModule {
     fn custom_instance(&self) -> Option<&str> {
         None
     }
+    /// True for modules fed by the audio backend: the runtime re-ticks them
+    /// whenever it publishes.
+    fn uses_audio(&self) -> bool {
+        false
+    }
     /// Extent along the bar's axis, logical px.
     fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32;
     /// The module's scene in local coordinates (x right, y down) inside
@@ -116,7 +123,7 @@ pub(crate) trait BarModule {
     }
 }
 
-pub(crate) const KNOWN_MODULES: &[&str] = &["clock", "cpu", "memory", "minimap"];
+pub(crate) const KNOWN_MODULES: &[&str] = &["clock", "cpu", "memory", "minimap", "volume"];
 
 pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn BarModule>> {
     match name {
@@ -124,6 +131,7 @@ pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn
         "cpu" => Some(Box::new(CpuModule::new(cfg.cpu.clone()))),
         "memory" => Some(Box::new(MemoryModule::new(cfg.memory.clone()))),
         "minimap" => Some(Box::new(crate::bar_minimap::MinimapModule::new(cfg.minimap.clone()))),
+        "volume" => Some(Box::new(VolumeModule::new(cfg.volume.clone()))),
         _ => {
             let instance = name.strip_prefix(crate::bar_custom::CUSTOM_PREFIX)?;
             let custom = cfg.custom.get(instance)?;
@@ -670,6 +678,216 @@ impl BarModule for MemoryModule {
     fn tooltip(&self, _ctx: &ModuleContext, _edge: &EdgeInfo) -> Option<String> {
         let info = self.info?;
         Some(format!("Memory {:.1} / {:.1} GiB", info.used_gib(), info.total_kib as f32 / (1024.0 * 1024.0)))
+    }
+}
+
+// ---- volume ----
+
+const VOLUME_KEY_ICON: u64 = 10;
+const VOLUME_KEY_PERCENT: u64 = 11;
+const VOLUME_ICON_GAP: f32 = 6.0;
+const VOLUME_BAR_LENGTH_H: f32 = 56.0;
+const VOLUME_BAR_LENGTH_V: f32 = 36.0;
+const VOLUME_BAR_THICKNESS: f32 = 4.0;
+const VOLUME_VERTICAL_GAP: f32 = 2.0;
+const VOLUME_MUTED_ALPHA: f32 = 0.6;
+/// How long a local change outranks the server's report, so a burst of
+/// wheel steps is not undone by the events of the earlier ones.
+const VOLUME_HOLD: Duration = Duration::from_millis(400);
+
+struct VolumeModule {
+    cfg: BarVolumeConfig,
+    snap: crate::bar_audio::AudioState,
+    shown: f32,
+    muted: bool,
+    /// Latest user-chosen volume and when it stops outranking the server.
+    target: Option<(f32, Instant)>,
+    mute_hold: Option<Instant>,
+}
+
+impl VolumeModule {
+    fn new(cfg: BarVolumeConfig) -> Self {
+        crate::bar_audio::ensure_started();
+        Self { cfg, snap: Default::default(), shown: 0.0, muted: false, target: None, mute_hold: None }
+    }
+
+    fn icon(&self) -> &'static str {
+        if !self.snap.available || self.muted {
+            return "\u{f075f}";
+        }
+        match self.shown {
+            v if v < 34.0 => "\u{f057f}",
+            v if v < 67.0 => "\u{f0580}",
+            _ => "\u{f057e}",
+        }
+    }
+
+    fn level(&self) -> f32 {
+        (self.shown / self.cfg.max_volume.max(100.0)).clamp(0.0, 1.0)
+    }
+
+    fn percent_text(&self, orientation: Orientation) -> String {
+        if !self.snap.available {
+            return "--".to_owned();
+        }
+        let n = self.shown.round() as u32;
+        match orientation {
+            Orientation::Horizontal => format!("{n}%"),
+            Orientation::Vertical => n.to_string(),
+        }
+    }
+
+    fn dimmed(&self) -> bool {
+        self.muted || !self.snap.available
+    }
+
+    fn colors(&self, ctx: &ModuleContext) -> (Rgba, Rgba) {
+        if self.dimmed() {
+            let mut c = self.cfg.muted_color.map_or(ctx.palette.muted, color32_to_rgba);
+            c[3] *= VOLUME_MUTED_ALPHA;
+            (c, c)
+        } else {
+            (ctx.palette.text, ctx.palette.accent)
+        }
+    }
+
+}
+
+impl BarModule for VolumeModule {
+    fn tick(&mut self, ctx: &ModuleContext) {
+        self.snap = crate::bar_audio::snapshot();
+        if self.mute_hold.is_some_and(|t| t > ctx.now) {
+        } else {
+            self.mute_hold = None;
+            self.muted = self.snap.muted;
+        }
+        if let Some((target, until)) = self.target {
+            if until > ctx.now && (self.snap.volume - target).abs() >= 1.0 {
+                return;
+            }
+            self.target = None;
+        }
+        self.shown = self.snap.volume;
+    }
+
+    fn uses_audio(&self) -> bool {
+        true
+    }
+
+    fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {
+        let icon = ctx.text.measure("\u{f057e}", ctx.font);
+        match edge.orientation {
+            Orientation::Horizontal => {
+                let mut w = icon.0 + VOLUME_ICON_GAP + VOLUME_BAR_LENGTH_H;
+                if self.cfg.show_percent {
+                    w += VOLUME_ICON_GAP + ctx.text.measure("100%", ctx.font).0;
+                }
+                w
+            }
+            Orientation::Vertical => {
+                let mut h = icon.1 + VOLUME_VERTICAL_GAP + VOLUME_BAR_LENGTH_V;
+                if self.cfg.show_percent {
+                    h += VOLUME_VERTICAL_GAP + ctx.text.measure("100", ctx.font).1;
+                }
+                h
+            }
+        }
+    }
+
+    fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene {
+        let mut scene = BarScene::default();
+        let (text_color, bar_color) = self.colors(ctx);
+        let icon = self.icon();
+        let icon_size = ctx.text.measure(icon, ctx.font);
+        let level = self.level();
+        let radii = [VOLUME_BAR_THICKNESS / 2.0; 4];
+        let mut track = ctx.palette.muted;
+        track[3] *= 0.3;
+        let nits = if self.dimmed() { None } else { LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track).nits_at(level, ctx.palette.white_nits) };
+        let percent = self.cfg.show_percent.then(|| self.percent_text(edge.orientation));
+        match edge.orientation {
+            Orientation::Horizontal => {
+                let wide = ctx.text.measure("\u{f057e}", ctx.font).0;
+                text_item_colored(&mut scene, VOLUME_KEY_ICON, 0.0, (edge.thickness - icon_size.1) / 2.0, icon_size, icon.to_owned(), ctx, text_color);
+                let bx = wide + VOLUME_ICON_GAP;
+                let by = (edge.thickness - VOLUME_BAR_THICKNESS) / 2.0;
+                scene.push(KEY_TRACK, LocalRect::new(bx, by, VOLUME_BAR_LENGTH_H, VOLUME_BAR_THICKNESS), ItemKind::Shape { radii, color: track, nits: None });
+                scene.push(KEY_FILL, LocalRect::new(bx, by, VOLUME_BAR_LENGTH_H * level, VOLUME_BAR_THICKNESS), ItemKind::Shape { radii, color: bar_color, nits });
+                if let Some(text) = percent {
+                    let size = ctx.text.measure(&text, ctx.font);
+                    text_item_colored(&mut scene, VOLUME_KEY_PERCENT, bx + VOLUME_BAR_LENGTH_H + VOLUME_ICON_GAP, (edge.thickness - size.1) / 2.0, size, text, ctx, text_color);
+                }
+            }
+            Orientation::Vertical => {
+                let request = self.size_request(ctx, edge);
+                let mut y = ((length - request) / 2.0).max(0.0);
+                text_item_colored(&mut scene, VOLUME_KEY_ICON, (edge.thickness - icon_size.0) / 2.0, y, icon_size, icon.to_owned(), ctx, text_color);
+                let wide_h = ctx.text.measure("\u{f057e}", ctx.font).1;
+                y += wide_h + VOLUME_VERTICAL_GAP;
+                let bx = (edge.thickness - VOLUME_BAR_THICKNESS) / 2.0;
+                scene.push(KEY_TRACK, LocalRect::new(bx, y, VOLUME_BAR_THICKNESS, VOLUME_BAR_LENGTH_V), ItemKind::Shape { radii, color: track, nits: None });
+                let fill = VOLUME_BAR_LENGTH_V * level;
+                scene.push(KEY_FILL, LocalRect::new(bx, y + VOLUME_BAR_LENGTH_V - fill, VOLUME_BAR_THICKNESS, fill), ItemKind::Shape { radii, color: bar_color, nits });
+                if let Some(text) = percent {
+                    let size = ctx.text.measure(&text, ctx.font);
+                    text_item_colored(&mut scene, VOLUME_KEY_PERCENT, (edge.thickness - size.0) / 2.0, y + VOLUME_BAR_LENGTH_V + VOLUME_VERTICAL_GAP, size, text, ctx, text_color);
+                }
+            }
+        }
+        scene
+    }
+
+    fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
+        match (self.target.map(|t| t.1), self.mute_hold) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn tooltip(&self, _ctx: &ModuleContext, _edge: &EdgeInfo) -> Option<String> {
+        if !self.snap.available {
+            return Some("Audio server unavailable".to_owned());
+        }
+        let state = if self.muted { ", muted" } else { "" };
+        Some(format!("{}\n{}%{state}", self.snap.description, self.shown.round() as u32))
+    }
+
+    fn event(&mut self, event: &ModuleEvent, _edge: &EdgeInfo) -> Option<ModuleAction> {
+        if !self.snap.available {
+            return None;
+        }
+        match event {
+            ModuleEvent::Scroll { up, .. } => {
+                let delta = if *up { self.cfg.step } else { -self.cfg.step };
+                self.shown = (self.shown + delta).clamp(0.0, self.cfg.max_volume);
+                self.target = Some((self.shown, Instant::now() + VOLUME_HOLD));
+                crate::bar_audio::set_volume(self.shown);
+                None
+            }
+            ModuleEvent::Click { button: ClickButton::Left, .. } => {
+                self.muted = !self.muted;
+                self.mute_hold = Some(Instant::now() + VOLUME_HOLD);
+                crate::bar_audio::toggle_mute();
+                None
+            }
+            ModuleEvent::Click { button: ClickButton::Right, .. } => {
+                let items = self
+                    .snap
+                    .sinks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sink)| MenuItem {
+                        id: i as i32,
+                        label: if sink.description.is_empty() { sink.name.clone() } else { sink.description.clone() },
+                        kind: MenuItemKind::Radio { checked: sink.name == self.snap.default_sink },
+                        enabled: true,
+                        children: Vec::new(),
+                    })
+                    .collect::<Vec<_>>();
+                (!items.is_empty()).then_some(ModuleAction::OpenMenu { source: MenuSource::Volume, items })
+            }
+            _ => None,
+        }
     }
 }
 

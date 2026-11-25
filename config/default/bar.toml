@@ -208,6 +208,21 @@ focus_color = "glow"
 # center row inside the visible band; off-screen cells are everything else.
 on_screen_opacity = 0.7
 offscreen_opacity = 0.5
+# Wheel over the minimap rotates the columns: down rotates right, up left.
+# true flips that.
+reverse_scroll = false
+
+[bar.volume]
+# Wheel over the module changes the volume by step percent, up to max_volume.
+# Left click mutes; right click lists the sinks (outputs) to switch between.
+step = 5
+max_volume = 100
+show_percent = true
+# Color of the icon and bar while muted; defaults to the bar's muted color.
+# muted_color = "#6c7086"
+# On HDR outputs the level bar can rise above SDR white; see [bar.cpu].
+# level_bar_nits = 600
+level_bar_nits_track = true
 
 # ---- Custom command modules ----
 # Each [bar.custom.<name>] runs a long-lived command and shows its latest

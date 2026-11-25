@@ -62,6 +62,8 @@ impl MenuItem {
 pub(crate) enum MenuSource {
     /// A custom command module; the item's `exec` is looked up by id in its latest output.
     Custom { instance: String },
+    /// The volume module; item ids index the sink list it offered.
+    Volume,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,6 +507,12 @@ impl crate::state::RubixState {
 
     fn activate_menu_item(&mut self, source: &MenuSource, id: i32) {
         match source {
+            MenuSource::Volume => {
+                let sinks = crate::bar_audio::snapshot().sinks;
+                if let Some(sink) = usize::try_from(id).ok().and_then(|i| sinks.get(i)) {
+                    crate::bar_audio::set_default_sink(&sink.name);
+                }
+            }
             MenuSource::Custom { instance } => {
                 let exec = self.bar_custom.feeds.latest(instance).and_then(|o| o.menu_execs.get(&id)).cloned();
                 if let Some(exec) = exec {

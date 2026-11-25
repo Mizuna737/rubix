@@ -2,6 +2,7 @@
 
 mod handlers;
 mod bar;
+mod bar_audio;
 mod bar_custom;
 mod bar_geometry;
 mod bar_layout;
@@ -822,6 +823,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Without the channel the slideshow still runs; each swap just
             // decodes inline and hitches for a frame or two.
             tracing::warn!("wallpaper decode channel failed; slideshow will decode inline");
+        }
+    }
+    {
+        use smithay::reexports::calloop::channel;
+        let (tx, rx) = channel::channel::<()>();
+        let inserted = event_loop.handle().insert_source(rx, |event, _, data: &mut RubixState| {
+            if let channel::Event::Msg(()) = event {
+                data.nudge_render();
+            }
+        });
+        if inserted.is_ok() {
+            crate::bar_audio::install_wake(tx);
         }
     }
     data.rearm_wallpaper_timer();

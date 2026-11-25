@@ -290,7 +290,7 @@ impl BarRuntime {
         }
 
         for placed in &mut bar.modules {
-            let feed = placed.module.custom_instance().map(|n| ctx.custom.version(n));
+            let feed = placed.module.custom_instance().map(|n| ctx.custom.version(n)).or_else(|| placed.module.uses_audio().then(crate::bar_audio::version));
             if let Some(version) = feed.filter(|v| *v != placed.custom_version) {
                 placed.custom_version = version;
                 placed.module.tick(&ctx);
@@ -602,7 +602,7 @@ fn build_modules(setup: &Setup, ctx: &ModuleContext) -> Vec<PlacedModule> {
                 let Some(mut module) = build_module(name, &setup.configs) else { continue };
                 module.tick(ctx);
                 let next_tick = module.next_tick(ctx);
-                let custom_version = module.custom_instance().map_or(0, |n| ctx.custom.version(n));
+                let custom_version = module.custom_instance().map(|n| ctx.custom.version(n)).or_else(|| module.uses_audio().then(crate::bar_audio::version)).unwrap_or(0);
                 out.push(PlacedModule { side, slot, module, next_tick, tween: SceneTween::default(), custom_version, origin: (0.0, 0.0), edge: None });
             }
         }

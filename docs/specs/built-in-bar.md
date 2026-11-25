@@ -208,3 +208,12 @@ replaces rofi's Alt+Tab and launcher.
   on another cell to move it.
 - **Prerequisites:** icon-theme lookup (built for the tray in phase 6), and
   read-only window titles and app ids from the grid.
+
+## Edit mode (later)
+- An in-place layout editor for the bar:
+  - drag modules between edges and slots
+  - add modules from a palette of known built-ins and defined custom instances
+  - remove modules by dragging them off the bar
+- The result is written back to the user's `bar.toml` module tables, preserving
+  comments and formatting (e.g. with `toml_edit`), so the file stays the single
+  source of truth and hand edits keep working.
