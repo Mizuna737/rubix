@@ -70,14 +70,14 @@ impl LocalRect {
         Self { x: l(self.x, to.x), y: l(self.y, to.y), w: l(self.w, to.w), h: l(self.h, to.h) }
     }
 
-    fn within(&self, bounds: &LocalRect) -> bool {
+    pub(crate) fn within(&self, bounds: &LocalRect) -> bool {
         self.x >= bounds.x - 0.01
             && self.y >= bounds.y - 0.01
             && self.x + self.w <= bounds.x + bounds.w + 0.01
             && self.y + self.h <= bounds.y + bounds.h + 0.01
     }
 
-    fn clamped_to(&self, bounds: &LocalRect) -> Option<LocalRect> {
+    pub(crate) fn clamped_to(&self, bounds: &LocalRect) -> Option<LocalRect> {
         let x0 = self.x.max(bounds.x);
         let y0 = self.y.max(bounds.y);
         let x1 = (self.x + self.w).min(bounds.x + bounds.w);

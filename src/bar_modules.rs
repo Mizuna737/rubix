@@ -91,6 +91,8 @@ pub(crate) enum ModuleAction {
     OpenMenu { source: MenuSource, items: Vec<MenuItem>, user: Vec<BarMenuEntry> },
     /// A tray click the compositor completes with screen coordinates and the menu anchor.
     Tray(crate::bar_tray::TrayRequest),
+    /// Open the map view on this module's output, anchored to the module.
+    OpenMap,
 }
 
 pub(crate) trait BarModule {
@@ -101,6 +103,10 @@ pub(crate) trait BarModule {
     /// changes (window open/close/move, focus, rotate, scroll, zoom).
     fn wants_grid(&self) -> bool {
         false
+    }
+    /// The minimap's settings, for the one module the map view grows out of.
+    fn minimap_config(&self) -> Option<&crate::config::BarMinimapConfig> {
+        None
     }
     /// The custom-command instance this module shows. The runtime re-ticks the
     /// module whenever that instance prints a new line.

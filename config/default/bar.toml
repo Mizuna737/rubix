@@ -247,6 +247,27 @@ offscreen_opacity = 0.5
 # true flips that.
 reverse_scroll = false
 
+[bar.map]
+# The map view: a left click on the minimap's empty area or frame (a click on a
+# cell still focuses it), or the ToggleMap keybind, opens a larger copy of the
+# minimap that grows out of it, away from the edge it sits on. Each group panel
+# lists its windows as icon and title with the focused one highlighted;
+# fullscreen windows, which live outside the grid, sit in a labeled strip on the
+# far side. Arrow keys move the selection (Left/Right between columns, Up/Down
+# through windows and groups), Enter or a click focuses it, and Escape, the
+# keybind again or a click outside closes the map. Any key can be repeated
+# under [bar.output."<name>".map] to size the map per output.
+#
+# Size in logical pixels. Left out, 60% (width) and 50% (height) of the output.
+# width = 1200
+# height = 600
+# Most columns shown at once. Left out, as many as fit; panels shrink first,
+# then the far columns are cut off and fade out.
+# max_columns = 6
+# Height of one window row, and the icon's edge inside it.
+row_height = 26
+icon_size = 18
+
 [bar.volume]
 # Wheel over the module changes the volume by step percent, up to max_volume.
 # Left click mutes; right click lists the sinks (outputs) to switch between.

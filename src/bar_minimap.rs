@@ -21,7 +21,7 @@ use crate::state::Transition;
 
 /// Space between the band frame and the cells it surrounds, and the margin the
 /// strip keeps at both ends so the frame is never clipped.
-const FRAME_PAD: f32 = 2.0;
+pub(crate) const FRAME_PAD: f32 = 2.0;
 const FRAME_WIDTH: f32 = 1.0;
 const GLOW_SOFTNESS: f32 = 3.0;
 const TIP_ALPHA: f32 = 0.4;
@@ -97,6 +97,32 @@ impl Metrics {
         let fit = ((reach / self.pitch_across()).ceil() as usize).saturating_sub(1);
         self.max_depth.map_or(fit, |d| d.min(fit))
     }
+}
+
+pub(crate) fn palette_color(color: BarPaletteColor, palette: &crate::bar_modules::BarPalette) -> Rgba {
+    match color {
+        BarPaletteColor::Foreground => palette.text,
+        BarPaletteColor::Accent => palette.accent,
+        BarPaletteColor::Muted => palette.muted,
+        BarPaletteColor::Glow => palette.glow,
+        BarPaletteColor::Fixed(c) => [c.r(), c.g(), c.b(), c.a()],
+    }
+}
+
+/// Each drawn cell's rect in module-local coordinates, keyed like the scene's items: where the
+/// map view's panels grow from.
+pub(crate) fn cell_rects(grid: Option<&Monitor>, cfg: &BarMinimapConfig, edge: &EdgeInfo) -> Vec<(u64, LocalRect)> {
+    let m = Metrics {
+        along: cfg.cell_width,
+        across: cfg.cell_height,
+        gap: cfg.cell_gap,
+        extent: edge.thickness,
+        max_depth: cfg.max_depth.map(|d| d as usize),
+    };
+    layout_cells(&snapshot_of(grid), &m)
+        .iter()
+        .map(|c| (c.key, to_local(edge.orientation, c.along, c.across, m.along, m.across)))
+        .collect()
 }
 
 /// Along-extent of the whole strip of `columns` columns, frame margin included.
@@ -204,13 +230,7 @@ impl MinimapModule {
     }
 
     fn focus_color(&self, ctx: &ModuleContext) -> Rgba {
-        match self.cfg.focus_color {
-            BarPaletteColor::Foreground => ctx.palette.text,
-            BarPaletteColor::Accent => ctx.palette.accent,
-            BarPaletteColor::Muted => ctx.palette.muted,
-            BarPaletteColor::Glow => ctx.palette.glow,
-            BarPaletteColor::Fixed(c) => [c.r(), c.g(), c.b(), c.a()],
-        }
+        palette_color(self.cfg.focus_color, &ctx.palette)
     }
 
     /// The drawn cell under a module-local point.
@@ -274,6 +294,10 @@ impl BarModule for MinimapModule {
         true
     }
 
+    fn minimap_config(&self) -> Option<&BarMinimapConfig> {
+        Some(&self.cfg)
+    }
+
     fn event(&mut self, event: &ModuleEvent, edge: &EdgeInfo) -> Option<ModuleAction> {
         if let ModuleEvent::Hover { x, y } = *event {
             self.hover = Some((x, y));
@@ -286,7 +310,7 @@ impl BarModule for MinimapModule {
             return crate::bar_modules::menu_action(crate::bar_popup::MenuSource::None, Vec::new(), &self.menu);
         }
         let ModuleEvent::Click { button: ClickButton::Left, x, y } = *event else { return None };
-        let hit = self.cell_at(x, y, edge)?;
+        let Some(hit) = self.cell_at(x, y, edge) else { return Some(ModuleAction::OpenMap) };
         let col = self.snap.columns.get(hit.col)?;
         let active = col.active.min(col.filled.len().saturating_sub(1)) as i32;
         let row = usize::try_from(active + hit.offset).ok()?;

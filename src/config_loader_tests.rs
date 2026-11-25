@@ -291,6 +291,7 @@ fn the_schema_matches_the_raw_structs() {
         ("RawBarMemory", BAR_PERCENT_SCHEMA),
         ("RawBarVolume", BAR_VOLUME_SCHEMA),
         ("RawBarTray", BAR_TRAY_SCHEMA),
+        ("RawBarMap", BAR_MAP_SCHEMA),
         ("RawBarCustom", BAR_CUSTOM_SCHEMA),
     ];
 

@@ -66,6 +66,7 @@ fn inputs<'a>(
         indicators_visible: true,
         bounds: None,
         lines: None,
+        map: None,
     }
 }
 

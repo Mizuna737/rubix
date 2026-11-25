@@ -118,6 +118,7 @@ struct OutputBar {
     armed: Option<Instant>,
     tooltip_tween: SceneTween,
     menu_tween: SceneTween,
+    map_tween: SceneTween,
 }
 
 #[derive(Default)]
@@ -149,6 +150,8 @@ pub(crate) struct OutputInputs<'a> {
     pub bounds: Option<Rect>,
     /// `IndicatorKey::line_code` -> rect of each column line, from the last layout.
     pub lines: Option<&'a HashMap<u32, Rect>>,
+    /// The grid and window identities, while the map is open on this output.
+    pub map: Option<&'a crate::bar_map::MapInputs>,
 }
 
 /// The earliest of several optional deadlines.
@@ -205,6 +208,7 @@ impl BarRuntime {
             self.outputs.clear();
             self.popup.hover = None;
             self.popup.menu = None;
+            self.popup.map = None;
             return false;
         }
         self.popup.surface = state.theme().map_or(FALLBACK_SURFACE, |t| {
@@ -228,7 +232,14 @@ impl BarRuntime {
             let inner_radius = cfg.inner_radius.unwrap_or(
                 state.config.decoration.corner_radius.saturating_add(state.config.outer_gap),
             );
+            let map_inputs = self
+                .popup
+                .map
+                .as_ref()
+                .filter(|m| m.output == name)
+                .map(|_| crate::bar_map::collect_inputs(state, &name, grid));
             let inputs = OutputInputs {
+                map: map_inputs.as_ref(),
                 transition,
                 inner_radius,
                 outer_gap: state.config.outer_gap,
@@ -320,10 +331,12 @@ impl BarRuntime {
 
         update_edge_glow(bar, inp);
         update_popups(bar, &mut self.popup, inp, &ctx, &font);
+        update_map(bar, &mut self.popup, inp, &font);
 
         let mut live = bar.glow.step(inp.now);
         live |= bar.tooltip_tween.step(inp.now);
         live |= bar.menu_tween.step(inp.now);
+        live |= bar.map_tween.step(inp.now);
         for placed in &mut bar.modules {
             live |= placed.tween.step(inp.now);
         }
@@ -350,7 +363,9 @@ impl BarRuntime {
     /// The tooltip and menu draw lists for `output`, tooltip first so the menu sits above it.
     pub(crate) fn popup_drawn(&self, output: &str) -> impl Iterator<Item = (usize, &[Drawn])> {
         self.outputs.get(output).into_iter().flat_map(|bar| {
-            [(0, bar.tooltip_tween.drawn()), (1, bar.menu_tween.drawn())].into_iter().filter(|(_, d)| !d.is_empty())
+            [(0, bar.tooltip_tween.drawn()), (1, bar.menu_tween.drawn()), (2, bar.map_tween.drawn())]
+                .into_iter()
+                .filter(|(_, d)| !d.is_empty())
         })
     }
 
@@ -385,6 +400,11 @@ impl BarRuntime {
         self.outputs.get(output)?.modules.iter().position(|m| {
             m.tween.clip.is_some_and(|c| px >= c.x && px < c.x + c.w && py >= c.y && py < c.y + c.h)
         })
+    }
+
+    /// The hit rect and bar edge of the first minimap on `output`: what the map view grows out of.
+    pub(crate) fn minimap_anchor(&self, output: &str) -> Option<(LocalRect, EdgeSide)> {
+        self.outputs.get(output)?.modules.iter().find(|m| m.module.minimap_config().is_some()).and_then(|m| Some((m.tween.clip?, m.side)))
     }
 
     /// The hit rect and bar edge of the module under `pos`: what a popup anchors to.
@@ -603,6 +623,58 @@ fn update_popups(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs
     bar.tooltip_tween.apply(inp.now, &tooltip, inp.default_duration);
     bar.menu_tween.white_nits = inp.palette.white_nits;
     bar.menu_tween.apply(inp.now, &menu_scene_out, inp.default_duration);
+}
+
+/// Rebuilds the map view's scene for this output: open, growing out of the minimap, or folding
+/// back into it. It goes away with its minimap, and once a closing map has finished.
+fn update_map(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs, font: &FontStyle) {
+    let mut scene = BarScene::default();
+    if let Some(map) = popup.map.as_mut().filter(|m| m.output == inp.name) {
+        let minimap = bar.modules.iter().find_map(|placed| {
+            let cfg = placed.module.minimap_config()?;
+            Some((cfg, placed.tween.clip?, placed.side, placed.edge?, placed.origin))
+        });
+        let built = match (minimap, inp.map) {
+            (Some((cfg, anchor, side, edge, origin)), Some(inputs)) => {
+                let cells: Vec<(u64, LocalRect)> = crate::bar_minimap::cell_rects(inp.grid, cfg, &edge)
+                    .into_iter()
+                    .map(|(key, r)| (key, LocalRect::new(r.x + origin.0, r.y + origin.1, r.w, r.h)))
+                    .collect();
+                let colors = PopupColors {
+                    surface: popup.surface,
+                    border: inp.palette.muted,
+                    text: inp.palette.text,
+                    muted: inp.palette.muted,
+                    accent: inp.palette.accent,
+                    font: font.clone(),
+                };
+                crate::bar_map::step_map(
+                    map,
+                    &crate::bar_map::StepInputs {
+                        inputs,
+                        anchor,
+                        side,
+                        cells: &cells,
+                        minimap: cfg,
+                        cfg: &inp.cfg.map,
+                        colors: &colors,
+                        palette: &inp.palette,
+                        text: inp.text,
+                        out: (inp.size.0 as f32, inp.size.1 as f32),
+                        now: inp.now,
+                        duration: inp.default_duration,
+                    },
+                )
+            }
+            _ => None,
+        };
+        match built {
+            Some(s) => scene = s,
+            None => popup.map = None,
+        }
+    }
+    bar.map_tween.white_nits = inp.palette.white_nits;
+    bar.map_tween.apply(inp.now, &scene, inp.default_duration);
 }
 
 fn build_modules(setup: &Setup, ctx: &ModuleContext) -> Vec<PlacedModule> {

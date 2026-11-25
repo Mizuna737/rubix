@@ -93,6 +93,9 @@ mouse_follows_focus = false
 # the decoration rules say. Press again to release; closing the window clears
 # it. Border rules can match `effects_locked = true` to mark locked windows.
 "Alt+Shift+E" = "ToggleEffectsLock"
+# Open the map view: the minimap grown into a panel listing every window, with
+# arrows to pick one and Enter to focus it. Pressing the chord again closes it.
+# "Alt+Shift+M" = "ToggleMap"
 # Exit the compositor. On the TTY backend this is the only in-session quit (winit
 # also closes on the host window's close button). Ctrl+Alt+Fn switches VTs.
 # Uppercase Q: with Shift held, xkb resolves the key to its shifted symbol, so the

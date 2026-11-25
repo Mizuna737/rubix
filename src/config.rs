@@ -552,6 +552,20 @@ pub struct BarOutputConfig {
     /// Fraction of its span (the screen side, or a column's width) each glow
     /// tapers over, centered on the span.
     pub edge_glow_length: f32,
+    pub map: BarMapConfig,
+}
+
+/// `[bar.map]`: the map view that grows out of the minimap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarMapConfig {
+    /// Logical px; `None` is 60% of the output.
+    pub width: Option<f32>,
+    /// Logical px; `None` is 50% of the output.
+    pub height: Option<f32>,
+    /// Most columns shown at once; `None` shows as many as fit.
+    pub max_columns: Option<usize>,
+    pub row_height: f32,
+    pub icon_size: f32,
 }
 
 impl BarOutputConfig {
@@ -1277,6 +1291,7 @@ struct RawBarSettings {
     edge_glow: Option<bool>,
     edge_glow_nits: Option<f32>,
     edge_glow_length: Option<f32>,
+    map: Option<RawBarMap>,
 }
 
 impl RawBarSettings {
@@ -1315,6 +1330,31 @@ impl RawBarSettings {
             edge_glow: over.edge_glow.or(self.edge_glow),
             edge_glow_nits: over.edge_glow_nits.or(self.edge_glow_nits),
             edge_glow_length: over.edge_glow_length.or(self.edge_glow_length),
+            map: match (&self.map, &over.map) {
+                (Some(b), Some(o)) => Some(b.layered(o)),
+                (b, o) => o.clone().or_else(|| b.clone()),
+            },
+        }
+    }
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarMap {
+    width: Option<f32>,
+    height: Option<f32>,
+    max_columns: Option<usize>,
+    row_height: Option<f32>,
+    icon_size: Option<f32>,
+}
+
+impl RawBarMap {
+    fn layered(&self, over: &RawBarMap) -> RawBarMap {
+        RawBarMap {
+            width: over.width.or(self.width),
+            height: over.height.or(self.height),
+            max_columns: over.max_columns.or(self.max_columns),
+            row_height: over.row_height.or(self.row_height),
+            icon_size: over.icon_size.or(self.icon_size),
         }
     }
 }
@@ -1374,6 +1414,7 @@ struct RawBar {
     edge_glow: Option<bool>,
     edge_glow_nits: Option<f32>,
     edge_glow_length: Option<f32>,
+    map: Option<RawBarMap>,
     clock: Option<RawBarClock>,
     cpu: Option<RawBarCpu>,
     memory: Option<RawBarMemory>,
@@ -1424,6 +1465,7 @@ impl RawBar {
             edge_glow: self.edge_glow.clone(),
             edge_glow_nits: self.edge_glow_nits.clone(),
             edge_glow_length: self.edge_glow_length.clone(),
+            map: self.map.clone(),
         }
     }
 }
@@ -2789,6 +2831,19 @@ fn resolve_bar_settings(raw: &RawBarSettings, scope: &str) -> BarOutputConfig {
         edge_glow: raw.edge_glow.unwrap_or(true),
         edge_glow_nits: resolve_luminance(Some(raw.edge_glow_nits.unwrap_or(500.0))),
         edge_glow_length: raw.edge_glow_length.unwrap_or(0.75).clamp(0.05, 1.0),
+        map: resolve_bar_map(raw.map.as_ref()),
+    }
+}
+
+fn resolve_bar_map(raw: Option<&RawBarMap>) -> BarMapConfig {
+    let raw = raw.cloned().unwrap_or_default();
+    let length = |v: Option<f32>| v.filter(|v| v.is_finite() && *v >= 1.0);
+    BarMapConfig {
+        width: length(raw.width),
+        height: length(raw.height),
+        max_columns: raw.max_columns.filter(|n| *n >= 1),
+        row_height: length(raw.row_height).unwrap_or(26.0),
+        icon_size: length(raw.icon_size).unwrap_or(18.0),
     }
 }
 

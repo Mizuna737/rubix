@@ -101,6 +101,8 @@ pub enum NavAction {
     // release; not persisted across a restart. See
     // `RubixState::toggle_window_effects_lock`.
     ToggleEffectsLock,
+    // Open or close the map view grown out of the active output's minimap.
+    ToggleMap,
 }
 
 /// Per-press adjustment for the IncreaseSdrWhite/DecreaseSdrWhite chords, in
@@ -241,7 +243,11 @@ impl RubixState {
                             if key_state != KeyState::Pressed || !chord {
                                 return FilterResult::Forward;
                             }
-                            state.bar_runtime.popup.grabs_stale = true;
+                            // The map's own keybind toggles it from dispatch_nav instead.
+                            let toggles_map = state.map_is_open() && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::ToggleMap));
+                            if !toggles_map {
+                                state.bar_runtime.popup.grabs_stale = true;
+                            }
                         }
 
                         // SECURITY: chord-echo is IPC-visible to any process that can
@@ -273,6 +279,7 @@ impl RubixState {
                     self.menu_close();
                     self.menu_release_grabs();
                 }
+                self.run_map_commit();
 
                 // Act on the press edge only; the release was swallowed above purely
                 // to keep the client's key state consistent.
@@ -537,6 +544,7 @@ impl RubixState {
                     },
                 );
                 pointer.frame(self);
+                self.run_map_commit();
 
                 if let Some((pos, button)) = self.bar_runtime.popup.press_pass.take() {
                     use crate::bar_modules::{ClickButton, ModuleEvent};
@@ -655,6 +663,11 @@ impl RubixState {
             Some(ModuleAction::OpenMenu { source, items, user }) => {
                 self.open_bar_menu(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), local, source, items, user);
             }
+            Some(ModuleAction::OpenMap) => {
+                if let Some((anchor, side)) = self.bar_runtime.module_anchor(&output.name(), local) {
+                    self.open_map(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), anchor, side);
+                }
+            }
             Some(ModuleAction::Tray(request)) => {
                 self.tray_request(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), local, request);
             }
@@ -709,6 +722,10 @@ impl RubixState {
     /// `dispatch_nav`, with the caller deciding whether mouse-follows-focus
     /// applies: a pointer-driven action leaves the pointer where it is.
     pub(crate) fn dispatch_nav_with(&mut self, action: NavAction, warp: PointerWarp) {
+        if matches!(action, NavAction::ToggleMap) {
+            self.toggle_map();
+            return;
+        }
         // Captured before dispatch so the tail can tell whether this action
         // actually moved focus -- a Spawn or an SDR-white nudge must not warp
         // the pointer just because dispatch_nav ran.
@@ -911,6 +928,7 @@ impl RubixState {
                     self.toggle_window_effects_lock(id);
                 }
             },
+            NavAction::ToggleMap => {}
         }
         self.apply_layout();
         if refocus {

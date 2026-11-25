@@ -18,7 +18,7 @@ pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 const SUBMENU_DELAY: Duration = Duration::from_millis(250);
 
 const GAP: f32 = 6.0;
-const MARGIN: f32 = 4.0;
+pub(crate) const MARGIN: f32 = 4.0;
 const RADIUS: f32 = 8.0;
 const PAD: f32 = 6.0;
 const ROW_PAD_X: f32 = 8.0;
@@ -336,7 +336,7 @@ fn icon_column(items: &[MenuItem], line_h: f32) -> f32 {
     if items.iter().any(|i| i.icon.is_some()) { line_h + ICON_GAP } else { 0.0 }
 }
 
-fn clamp_into(x: f32, y: f32, w: f32, h: f32, out: (f32, f32)) -> (f32, f32) {
+pub(crate) fn clamp_into(x: f32, y: f32, w: f32, h: f32, out: (f32, f32)) -> (f32, f32) {
     (
         x.min(out.0 - MARGIN - w).max(MARGIN),
         y.min(out.1 - MARGIN - h).max(MARGIN),
@@ -345,7 +345,7 @@ fn clamp_into(x: f32, y: f32, w: f32, h: f32, out: (f32, f32)) -> (f32, f32) {
 
 /// Where a popup of size `w` x `h` goes next to `anchor`: inward from the bar's
 /// edge, centered on the anchor across the edge's axis when `centered`.
-fn place_beside(anchor: LocalRect, side: EdgeSide, w: f32, h: f32, centered: bool) -> (f32, f32) {
+pub(crate) fn place_beside(anchor: LocalRect, side: EdgeSide, w: f32, h: f32, centered: bool) -> (f32, f32) {
     let along_x = if centered { anchor.x + (anchor.w - w) / 2.0 } else { anchor.x };
     let along_y = if centered { anchor.y + (anchor.h - h) / 2.0 } else { anchor.y };
     match side {
@@ -552,6 +552,9 @@ pub(crate) struct PopupLayer {
     pub press_pass: Option<((f64, f64), u32)>,
     /// A chord arrived while the menu was open; the menu closes and the grabs go once the keyboard filter returns.
     pub grabs_stale: bool,
+    pub map: Option<crate::bar_map::MapState>,
+    /// The window the map committed to, focused once the grabs are released.
+    pub map_commit: Option<(u32, crate::state::PointerWarp)>,
 }
 
 /// Where a point falls relative to the open menu.
@@ -586,7 +589,7 @@ impl crate::state::RubixState {
     }
 
     pub(crate) fn menu_is_open(&self) -> bool {
-        self.bar_runtime.popup.menu.is_some()
+        self.bar_runtime.popup.menu.is_some() || self.map_is_open()
     }
 
     /// Open `items` next to the module under `local` on `output`, and take the pointer and
@@ -769,6 +772,9 @@ impl crate::state::RubixState {
     }
 
     pub(crate) fn menu_pointer_motion(&mut self, global: smithay::utils::Point<f64, smithay::utils::Logical>) {
+        if self.map_is_open() {
+            return self.map_pointer_motion(global);
+        }
         let hit = self.menu_hit(global);
         if let Some(menu) = self.bar_runtime.popup.menu.as_mut() {
             menu.stack.pointer(hit, Instant::now());
@@ -777,6 +783,9 @@ impl crate::state::RubixState {
     }
 
     pub(crate) fn menu_outside(&self, global: smithay::utils::Point<f64, smithay::utils::Logical>) -> MenuOutside {
+        if self.map_is_open() {
+            return self.map_outside(global);
+        }
         let Some(menu) = self.bar_runtime.popup.menu.as_ref() else { return MenuOutside::Away };
         if self.menu_hit(global).is_some() {
             return MenuOutside::Inside;
@@ -793,6 +802,9 @@ impl crate::state::RubixState {
 
     /// Close the menu without picking anything. The grabs are the caller's to release.
     pub(crate) fn menu_close(&mut self) {
+        if self.map_is_open() {
+            return self.map_begin_close();
+        }
         self.menu_apply(MenuOutcome::Close);
     }
 
@@ -810,6 +822,9 @@ impl crate::state::RubixState {
 
     /// A button press while the menu is open. True when the menu closed.
     pub(crate) fn menu_pointer_press(&mut self, global: smithay::utils::Point<f64, smithay::utils::Logical>, button: u32) -> bool {
+        if self.map_is_open() {
+            return self.map_pointer_press(global, button);
+        }
         let outcome = match (self.menu_hit(global), self.bar_runtime.popup.menu.as_mut()) {
             (_, None) => MenuOutcome::Close,
             (None, Some(_)) => MenuOutcome::Close,
@@ -821,12 +836,16 @@ impl crate::state::RubixState {
 
     /// A key press while the menu is open. True when the menu closed.
     pub(crate) fn menu_key(&mut self, key: NavKey) -> bool {
+        if self.map_is_open() {
+            return self.map_key(key);
+        }
         let outcome = self.bar_runtime.popup.menu.as_mut().map_or(MenuOutcome::Close, |m| m.stack.key(key));
         self.menu_apply(outcome)
     }
 
     /// The pointer grab was taken away from under the menu.
     pub(crate) fn menu_abort(&mut self) {
+        self.map_abort();
         if self.bar_runtime.popup.menu.take().is_some() {
             self.nudge_render();
         }

@@ -508,6 +508,14 @@ const BAR_MINIMAP_SCHEMA: &[(&str, Schema)] = &[
     ("menu", Schema::ArrayOfTables(BAR_MENU_SCHEMA)),
 ];
 
+const BAR_MAP_SCHEMA: &[(&str, Schema)] = &[
+    ("width", Schema::Leaf),
+    ("height", Schema::Leaf),
+    ("max_columns", Schema::Leaf),
+    ("row_height", Schema::Leaf),
+    ("icon_size", Schema::Leaf),
+];
+
 const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("enabled", Schema::Leaf),
     ("top", Schema::Leaf),
@@ -542,6 +550,7 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("edge_glow", Schema::Leaf),
     ("edge_glow_nits", Schema::Leaf),
     ("edge_glow_length", Schema::Leaf),
+    ("map", Schema::Table(BAR_MAP_SCHEMA)),
     ("clock", Schema::Table(BAR_CLOCK_SCHEMA)),
     ("cpu", Schema::Table(BAR_PERCENT_SCHEMA)),
     ("memory", Schema::Table(BAR_PERCENT_SCHEMA)),

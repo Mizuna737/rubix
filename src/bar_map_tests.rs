@@ -1,0 +1,216 @@
+use super::*;
+
+fn col(id: u32, active: usize, groups: &[&[u32]]) -> ColData {
+    ColData { id, active, groups: groups.iter().map(|g| g.to_vec()).collect() }
+}
+
+fn data(cols: Vec<ColData>, fullscreen: Vec<u32>) -> MapData {
+    let n = cols.len();
+    MapData { cols, band: 0..n, focus_col: 0, fullscreen, focused: None }
+}
+
+fn cfg() -> BarMapConfig {
+    BarMapConfig { width: Some(1000.0), height: Some(500.0), max_columns: None, row_height: 26.0, icon_size: 18.0 }
+}
+
+fn params<'a>(d: &'a MapData, c: &'a BarMapConfig, side: EdgeSide, anchor: LocalRect) -> LayoutParams<'a> {
+    LayoutParams { data: d, selected: None, anchor, side, out: (1920.0, 1080.0), cfg: c }
+}
+
+fn go(d: &MapData, strip: Dir, from: u32, key: NavKey) -> u32 {
+    navigate(d, strip, Some(from), key).unwrap()
+}
+
+#[test]
+fn the_map_grows_away_from_the_minimap_edge_and_centers_on_it() {
+    let anchor = LocalRect::new(900.0, 0.0, 120.0, 30.0);
+    let top = place_map(anchor, EdgeSide::Top, (400.0, 300.0), (1920.0, 1080.0));
+    assert!(top.y >= anchor.y + anchor.h);
+    assert!((top.x + top.w / 2.0 - (anchor.x + anchor.w / 2.0)).abs() < 0.01);
+
+    let bottom_anchor = LocalRect::new(900.0, 1050.0, 120.0, 30.0);
+    let bottom = place_map(bottom_anchor, EdgeSide::Bottom, (400.0, 300.0), (1920.0, 1080.0));
+    assert!(bottom.y + bottom.h <= bottom_anchor.y);
+
+    let left_anchor = LocalRect::new(0.0, 400.0, 30.0, 120.0);
+    let left = place_map(left_anchor, EdgeSide::Left, (400.0, 300.0), (1920.0, 1080.0));
+    assert!(left.x >= left_anchor.x + left_anchor.w);
+    let right_anchor = LocalRect::new(1890.0, 400.0, 30.0, 120.0);
+    let right = place_map(right_anchor, EdgeSide::Right, (400.0, 300.0), (1920.0, 1080.0));
+    assert!(right.x + right.w <= right_anchor.x);
+}
+
+#[test]
+fn the_map_is_clamped_on_screen() {
+    let anchor = LocalRect::new(0.0, 0.0, 60.0, 30.0);
+    let r = place_map(anchor, EdgeSide::Top, (400.0, 300.0), (1920.0, 1080.0));
+    assert!(r.x >= MARGIN);
+    let far = LocalRect::new(1880.0, 0.0, 60.0, 30.0);
+    let r = place_map(far, EdgeSide::Top, (400.0, 300.0), (1920.0, 1080.0));
+    assert!(r.x + r.w <= 1920.0 - MARGIN + 0.01);
+}
+
+#[test]
+fn the_default_size_is_a_share_of_the_output() {
+    let d = data(vec![col(1, 0, &[&[1]])], vec![]);
+    let mut c = cfg();
+    c.width = None;
+    c.height = None;
+    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    assert!((l.rect.w - 1920.0 * 0.6).abs() < 0.01);
+    assert!((l.rect.h - 1080.0 * 0.5).abs() < 0.01);
+}
+
+#[test]
+fn the_active_group_of_every_column_sits_on_the_center_line() {
+    let d = data(vec![col(1, 1, &[&[1], &[2], &[3]]), col(2, 0, &[&[4], &[5]])], vec![]);
+    let c = cfg();
+    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    let center = |key: u64| l.panels.iter().find(|p| p.key == key).map(|p| p.rect.y + p.rect.h / 2.0).unwrap();
+    let (a, b) = (center(crate::bar_minimap::cell_key(1, 1)), center(crate::bar_minimap::cell_key(2, 0)));
+    assert!((a - b).abs() < 0.01);
+    let above = center(crate::bar_minimap::cell_key(1, 0));
+    assert!(above < a);
+    let x = |key: u64| l.panels.iter().find(|p| p.key == key).unwrap().rect.x;
+    assert!(x(crate::bar_minimap::cell_key(2, 0)) > x(crate::bar_minimap::cell_key(1, 1)));
+}
+
+#[test]
+fn panels_shrink_to_a_floor_then_far_columns_are_clipped_and_faded() {
+    let cols: Vec<ColData> = (0..12).map(|i| col(i + 1, 0, &[&[i + 1]])).collect();
+    let d = data(cols, vec![]);
+    let c = cfg();
+    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    assert!((l.scale - MIN_SCALE).abs() < 0.001);
+    assert!(l.panels.len() < 12);
+    assert!(l.clipped.1 && !l.clipped.0);
+    let right = l.grid.x + l.grid.w + 0.01;
+    assert!(l.panels.iter().all(|p| p.rect.x + p.rect.w <= right));
+    assert!(l.panels.last().unwrap().fade < 1.0);
+}
+
+#[test]
+fn a_few_columns_keep_full_size() {
+    let d = data(vec![col(1, 0, &[&[1]]), col(2, 0, &[&[2]])], vec![]);
+    let c = cfg();
+    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    assert!((l.scale - 1.0).abs() < 0.001);
+    assert_eq!(l.clipped, (false, false));
+}
+
+#[test]
+fn max_columns_caps_how_many_are_shown() {
+    let cols: Vec<ColData> = (0..6).map(|i| col(i + 1, 0, &[&[i + 1]])).collect();
+    let d = data(cols, vec![]);
+    let mut c = cfg();
+    c.max_columns = Some(2);
+    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    assert_eq!(l.panels.len(), 2);
+}
+
+#[test]
+fn the_column_window_follows_its_anchor_and_stays_in_range() {
+    assert_eq!(col_window(10, 4, 0), 0..4);
+    assert_eq!(col_window(10, 4, 5), 3..7);
+    assert_eq!(col_window(10, 4, 9), 6..10);
+    assert_eq!(col_window(3, 8, 1), 0..3);
+}
+
+#[test]
+fn a_tall_group_scrolls_to_keep_the_selection_visible() {
+    assert_eq!(visible_range(3, 5, Some(2)), 0..3);
+    assert_eq!(visible_range(10, 4, Some(0)), 0..4);
+    assert_eq!(visible_range(10, 4, Some(7)), 4..8);
+    assert_eq!(visible_range(10, 4, Some(99)), 6..10);
+}
+
+#[test]
+fn the_fullscreen_strip_takes_the_far_side() {
+    let d = data(vec![col(1, 0, &[&[1]])], vec![9]);
+    let c = cfg();
+    let top = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    let strip = top.strip.as_ref().unwrap();
+    assert!(strip.rect.y >= top.grid.y + top.grid.h);
+    assert_eq!(strip.rows[0].id, 9);
+    let left = layout_map(&params(&d, &c, EdgeSide::Left, LocalRect::new(0.0, 400.0, 30.0, 120.0)));
+    assert!(left.strip.as_ref().unwrap().rect.x >= left.grid.x + left.grid.w);
+    let none = layout_map(&params(&data(vec![col(1, 0, &[&[1]])], vec![]), &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    assert!(none.strip.is_none());
+}
+
+#[test]
+fn hit_testing_finds_rows_and_the_outside() {
+    let d = data(vec![col(1, 0, &[&[7]])], vec![]);
+    let c = cfg();
+    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    let row = l.panels[0].rows[0].rect;
+    assert_eq!(l.hit(row.x + 2.0, row.y + 2.0), MapHit::Row(7));
+    assert_eq!(l.hit(l.rect.x + 1.0, l.rect.y + 1.0), MapHit::Inside);
+    assert_eq!(l.hit(0.0, 1070.0), MapHit::Outside);
+}
+
+#[test]
+fn truncation_fits_the_width_with_an_ellipsis() {
+    let measure = |t: &str| t.chars().count() as f32 * 10.0;
+    assert_eq!(truncate_to("short", 100.0, &measure), "short");
+    let cut = truncate_to("a very long window title", 100.0, &measure);
+    assert!(measure(&cut) <= 100.0);
+    assert!(cut.ends_with(ELLIPSIS));
+    assert_eq!(truncate_to("anything", 5.0, &measure), ELLIPSIS);
+}
+
+#[test]
+fn up_and_down_walk_windows_then_groups_and_wrap_within_the_column() {
+    let d = data(vec![col(1, 0, &[&[1, 2], &[], &[3]])], vec![]);
+    assert_eq!(go(&d, Dir::Down, 1, NavKey::Down), 2);
+    assert_eq!(go(&d, Dir::Down, 2, NavKey::Down), 3, "skips the empty group");
+    assert_eq!(go(&d, Dir::Down, 3, NavKey::Down), 1, "wraps to the first window of the column");
+    assert_eq!(go(&d, Dir::Down, 1, NavKey::Up), 3, "wraps to the last window of the column");
+    assert_eq!(go(&d, Dir::Down, 3, NavKey::Up), 2);
+}
+
+#[test]
+fn left_and_right_change_columns_without_wrapping() {
+    let d = data(vec![col(1, 0, &[&[1]]), col(2, 0, &[&[2]]), col(3, 0, &[&[3]])], vec![]);
+    assert_eq!(go(&d, Dir::Down, 1, NavKey::Right), 2);
+    assert_eq!(go(&d, Dir::Down, 2, NavKey::Right), 3);
+    assert_eq!(go(&d, Dir::Down, 3, NavKey::Right), 3);
+    assert_eq!(go(&d, Dir::Down, 1, NavKey::Left), 1);
+}
+
+#[test]
+fn moving_sideways_keeps_the_visual_row_and_skips_empty_columns() {
+    let d = data(vec![col(1, 1, &[&[1], &[2], &[3]]), col(2, 0, &[&[]]), col(3, 2, &[&[4], &[5], &[6]])], vec![]);
+    assert_eq!(go(&d, Dir::Down, 1, NavKey::Right), 5, "one row above the active one, as in column 1");
+    assert_eq!(go(&d, Dir::Down, 2, NavKey::Right), 6, "the active row stays the active row");
+}
+
+#[test]
+fn the_strip_is_entered_from_its_edge_and_left_the_opposite_way() {
+    let d = data(vec![col(1, 0, &[&[1], &[2]]), col(2, 0, &[&[3]])], vec![10, 11]);
+    assert_eq!(go(&d, Dir::Down, 2, NavKey::Down), 10, "bottom of the column enters a strip below");
+    assert_eq!(go(&d, Dir::Down, 1, NavKey::Down), 2);
+    assert_eq!(go(&d, Dir::Down, 3, NavKey::Down), 11);
+    assert_eq!(go(&d, Dir::Down, 10, NavKey::Right), 11);
+    assert_eq!(go(&d, Dir::Down, 11, NavKey::Right), 10, "entries wrap");
+    assert_eq!(go(&d, Dir::Down, 11, NavKey::Down), 11);
+    assert_eq!(go(&d, Dir::Down, 11, NavKey::Up), 3, "back into the column of the same index");
+    assert_eq!(go(&d, Dir::Up, 1, NavKey::Up), 10, "a bottom-edge minimap puts the strip above");
+    assert_eq!(go(&d, Dir::Right, 3, NavKey::Right), 11, "a left-edge minimap puts it to the right");
+    assert_eq!(go(&d, Dir::Right, 10, NavKey::Down), 11);
+    assert_eq!(go(&d, Dir::Right, 10, NavKey::Left), 1);
+}
+
+#[test]
+fn the_selection_starts_on_the_focused_window_else_the_first() {
+    let mut d = data(vec![col(1, 0, &[&[1], &[2]])], vec![9]);
+    assert_eq!(default_selection(&d), Some(1));
+    d.focused = Some(2);
+    assert_eq!(default_selection(&d), Some(2));
+    d.focused = Some(9);
+    assert_eq!(default_selection(&d), Some(9));
+    d.focused = Some(99);
+    assert_eq!(default_selection(&d), Some(1));
+    assert_eq!(navigate(&d, Dir::Down, None, NavKey::Down), Some(1));
+    assert_eq!(navigate(&data(vec![], vec![]), Dir::Down, None, NavKey::Down), None);
+}

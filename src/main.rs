@@ -7,6 +7,7 @@ mod bar_custom;
 mod bar_geometry;
 mod bar_icons;
 mod bar_layout;
+mod bar_map;
 mod bar_minimap;
 mod bar_modules;
 mod bar_network;
