@@ -274,7 +274,9 @@ enum Event {
     MenuClose { service: String, menu: String },
     MenuClick { service: String, menu: String, id: i32 },
     /// A dbusmenu signal for the open menu: `parent` is the subtree to re-read.
-    MenuSignal { service: String, menu: String, parent: i32 },
+    MenuSignal { service: String, menu: String, parent: i32, revision: Option<u32> },
+    /// A signal-driven re-read finished (or failed): the next one may start.
+    MenuRefreshDone { service: String, menu: String },
     MenuUpdate { service: String, menu: String, parent: i32, items: Vec<MenuItem> },
 }
 
@@ -391,6 +393,10 @@ struct OpenMenu {
     service: String,
     menu: String,
     _listener: zbus::Task<()>,
+    /// A signal-driven re-read is running; further signals only set `dirty`.
+    refreshing: bool,
+    dirty: bool,
+    revision: u32,
 }
 
 async fn run(events: Receiver<Event>, tx: Sender<Event>) -> zbus::Result<()> {
@@ -579,7 +585,7 @@ impl Core {
             Event::OpenMenu { token, service, path, menu, x, y } => self.spawn_open_menu(token, service, path, menu, (x, y)),
             Event::MenuReady { token, service, menu, items } => {
                 let listener = self.listen(&service, &menu).await;
-                self.open_menu = listener.map(|_listener| OpenMenu { service: service.clone(), menu: menu.clone(), _listener });
+                self.open_menu = listener.map(|_listener| OpenMenu { service: service.clone(), menu: menu.clone(), _listener, refreshing: false, dirty: false, revision: 0 });
                 push_result(MenuResult::Open { token, service, menu, items });
             }
             Event::MenuAboutToShow { service, menu, id } => {
@@ -596,9 +602,27 @@ impl Core {
                 let conn = self.conn.clone();
                 conn.clone().executor().spawn(async move { bar_dbusmenu::clicked(&conn, &service, &menu, id).await }, "tray-menu-click").detach();
             }
-            Event::MenuSignal { service, menu, parent } => {
-                if self.is_open(&service, &menu) {
+            Event::MenuSignal { service, menu, parent, revision } => {
+                let Some(open) = self.open_menu.as_mut().filter(|o| o.service == service && o.menu == menu) else { return };
+                if let Some(r) = revision {
+                    if r <= open.revision {
+                        return;
+                    }
+                    open.revision = r;
+                }
+                if open.refreshing {
+                    open.dirty = true;
+                } else {
+                    open.refreshing = true;
                     self.spawn_refresh(service, menu, parent, false);
+                }
+            }
+            Event::MenuRefreshDone { service, menu } => {
+                let Some(open) = self.open_menu.as_mut().filter(|o| o.service == service && o.menu == menu) else { return };
+                if std::mem::take(&mut open.dirty) {
+                    self.spawn_refresh(service, menu, 0, false);
+                } else {
+                    open.refreshing = false;
                 }
             }
             Event::MenuUpdate { service, menu, parent, items } => {
@@ -631,12 +655,12 @@ impl Core {
             async move {
                 while let Some(Ok(message)) = stream.next().await {
                     let header = message.header();
-                    let parent = match header.member().map(|m| m.as_str()) {
-                        Some("LayoutUpdated") => message.body().deserialize::<(u32, i32)>().map_or(0, |(_, parent)| parent),
-                        Some("ItemsPropertiesUpdated") => 0,
+                    let (parent, revision) = match header.member().map(|m| m.as_str()) {
+                        Some("LayoutUpdated") => message.body().deserialize::<(u32, i32)>().map_or((0, None), |(r, parent)| (parent, Some(r))),
+                        Some("ItemsPropertiesUpdated") => (0, None),
                         _ => continue,
                     };
-                    let event = Event::MenuSignal { service: service.clone(), menu: menu.clone(), parent };
+                    let event = Event::MenuSignal { service: service.clone(), menu: menu.clone(), parent, revision };
                     if events.send(event).await.is_err() {
                         break;
                     }
@@ -654,15 +678,21 @@ impl Core {
             .executor()
             .spawn(
                 async move {
-                    if ask && bar_dbusmenu::about_to_show(&conn, &service, &menu, parent).await != Some(true) {
-                        return;
+                    let items = async {
+                        if ask && bar_dbusmenu::about_to_show(&conn, &service, &menu, parent).await != Some(true) {
+                            return None;
+                        }
+                        let node = bar_dbusmenu::get_layout(&conn, &service, &menu, parent).await?;
+                        let items = bar_dbusmenu::convert_guarded(&node.children, &|p| menu_icon(p.icon_name.as_deref(), p.icon_data.as_deref()))?;
+                        (parent != 0 || !items.is_empty()).then_some(items)
                     }
-                    let Some(node) = bar_dbusmenu::get_layout(&conn, &service, &menu, parent).await else { return };
-                    let Some(items) = bar_dbusmenu::convert_guarded(&node.children, &|p| menu_icon(p.icon_name.as_deref(), p.icon_data.as_deref())) else { return };
-                    if parent == 0 && items.is_empty() {
-                        return;
+                    .await;
+                    if let Some(items) = items {
+                        send(Event::MenuUpdate { service: service.clone(), menu: menu.clone(), parent, items });
                     }
-                    send(Event::MenuUpdate { service, menu, parent, items });
+                    if !ask {
+                        send(Event::MenuRefreshDone { service, menu });
+                    }
                 },
                 "tray-menu-refresh",
             )

@@ -166,14 +166,18 @@ impl MenuStack {
 
     /// Replaces the children of item `parent` (0 replaces the root, as dbusmenu's root id does)
     /// and keeps the highlighted rows that still exist, found again by id.
-    pub(crate) fn replace_children(&mut self, parent: i32, children: Vec<MenuItem>) {
+    pub(crate) fn replace_children(&mut self, parent: i32, children: Vec<MenuItem>) -> bool {
         let path: Vec<Option<i32>> = (0..self.levels.len())
             .map(|d| self.highlight_at(d).and_then(|h| self.items_at(d).get(h)).map(|i| i.id))
             .collect();
+        let before = self.root.clone();
         if parent == 0 {
             self.root = children;
         } else if !replace_in(&mut self.root, parent, children) {
-            return;
+            return false;
+        }
+        if self.root == before {
+            return false;
         }
         let mut levels = Vec::new();
         let mut items: &[MenuItem] = &self.root;
@@ -186,6 +190,7 @@ impl MenuStack {
             }
         }
         self.levels = levels;
+        true
     }
 
     pub(crate) fn items_at(&self, depth: usize) -> &[MenuItem] {
@@ -667,8 +672,9 @@ impl crate::state::RubixState {
                 crate::bar_tray::MenuResult::Update { service, menu, parent, items } => {
                     let source = MenuSource::Tray { service, menu };
                     if let Some(open) = self.bar_runtime.popup.menu.as_mut().filter(|m| m.source == source) {
-                        open.stack.replace_children(parent, items);
-                        self.nudge_render();
+                        if open.stack.replace_children(parent, items) {
+                            self.nudge_render();
+                        }
                     }
                 }
             }

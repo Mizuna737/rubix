@@ -2835,6 +2835,14 @@ pub(crate) fn output_power_status(udev: &Rc<RefCell<UdevData>>) -> Vec<(String, 
 /// The timer closure captures its own `udev` clone and reaches `&mut RubixState`
 /// directly through the loop's shared calloop data, exactly like every other source.
 fn schedule_render(udev: &Rc<RefCell<UdevData>>, node: DrmNode, crtc: crtc::Handle, delay: Duration) {
+    // At most one immediate render per output: every nudge used to add a timer, and each render
+    // reschedules itself while animating, so bursts of input (menu hover) multiplied into parallel
+    // render loops that drained slowly afterwards. Delayed renders are left alone (the bar's wake
+    // bookkeeping counts on them firing).
+    let key = (node, crtc);
+    if delay.is_zero() && !PENDING_IMMEDIATE.with_borrow_mut(|p| p.insert(key)) {
+        return;
+    }
     let loop_handle = udev.borrow().loop_handle.clone();
     let udev = udev.clone();
     let timer = if delay.is_zero() {
@@ -2842,12 +2850,24 @@ fn schedule_render(udev: &Rc<RefCell<UdevData>>, node: DrmNode, crtc: crtc::Hand
     } else {
         Timer::from_duration(delay)
     };
+    let immediate = delay.is_zero();
     if let Err(e) = loop_handle.insert_source(timer, move |_, _, data| {
+        if immediate {
+            PENDING_IMMEDIATE.with_borrow_mut(|p| p.remove(&key));
+        }
         render(&udev, data, node, crtc);
         TimeoutAction::Drop
     }) {
+        if immediate {
+            PENDING_IMMEDIATE.with_borrow_mut(|p| p.remove(&key));
+        }
         tracing::warn!("failed to schedule render for {crtc:?}: {e}");
     }
+}
+
+thread_local! {
+    /// Outputs with an immediate render armed; see `schedule_render`.
+    static PENDING_IMMEDIATE: RefCell<std::collections::HashSet<(DrmNode, crtc::Handle)>> = RefCell::new(std::collections::HashSet::new());
 }
 
 /// Why the primary plane refused the fullscreen buffer, as far as its format
