@@ -665,6 +665,7 @@ fn update_map(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs, f
                         cells: &cells,
                         minimap: cfg,
                         cfg: &inp.cfg.map,
+                        menu: &inp.module_configs.menus.minimap,
                         colors: &colors,
                         palette: &inp.palette,
                         text: inp.text,

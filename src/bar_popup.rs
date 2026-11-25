@@ -553,8 +553,8 @@ pub(crate) struct PopupLayer {
     /// A chord arrived while the menu was open; the menu closes and the grabs go once the keyboard filter returns.
     pub grabs_stale: bool,
     pub map: Option<crate::bar_map::MapState>,
-    /// The window the map committed to, focused once the grabs are released.
-    pub map_commit: Option<(u32, crate::state::PointerWarp)>,
+    /// The window or group the map committed to, focused once the grabs are released.
+    pub map_commit: Option<(crate::bar_map::CommitTarget, crate::state::PointerWarp)>,
 }
 
 /// Where a point falls relative to the open menu.
@@ -659,7 +659,7 @@ impl crate::state::RubixState {
     }
 
     /// Runs the entry's command for its current state, then re-checks the state shortly after.
-    fn activate_user_entry(&mut self, entry: Option<&crate::config::BarMenuEntry>) {
+    pub(crate) fn activate_user_entry(&mut self, entry: Option<&crate::config::BarMenuEntry>) {
         let Some(entry) = entry else { return };
         let home = std::env::var("HOME").unwrap_or_default();
         if let Some(command) = entry.command() {
@@ -837,10 +837,15 @@ impl crate::state::RubixState {
     /// A key press while the menu is open. True when the menu closed.
     pub(crate) fn menu_key(&mut self, key: NavKey) -> bool {
         if self.map_is_open() {
-            return self.map_key(key);
+            return self.map_key(crate::bar_map::MapKey::Nav(key));
         }
         let outcome = self.bar_runtime.popup.menu.as_mut().map_or(MenuOutcome::Close, |m| m.stack.key(key));
         self.menu_apply(outcome)
+    }
+
+    /// A printable key while the menu is open. True when the menu closed.
+    pub(crate) fn menu_char(&mut self, c: char) -> bool {
+        self.map_is_open() && self.map_key(crate::bar_map::MapKey::Char(c))
     }
 
     /// The pointer grab was taken away from under the menu.

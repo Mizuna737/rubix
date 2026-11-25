@@ -514,6 +514,7 @@ const BAR_MAP_SCHEMA: &[(&str, Schema)] = &[
     ("max_columns", Schema::Leaf),
     ("row_height", Schema::Leaf),
     ("icon_size", Schema::Leaf),
+    ("keys", Schema::Leaf),
 ];
 
 const BAR_SCHEMA: &[(&str, Schema)] = &[

@@ -10,15 +10,11 @@ fn data(cols: Vec<ColData>, fullscreen: Vec<u32>) -> MapData {
 }
 
 fn cfg() -> BarMapConfig {
-    BarMapConfig { width: Some(1000.0), height: Some(500.0), max_columns: None, row_height: 26.0, icon_size: 18.0 }
+    BarMapConfig { width: Some(1000.0), height: Some(500.0), max_columns: None, row_height: 26.0, icon_size: 18.0, keys: BarMapKeys::Arrows }
 }
 
 fn params<'a>(d: &'a MapData, c: &'a BarMapConfig, side: EdgeSide, anchor: LocalRect) -> LayoutParams<'a> {
-    LayoutParams { data: d, selected: None, anchor, side, out: (1920.0, 1080.0), cfg: c }
-}
-
-fn go(d: &MapData, strip: Dir, from: u32, key: NavKey) -> u32 {
-    navigate(d, strip, Some(from), key).unwrap()
+    LayoutParams { data: d, selected: None, group: None, anchor, side, out: (1920.0, 1080.0), cfg: c }
 }
 
 #[test]
@@ -160,48 +156,6 @@ fn truncation_fits_the_width_with_an_ellipsis() {
 }
 
 #[test]
-fn up_and_down_walk_windows_then_groups_and_wrap_within_the_column() {
-    let d = data(vec![col(1, 0, &[&[1, 2], &[], &[3]])], vec![]);
-    assert_eq!(go(&d, Dir::Down, 1, NavKey::Down), 2);
-    assert_eq!(go(&d, Dir::Down, 2, NavKey::Down), 3, "skips the empty group");
-    assert_eq!(go(&d, Dir::Down, 3, NavKey::Down), 1, "wraps to the first window of the column");
-    assert_eq!(go(&d, Dir::Down, 1, NavKey::Up), 3, "wraps to the last window of the column");
-    assert_eq!(go(&d, Dir::Down, 3, NavKey::Up), 2);
-}
-
-#[test]
-fn left_and_right_change_columns_without_wrapping() {
-    let d = data(vec![col(1, 0, &[&[1]]), col(2, 0, &[&[2]]), col(3, 0, &[&[3]])], vec![]);
-    assert_eq!(go(&d, Dir::Down, 1, NavKey::Right), 2);
-    assert_eq!(go(&d, Dir::Down, 2, NavKey::Right), 3);
-    assert_eq!(go(&d, Dir::Down, 3, NavKey::Right), 3);
-    assert_eq!(go(&d, Dir::Down, 1, NavKey::Left), 1);
-}
-
-#[test]
-fn moving_sideways_keeps_the_visual_row_and_skips_empty_columns() {
-    let d = data(vec![col(1, 1, &[&[1], &[2], &[3]]), col(2, 0, &[&[]]), col(3, 2, &[&[4], &[5], &[6]])], vec![]);
-    assert_eq!(go(&d, Dir::Down, 1, NavKey::Right), 5, "one row above the active one, as in column 1");
-    assert_eq!(go(&d, Dir::Down, 2, NavKey::Right), 6, "the active row stays the active row");
-}
-
-#[test]
-fn the_strip_is_entered_from_its_edge_and_left_the_opposite_way() {
-    let d = data(vec![col(1, 0, &[&[1], &[2]]), col(2, 0, &[&[3]])], vec![10, 11]);
-    assert_eq!(go(&d, Dir::Down, 2, NavKey::Down), 10, "bottom of the column enters a strip below");
-    assert_eq!(go(&d, Dir::Down, 1, NavKey::Down), 2);
-    assert_eq!(go(&d, Dir::Down, 3, NavKey::Down), 11);
-    assert_eq!(go(&d, Dir::Down, 10, NavKey::Right), 11);
-    assert_eq!(go(&d, Dir::Down, 11, NavKey::Right), 10, "entries wrap");
-    assert_eq!(go(&d, Dir::Down, 11, NavKey::Down), 11);
-    assert_eq!(go(&d, Dir::Down, 11, NavKey::Up), 3, "back into the column of the same index");
-    assert_eq!(go(&d, Dir::Up, 1, NavKey::Up), 10, "a bottom-edge minimap puts the strip above");
-    assert_eq!(go(&d, Dir::Right, 3, NavKey::Right), 11, "a left-edge minimap puts it to the right");
-    assert_eq!(go(&d, Dir::Right, 10, NavKey::Down), 11);
-    assert_eq!(go(&d, Dir::Right, 10, NavKey::Left), 1);
-}
-
-#[test]
 fn the_selection_starts_on_the_focused_window_else_the_first() {
     let mut d = data(vec![col(1, 0, &[&[1], &[2]])], vec![9]);
     assert_eq!(default_selection(&d), Some(1));
@@ -211,8 +165,6 @@ fn the_selection_starts_on_the_focused_window_else_the_first() {
     assert_eq!(default_selection(&d), Some(9));
     d.focused = Some(99);
     assert_eq!(default_selection(&d), Some(1));
-    assert_eq!(navigate(&d, Dir::Down, None, NavKey::Down), Some(1));
-    assert_eq!(navigate(&data(vec![], vec![]), Dir::Down, None, NavKey::Down), None);
 }
 
 #[test]
@@ -244,4 +196,103 @@ fn panels_take_the_slot_aspect_ratio() {
     let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
     let r = l.panels[0].rect;
     assert!((r.w / r.h - 800.0 / 600.0).abs() < 0.01);
+}
+
+fn target(id: u32, x: f32, y: f32, w: f32, h: f32) -> NavTarget {
+    NavTarget { sel: MapSelection::Window(id), rect: LocalRect::new(x, y, w, h) }
+}
+
+fn pick(t: &[NavTarget], from: u32, dir: Dir) -> Option<u32> {
+    match pick_direction(t, MapSelection::Window(from), dir) {
+        Some(MapSelection::Window(id)) => Some(id),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_move_within_a_group_goes_to_the_neighbouring_rect() {
+    let t = [target(1, 0.0, 0.0, 100.0, 100.0), target(2, 100.0, 0.0, 100.0, 50.0), target(3, 100.0, 50.0, 100.0, 50.0)];
+    assert_eq!(pick(&t, 1, Dir::Right), Some(2), "equal distance along, the smaller offset across wins");
+    assert_eq!(pick(&t, 2, Dir::Down), Some(3));
+    assert_eq!(pick(&t, 3, Dir::Left), Some(1));
+}
+
+#[test]
+fn a_move_crosses_into_the_next_group_and_column() {
+    let t = [
+        target(1, 0.0, 0.0, 100.0, 60.0),
+        target(2, 0.0, 80.0, 100.0, 60.0),
+        target(3, 120.0, 0.0, 100.0, 60.0),
+    ];
+    assert_eq!(pick(&t, 1, Dir::Down), Some(2));
+    assert_eq!(pick(&t, 2, Dir::Up), Some(1));
+    assert_eq!(pick(&t, 1, Dir::Right), Some(3));
+    assert_eq!(pick(&t, 2, Dir::Right), Some(3), "the next column, even a row above");
+}
+
+#[test]
+fn nothing_in_the_direction_stays_put() {
+    let t = [target(1, 0.0, 0.0, 100.0, 60.0), target(2, 120.0, 0.0, 100.0, 60.0)];
+    assert_eq!(pick(&t, 2, Dir::Right), None);
+    assert_eq!(pick(&t, 1, Dir::Left), None);
+    assert_eq!(pick(&t, 1, Dir::Up), None, "same row: a center level with the current one is not above it");
+    assert_eq!(pick(&t, 9, Dir::Right), None, "a selection that is not drawn");
+}
+
+#[test]
+fn a_tie_goes_to_the_lowest_id() {
+    let t = [target(5, 0.0, 100.0, 100.0, 60.0), target(8, 200.0, 0.0, 100.0, 60.0), target(3, 200.0, 200.0, 100.0, 60.0)];
+    assert_eq!(pick(&t, 5, Dir::Right), Some(3));
+}
+
+#[test]
+fn the_side_panel_joins_the_search() {
+    let mut t = vec![target(1, 0.0, 0.0, 100.0, 60.0)];
+    t.push(NavTarget { sel: MapSelection::Item(0), rect: LocalRect::new(120.0, 0.0, 80.0, 20.0) });
+    t.push(NavTarget { sel: MapSelection::Item(2), rect: LocalRect::new(120.0, 40.0, 80.0, 20.0) });
+    assert_eq!(pick_direction(&t, MapSelection::Window(1), Dir::Right), Some(MapSelection::Item(0)));
+    assert_eq!(pick_direction(&t, MapSelection::Item(0), Dir::Down), Some(MapSelection::Item(2)));
+    assert_eq!(pick_direction(&t, MapSelection::Item(2), Dir::Down), None);
+    assert_eq!(pick_direction(&t, MapSelection::Item(2), Dir::Left), Some(MapSelection::Window(1)));
+}
+
+#[test]
+fn the_arrows_scheme_reserves_printable_keys_for_search() {
+    let k = |key| map_command(BarMapKeys::Arrows, false, key);
+    assert_eq!(k(MapKey::Nav(NavKey::Left)), MapCommand::Move(Dir::Left));
+    assert_eq!(k(MapKey::Nav(NavKey::Enter)), MapCommand::Commit);
+    assert_eq!(k(MapKey::Nav(NavKey::Escape)), MapCommand::Close);
+    assert_eq!(k(MapKey::Char('h')), MapCommand::SearchChar('h'));
+    assert_eq!(k(MapKey::Char('/')), MapCommand::SearchChar('/'));
+}
+
+#[test]
+fn the_vim_scheme_moves_on_hjkl_and_searches_after_a_slash() {
+    let k = |searching, key| map_command(BarMapKeys::Vim, searching, key);
+    assert_eq!(k(false, MapKey::Char('h')), MapCommand::Move(Dir::Left));
+    assert_eq!(k(false, MapKey::Char('j')), MapCommand::Move(Dir::Down));
+    assert_eq!(k(false, MapKey::Char('k')), MapCommand::Move(Dir::Up));
+    assert_eq!(k(false, MapKey::Char('l')), MapCommand::Move(Dir::Right));
+    assert_eq!(k(false, MapKey::Nav(NavKey::Down)), MapCommand::Move(Dir::Down), "arrows still work");
+    assert_eq!(k(false, MapKey::Char('/')), MapCommand::StartSearch);
+    assert_eq!(k(false, MapKey::Char('x')), MapCommand::None);
+    assert_eq!(k(false, MapKey::Nav(NavKey::Escape)), MapCommand::Close);
+    assert_eq!(k(true, MapKey::Char('h')), MapCommand::SearchChar('h'), "hjkl type letters while searching");
+    assert_eq!(k(true, MapKey::Nav(NavKey::Escape)), MapCommand::EndSearch);
+    assert_eq!(k(true, MapKey::Nav(NavKey::Enter)), MapCommand::EndSearch);
+}
+
+#[test]
+fn an_empty_group_is_a_target_and_reports_its_group() {
+    let t = [
+        NavTarget { sel: MapSelection::Window(1), rect: LocalRect::new(0.0, 0.0, 100.0, 60.0) },
+        NavTarget { sel: MapSelection::Group(0, 1), rect: LocalRect::new(0.0, 80.0, 100.0, 60.0) },
+    ];
+    assert_eq!(pick_direction(&t, MapSelection::Window(1), Dir::Down), Some(MapSelection::Group(0, 1)));
+    assert_eq!(pick_direction(&t, MapSelection::Group(0, 1), Dir::Up), Some(MapSelection::Window(1)));
+    let d = data(vec![col(1, 0, &[&[1, 2], &[]])], vec![9]);
+    assert_eq!(MapSelection::Window(2).group(&d), Some((0, 0)));
+    assert_eq!(MapSelection::Group(0, 1).group(&d), Some((0, 1)));
+    assert_eq!(MapSelection::Window(9).group(&d), None, "fullscreen windows are outside the grid");
+    assert_eq!(MapSelection::Item(0).group(&d), None);
 }

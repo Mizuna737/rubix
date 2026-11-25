@@ -204,6 +204,11 @@ replaces rofi's Alt+Tab and launcher.
   - open windows rank first, then apps
   - matching windows stay lit in the map and the rest dim
   - Enter focuses the window or launches the app
+- **Launching into the highlighted group:** when a launch is committed from
+  the map, the highlighted group (a window's group or an empty group) is made
+  active first, then the app is spawned, so the new window opens where the
+  user was pointing rather than in the previously active group. Explicit
+  window placement rules still apply on top.
 - **Possible extras:** close a window from the map; pick a window up and drop it
   on another cell to move it.
 - **Prerequisites:** icon-theme lookup (built for the tray in phase 6), and

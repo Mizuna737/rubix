@@ -115,7 +115,7 @@ impl KeyboardGrab<RubixState> for MenuKeyboardGrab {
         handle: &mut KeyboardInnerHandle<'_, RubixState>,
         keycode: Keycode,
         state: KeyState,
-        _modifiers: Option<smithay::input::keyboard::ModifiersState>,
+        modifiers: Option<smithay::input::keyboard::ModifiersState>,
         serial: Serial,
         time: u32,
     ) {
@@ -126,16 +126,27 @@ impl KeyboardGrab<RubixState> for MenuKeyboardGrab {
         if state != KeyState::Pressed {
             return;
         }
-        let key = match handle.keysym_handle(keycode).modified_sym().raw() {
-            KEY_Up => NavKey::Up,
-            KEY_Down => NavKey::Down,
-            KEY_Left => NavKey::Left,
-            KEY_Right => NavKey::Right,
-            KEY_Return | KEY_KP_Enter => NavKey::Enter,
-            KEY_Escape => NavKey::Escape,
-            _ => return,
+        let sym = handle.keysym_handle(keycode).modified_sym();
+        let nav = match sym.raw() {
+            KEY_Up => Some(NavKey::Up),
+            KEY_Down => Some(NavKey::Down),
+            KEY_Left => Some(NavKey::Left),
+            KEY_Right => Some(NavKey::Right),
+            KEY_Return | KEY_KP_Enter => Some(NavKey::Enter),
+            KEY_Escape => Some(NavKey::Escape),
+            _ => None,
         };
-        if data.menu_key(key) {
+        let closed = match nav {
+            Some(key) => data.menu_key(key),
+            None => {
+                let plain = modifiers.is_none_or(|m| !m.ctrl && !m.alt && !m.logo);
+                match sym.key_char().filter(|c| plain && !c.is_control()) {
+                    Some(c) => data.menu_char(c),
+                    None => return,
+                }
+            }
+        };
+        if closed {
             if let Some(pointer) = data.seat.get_pointer() {
                 pointer.unset_grab(data, serial, time);
             }

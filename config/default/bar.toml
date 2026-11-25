@@ -134,7 +134,9 @@ edge_padding = 10
 # Every built-in module (clock, cpu, memory, volume, minimap, network) takes
 # [[bar.<module>.menu]] entries, shown in its right-click menu after the
 # module's own items (with a separator between). A module with no menu of its
-# own opens just these. Entry keys:
+# own opens just these. The minimap's right click opens the map instead, and
+# its entries appear beside the map as a side panel (picking an item closes
+# the map; a toggle, an item with a status, keeps it open and updates its mark). Entry keys:
 #   label      Text of the item. Required, except for separators.
 #   exec       Command to run (sh -c, leading ~ expanded, detached).
 #   status     Command whose exit code 0 means "on". Turns the item into a
@@ -248,13 +250,14 @@ offscreen_opacity = 0.5
 reverse_scroll = false
 
 [bar.map]
-# The map view: a left click on the minimap's empty area or frame (a click on a
+# The map view: a right click on the minimap (a left click on a
 # cell still focuses it), or the ToggleMap keybind, opens a larger copy of the
 # minimap that grows out of it, away from the edge it sits on. Each group panel
 # lists its windows as icon and title with the focused one highlighted;
 # fullscreen windows, which live outside the grid, sit in a labeled strip on the
-# far side. Arrow keys move the selection (Left/Right between columns, Up/Down
-# through windows and groups), Enter or a click focuses it, and Escape, the
+# far side. Arrow keys move the selection to the nearest window, empty group,
+# fullscreen entry or side-panel item in that direction (no wrap), Enter or a
+# click focuses it (an empty group is focused as a group), and Escape, the
 # keybind again or a click outside closes the map. Any key can be repeated
 # under [bar.output."<name>".map] to size the map per output.
 #
@@ -267,6 +270,10 @@ reverse_scroll = false
 # Height of one window row, and the icon's edge inside it.
 row_height = 26
 icon_size = 18
+# Key scheme. "Arrows": arrow keys move, printable keys are reserved for
+# search. "Vim": h/j/k/l also move and "/" starts search (Escape or Enter
+# leaves it).
+keys = "Arrows"
 
 [bar.volume]
 # Wheel over the module changes the volume by step percent, up to max_volume.

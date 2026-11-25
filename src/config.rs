@@ -566,6 +566,17 @@ pub struct BarMapConfig {
     pub max_columns: Option<usize>,
     pub row_height: f32,
     pub icon_size: f32,
+    pub keys: BarMapKeys,
+}
+
+/// The map's key scheme.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BarMapKeys {
+    /// Arrow keys move; printable keys belong to search.
+    #[default]
+    Arrows,
+    /// Arrow keys and h/j/k/l move; `/` starts search.
+    Vim,
 }
 
 impl BarOutputConfig {
@@ -1345,6 +1356,7 @@ struct RawBarMap {
     max_columns: Option<usize>,
     row_height: Option<f32>,
     icon_size: Option<f32>,
+    keys: Option<String>,
 }
 
 impl RawBarMap {
@@ -1355,6 +1367,7 @@ impl RawBarMap {
             max_columns: over.max_columns.or(self.max_columns),
             row_height: over.row_height.or(self.row_height),
             icon_size: over.icon_size.or(self.icon_size),
+            keys: over.keys.clone().or_else(|| self.keys.clone()),
         }
     }
 }
@@ -2844,6 +2857,14 @@ fn resolve_bar_map(raw: Option<&RawBarMap>) -> BarMapConfig {
         max_columns: raw.max_columns.filter(|n| *n >= 1),
         row_height: length(raw.row_height).unwrap_or(26.0),
         icon_size: length(raw.icon_size).unwrap_or(18.0),
+        keys: match raw.keys.as_deref() {
+            None | Some("Arrows") => BarMapKeys::Arrows,
+            Some("Vim") => BarMapKeys::Vim,
+            Some(other) => {
+                note_config_problem(format!("bar.map.keys {other:?} is not \"Arrows\" or \"Vim\"; using \"Arrows\""));
+                BarMapKeys::Arrows
+            }
+        },
     }
 }
 

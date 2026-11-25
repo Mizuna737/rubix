@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use crate::bar_geometry::EdgeSide;
 use crate::bar_minimap::{layout_cells, palette_color, strip_length, ColumnSnap, Metrics, Snapshot, FRAME_PAD};
 use crate::bar_modules::TextMetrics;
-use crate::bar_popup::{clamp_into, place_beside, MenuOutside, NavKey, PopupColors, MARGIN};
+use crate::bar_popup::{clamp_into, place_beside, MenuItem, MenuItemKind, MenuOutside, NavKey, PopupColors, MARGIN};
+use crate::bar_status::with_user_items;
 use crate::bar_scene::{AnimHint, BarScene, FontStyle, ItemKind, LocalRect, Rgba};
-use crate::config::{BarMapConfig, BarMinimapConfig};
+use crate::config::{BarMapConfig, BarMapKeys, BarMenuEntry, BarMinimapConfig};
 use crate::state::{PointerWarp, RubixState};
 
 const PANEL_W: f32 = 260.0;
@@ -47,6 +48,15 @@ const K_BG: u64 = K_MISC;
 const K_FRAME: u64 = K_MISC + 8;
 const K_STRIP: u64 = K_MISC + 16;
 const K_STRIP_LABEL: u64 = K_MISC + 24;
+const K_GROUP_SEL: u64 = K_MISC + 32;
+const K_SIDE: u64 = K_MISC + (1 << 40);
+
+const SIDE_GAP: f32 = 4.0;
+const SIDE_PAD: f32 = 6.0;
+const SIDE_PAD_X: f32 = 8.0;
+const SIDE_MARK_W: f32 = 16.0;
+const SIDE_ROW_PAD_Y: f32 = 4.0;
+const SIDE_SEP_H: f32 = 7.0;
 
 // ---- data ----
 
@@ -192,24 +202,6 @@ fn locate(data: &MapData, id: u32) -> Option<Loc> {
     data.fullscreen.iter().position(|&x| x == id).map(Loc::Full)
 }
 
-fn id_at(data: &MapData, loc: Loc) -> Option<u32> {
-    match loc {
-        Loc::Tile { c, g, w } => data.cols.get(c)?.groups.get(g)?.get(w).copied(),
-        Loc::Full(i) => data.fullscreen.get(i).copied(),
-    }
-}
-
-/// The non-empty group of `col` nearest row `desired`; the earlier one on a tie.
-fn nearest_filled(col: &ColData, desired: i32) -> Option<usize> {
-    (0..col.groups.len())
-        .filter(|&g| !col.groups[g].is_empty())
-        .min_by_key(|&g| ((g as i32 - desired).abs(), g))
-}
-
-fn col_filled(col: &ColData) -> bool {
-    col.groups.iter().any(|g| !g.is_empty())
-}
-
 /// Where the selection starts when it names nothing: the focused window, else the first one.
 pub(crate) fn default_selection(data: &MapData) -> Option<u32> {
     data.focused
@@ -218,103 +210,131 @@ pub(crate) fn default_selection(data: &MapData) -> Option<u32> {
         .or_else(|| data.fullscreen.first().copied())
 }
 
-fn back_to_grid(data: &MapData, from_index: usize) -> Option<Loc> {
-    let n = data.cols.len();
-    let want = from_index.min(n.saturating_sub(1));
-    let c = (0..n).filter(|&c| col_filled(&data.cols[c])).min_by_key(|&c| ((c as i64 - want as i64).abs(), c))?;
-    let col = &data.cols[c];
-    let g = nearest_filled(col, col.active as i32)?;
-    Some(Loc::Tile { c, g, w: 0 })
+/// Whether a menu entry can be picked: not a separator, and it runs something.
+pub(crate) fn entry_selectable(e: &BarMenuEntry) -> bool {
+    !e.separator && (e.exec.is_some() || e.exec_off.is_some())
 }
 
-/// The window the selection moves to for `key`, or `cur` when it cannot move. Left/Right
-/// step between columns (no wrap); Up/Down walk a column's windows then its groups, wrapping
-/// within the column. A key toward the strip, pressed at the grid's end in that direction,
-/// enters the strip; the opposite key leaves it.
-pub(crate) fn navigate(data: &MapData, strip: Dir, cur: Option<u32>, key: NavKey) -> Option<u32> {
-    let dir = match key {
-        NavKey::Up => Dir::Up,
-        NavKey::Down => Dir::Down,
-        NavKey::Left => Dir::Left,
-        NavKey::Right => Dir::Right,
-        NavKey::Enter | NavKey::Escape => return cur,
-    };
-    let Some(loc) = cur.and_then(|id| locate(data, id)) else { return default_selection(data) };
-    let next = match loc {
-        Loc::Tile { c, g, w } => navigate_tile(data, strip, dir, c, g, w),
-        Loc::Full(i) => navigate_strip(data, strip, dir, i),
-    };
-    next.and_then(|l| id_at(data, l)).or(cur)
+/// What the selection rests on: a window rect of the map, an empty group, or a side-panel entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MapSelection {
+    Window(u32),
+    /// An empty group: (index into `MapData::cols`, row).
+    Group(usize, usize),
+    Item(usize),
 }
 
-fn navigate_tile(data: &MapData, strip: Dir, dir: Dir, c: usize, g: usize, w: usize) -> Option<Loc> {
-    let col = &data.cols[c];
-    let enter_strip = || (strip == dir && !data.fullscreen.is_empty()).then(|| Loc::Full(c.min(data.fullscreen.len() - 1)));
-    match dir {
-        Dir::Up | Dir::Down => {
-            let down = dir == Dir::Down;
-            let len = col.groups[g].len();
-            if down && w + 1 < len {
-                return Some(Loc::Tile { c, g, w: w + 1 });
-            }
-            if !down && w > 0 {
-                return Some(Loc::Tile { c, g, w: w - 1 });
-            }
-            let n = col.groups.len();
-            let filled = |k: &usize| !col.groups[*k].is_empty();
-            let next = if down { (g + 1..n).find(filled) } else { (0..g).rev().find(filled) };
-            let k = match next {
-                Some(k) => k,
-                None => {
-                    if let Some(l) = enter_strip() {
-                        return Some(l);
-                    }
-                    if down { (0..n).find(filled) } else { (0..n).rev().find(filled) }?
-                }
-            };
-            let last = col.groups[k].len() - 1;
-            Some(Loc::Tile { c, g: k, w: if down { 0 } else { last } })
-        }
-        Dir::Left | Dir::Right => {
-            let right = dir == Dir::Right;
-            let target = if right {
-                (c + 1..data.cols.len()).find(|&k| col_filled(&data.cols[k]))
-            } else {
-                (0..c).rev().find(|&k| col_filled(&data.cols[k]))
-            };
-            match target {
-                Some(c2) => {
-                    let to = &data.cols[c2];
-                    let desired = to.active as i32 + (g as i32 - col.active as i32);
-                    let k = nearest_filled(to, desired)?;
-                    Some(Loc::Tile { c: c2, g: k, w: w.min(to.groups[k].len() - 1) })
-                }
-                None => enter_strip(),
-            }
+impl MapSelection {
+    /// The group the selection sits in, as (column, row), for a window or an empty group.
+    pub(crate) fn group(self, data: &MapData) -> Option<(usize, usize)> {
+        match self {
+            MapSelection::Window(id) => match locate(data, id)? {
+                Loc::Tile { c, g, .. } => Some((c, g)),
+                Loc::Full(_) => None,
+            },
+            MapSelection::Group(c, r) => Some((c, r)),
+            MapSelection::Item(_) => None,
         }
     }
 }
 
-fn navigate_strip(data: &MapData, strip: Dir, dir: Dir, i: usize) -> Option<Loc> {
-    let n = data.fullscreen.len();
-    let along_strip = match strip {
-        Dir::Up | Dir::Down => matches!(dir, Dir::Left | Dir::Right),
-        Dir::Left | Dir::Right => matches!(dir, Dir::Up | Dir::Down),
-    };
-    if along_strip {
-        let forward = matches!(dir, Dir::Right | Dir::Down);
-        return Some(Loc::Full(if forward { (i + 1) % n } else { (i + n - 1) % n }));
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NavTarget {
+    pub sel: MapSelection,
+    pub rect: LocalRect,
+}
+
+/// Everything the selection can move to, at the rects the map draws: window rects and empty
+/// group panels (as far as the grid shows them), the fullscreen strip's entries, the side panel's selectable rows.
+pub(crate) fn nav_targets(layout: &MapLayout) -> Vec<NavTarget> {
+    let mut out = Vec::new();
+    for panel in &layout.panels {
+        if !panel.filled {
+            if let Some(rect) = panel.rect.clamped_to(&layout.grid) {
+                out.push(NavTarget { sel: MapSelection::Group(panel.col, panel.row), rect });
+            }
+        }
+        for row in &panel.rows {
+            if let Some(rect) = row.rect.clamped_to(&layout.grid) {
+                out.push(NavTarget { sel: MapSelection::Window(row.id), rect });
+            }
+        }
     }
-    let leaves = match strip {
-        Dir::Down => Dir::Up,
-        Dir::Up => Dir::Down,
-        Dir::Right => Dir::Left,
-        Dir::Left => Dir::Right,
-    };
-    if dir == leaves {
-        back_to_grid(data, i)
-    } else {
-        None
+    for row in layout.strip.iter().flat_map(|s| &s.rows) {
+        out.push(NavTarget { sel: MapSelection::Window(row.id), rect: row.rect });
+    }
+    if let Some(sp) = &layout.side_panel {
+        for (i, row) in sp.rows.iter().enumerate().filter(|(_, r)| r.selectable) {
+            out.push(NavTarget { sel: MapSelection::Item(i), rect: row.rect });
+        }
+    }
+    out
+}
+
+/// The target nearest `cur` in `dir`: its center must lie strictly in the direction's
+/// half-plane and no further across than along (a diagonal never beats a straight neighbour); the least distance along the direction wins, then the least offset across it,
+/// then the lowest id. `None` when nothing lies that way (no wrap).
+pub(crate) fn pick_direction(targets: &[NavTarget], cur: MapSelection, dir: Dir) -> Option<MapSelection> {
+    let center = |r: &LocalRect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let (cx, cy) = center(&targets.iter().find(|t| t.sel == cur)?.rect);
+    let q = |v: f32| (v * 100.0).round() as i64;
+    targets
+        .iter()
+        .filter(|t| t.sel != cur)
+        .filter_map(|t| {
+            let (x, y) = center(&t.rect);
+            let (dx, dy) = (x - cx, y - cy);
+            let (along, across) = match dir {
+                Dir::Right => (dx, dy.abs()),
+                Dir::Left => (-dx, dy.abs()),
+                Dir::Down => (dy, dx.abs()),
+                Dir::Up => (-dy, dx.abs()),
+            };
+            (q(along) > 0 && q(along) >= q(across)).then_some((q(along), q(across), t.sel))
+        })
+        .min()
+        .map(|(_, _, sel)| sel)
+}
+
+/// A raw key as the grab delivers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MapKey {
+    Nav(NavKey),
+    Char(char),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MapCommand {
+    Move(Dir),
+    Commit,
+    Close,
+    StartSearch,
+    EndSearch,
+    SearchChar(char),
+    None,
+}
+
+/// What a key means under a key scheme, given whether search mode is active.
+pub(crate) fn map_command(keys: BarMapKeys, searching: bool, key: MapKey) -> MapCommand {
+    match key {
+        MapKey::Nav(NavKey::Up) => MapCommand::Move(Dir::Up),
+        MapKey::Nav(NavKey::Down) => MapCommand::Move(Dir::Down),
+        MapKey::Nav(NavKey::Left) => MapCommand::Move(Dir::Left),
+        MapKey::Nav(NavKey::Right) => MapCommand::Move(Dir::Right),
+        MapKey::Nav(NavKey::Enter) => if searching { MapCommand::EndSearch } else { MapCommand::Commit },
+        MapKey::Nav(NavKey::Escape) => if searching { MapCommand::EndSearch } else { MapCommand::Close },
+        MapKey::Char(c) => match keys {
+            BarMapKeys::Arrows => MapCommand::SearchChar(c),
+            BarMapKeys::Vim if searching => MapCommand::SearchChar(c),
+            BarMapKeys::Vim => match c {
+                'h' => MapCommand::Move(Dir::Left),
+                'j' => MapCommand::Move(Dir::Down),
+                'k' => MapCommand::Move(Dir::Up),
+                'l' => MapCommand::Move(Dir::Right),
+                '/' => MapCommand::StartSearch,
+                _ => MapCommand::None,
+            },
+        },
     }
 }
 
@@ -332,6 +352,9 @@ pub(crate) struct PanelLayout {
     pub key: u64,
     pub rect: LocalRect,
     pub filled: bool,
+    /// Where the group sits in `MapData::cols`.
+    pub col: usize,
+    pub row: usize,
     pub fade: f32,
     pub rows: Vec<RowLayout>,
 }
@@ -354,11 +377,33 @@ pub(crate) struct MapLayout {
     pub strip: Option<StripLayout>,
     /// Columns cut off before the first and after the last shown one.
     pub clipped: (bool, bool),
+    /// The minimap's menu items, beside the map.
+    pub side_panel: Option<SidePanel>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SideRow {
+    pub rect: LocalRect,
+    pub selectable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SidePanel {
+    pub rect: LocalRect,
+    /// Which way from the map the panel sits (Left or Right).
+    pub dir: Dir,
+    pub items: Vec<MenuItem>,
+    /// One per item, same order.
+    pub rows: Vec<SideRow>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum MapHit {
     Row(u32),
+    /// An empty group's panel: (column, row).
+    Group(usize, usize),
+    /// A selectable row of the side panel: index into the minimap's menu entries.
+    Item(usize),
     Inside,
     Outside,
 }
@@ -366,6 +411,9 @@ pub(crate) enum MapHit {
 impl MapLayout {
     pub(crate) fn hit(&self, x: f32, y: f32) -> MapHit {
         let inside = |r: &LocalRect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        if let Some(sp) = self.side_panel.as_ref().filter(|sp| inside(&sp.rect)) {
+            return sp.rows.iter().position(|r| r.selectable && inside(&r.rect)).map_or(MapHit::Inside, MapHit::Item);
+        }
         if !inside(&self.rect) {
             return MapHit::Outside;
         }
@@ -374,6 +422,11 @@ impl MapLayout {
                 if row.rect.clamped_to(&self.grid).is_some_and(|r| inside(&r)) {
                     return MapHit::Row(row.id);
                 }
+            }
+        }
+        for panel in self.panels.iter().filter(|p| !p.filled) {
+            if panel.rect.clamped_to(&self.grid).is_some_and(|r| inside(&r)) {
+                return MapHit::Group(panel.col, panel.row);
             }
         }
         if let Some(row) = self.strip.iter().flat_map(|s| &s.rows).find(|r| inside(&r.rect)) {
@@ -386,6 +439,8 @@ impl MapLayout {
 pub(crate) struct LayoutParams<'a> {
     pub data: &'a MapData,
     pub selected: Option<u32>,
+    /// A selected empty group, which then anchors the column window instead of `selected`.
+    pub group: Option<(usize, usize)>,
     pub anchor: LocalRect,
     pub side: EdgeSide,
     pub out: (f32, f32),
@@ -455,10 +510,47 @@ pub(crate) fn layout_map(p: &LayoutParams) -> MapLayout {
         }
     };
 
-    let mut layout = MapLayout { rect, grid, scale: 1.0, panels: Vec::new(), frame: None, strip: None, clipped: (false, false) };
+    let mut layout = MapLayout { rect, grid, scale: 1.0, panels: Vec::new(), frame: None, strip: None, clipped: (false, false), side_panel: None };
     layout_grid(p, &mut layout, sel);
     layout.strip = strip_rect.map(|r| layout_strip(p, r, dir, sel));
     layout
+}
+
+/// Which side of the screen the panel goes on: away from the center, right when equal.
+fn side_dir(map: LocalRect, out_w: f32) -> Dir {
+    if map.x + map.w / 2.0 < out_w / 2.0 { Dir::Left } else { Dir::Right }
+}
+
+/// The user's menu items as a narrow list attached to the map, kept on the output.
+pub(crate) fn layout_side_panel(
+    map: LocalRect,
+    user: &[BarMenuEntry],
+    out: (f32, f32),
+    measure: &dyn Fn(&str) -> (f32, f32),
+) -> Option<SidePanel> {
+    if user.is_empty() {
+        return None;
+    }
+    let items = with_user_items(Vec::new(), user);
+    let row_h = measure("Ag").1 + 2.0 * SIDE_ROW_PAD_Y;
+    let text_w = items.iter().map(|i| measure(&i.label).0).fold(0.0_f32, f32::max);
+    let w = text_w + 2.0 * SIDE_PAD_X + SIDE_MARK_W;
+    let heights: Vec<f32> = items.iter().map(|i| if i.kind == MenuItemKind::Separator { SIDE_SEP_H } else { row_h }).collect();
+    let h = heights.iter().sum::<f32>() + 2.0 * SIDE_PAD;
+    let dir = side_dir(map, out.0);
+    let x = if dir == Dir::Right { map.x + map.w + SIDE_GAP } else { map.x - SIDE_GAP - w };
+    let (x, y) = clamp_into(x, map.y, w, h, out);
+    let mut row_y = y + SIDE_PAD;
+    let rows = items
+        .iter()
+        .zip(&heights)
+        .map(|(item, &rh)| {
+            let rect = LocalRect::new(x, row_y, w, rh);
+            row_y += rh;
+            SideRow { rect, selectable: item.enabled && item.kind != MenuItemKind::Separator }
+        })
+        .collect();
+    Some(SidePanel { rect: LocalRect::new(x, y, w, h), dir, items, rows })
 }
 
 fn layout_grid(p: &LayoutParams, layout: &mut MapLayout, sel: Option<Loc>) {
@@ -474,10 +566,10 @@ fn layout_grid(p: &LayoutParams, layout: &mut MapLayout, sel: Option<Loc>) {
     let scale = fit_scale.clamp(MIN_SCALE, 1.0);
     let panel_w = PANEL_W * scale;
     let cols_fit = (((avail_w + PANEL_GAP) / (panel_w + PANEL_GAP)).floor() as usize).clamp(1, cap);
-    let sel_cell = match sel {
+    let sel_cell = p.group.filter(|&(c, r)| data.cols.get(c).is_some_and(|col| r < col.groups.len())).or(match sel {
         Some(Loc::Tile { c, g, .. }) => Some((c, g)),
         _ => None,
-    };
+    });
     let anchor_col = sel_cell.map_or(data.focus_col, |(c, _)| c).min(n - 1);
     let range = col_window(n, cols_fit, anchor_col);
 
@@ -527,7 +619,7 @@ fn layout_grid(p: &LayoutParams, layout: &mut MapLayout, sel: Option<Loc>) {
             .iter()
             .map(|&id| RowLayout { id, rect: scale_into_panel(rect, slot, data.rects.get(&id).copied().unwrap_or([0.0, 0.0, slot.0, slot.1])) })
             .collect();
-        layout.panels.push(PanelLayout { key: cell.key, rect, filled: !group.is_empty(), fade, rows });
+        layout.panels.push(PanelLayout { key: cell.key, rect, filled: !group.is_empty(), col: col_idx, row, fade, rows });
     }
 
     if !snap.band.is_empty() {
@@ -639,6 +731,10 @@ pub(crate) struct SceneParams<'a> {
     pub data: &'a MapData,
     pub windows: &'a HashMap<u32, WindowInfo>,
     pub selected: Option<u32>,
+    /// The highlighted side-panel entry; the window highlight is off while it is set.
+    pub panel_sel: Option<usize>,
+    /// The highlighted empty group (column, row); the window highlight is off while it is set.
+    pub group_sel: Option<(usize, usize)>,
     pub anchor: LocalRect,
     /// The minimap's cells, output-local, keyed like `PanelLayout::key`.
     pub cells: &'a [(u64, LocalRect)],
@@ -668,9 +764,9 @@ fn panel_kind(panel: &PanelLayout, colors: &PopupColors) -> ItemKind {
     }
 }
 
-fn background(scene: &mut BarScene, rect: LocalRect, colors: &PopupColors, hint: AnimHint) {
-    scene.push_hinted(K_BG, rect, ItemKind::Shape { radii: [MAP_RADIUS; 4], color: colors.surface, nits: None }, hint);
-    scene.push_hinted(K_BG + 1, rect, ItemKind::Outline { radii: [MAP_RADIUS; 4], color: colors.border, width: 1.0, nits: None }, hint);
+fn background(scene: &mut BarScene, key: u64, rect: LocalRect, colors: &PopupColors, hint: AnimHint) {
+    scene.push_hinted(key, rect, ItemKind::Shape { radii: [MAP_RADIUS; 4], color: colors.surface, nits: None }, hint);
+    scene.push_hinted(key + 1, rect, ItemKind::Outline { radii: [MAP_RADIUS; 4], color: colors.border, width: 1.0, nits: None }, hint);
 }
 
 pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
@@ -684,7 +780,7 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
             AnimHint::default()
         }
     };
-    background(&mut scene, layout.rect, colors, grow(p.anchor));
+    background(&mut scene, K_BG, layout.rect, colors, grow(p.anchor));
 
     let mut grid = BarScene::default();
     for panel in &layout.panels {
@@ -694,6 +790,14 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
             AnimHint::default()
         };
         grid.push_hinted(K_PANEL | panel.key, panel.rect, panel_kind(panel, colors), hint);
+    }
+    if let Some(panel) = layout.panels.iter().find(|pn| !pn.filled && p.group_sel == Some((pn.col, pn.row))) {
+        grid.push_hinted(
+            K_GROUP_SEL,
+            panel.rect,
+            ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: alpha(colors.accent, 0.35 * panel.fade), nits: None },
+            AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() },
+        );
     }
     if let Some(frame) = layout.frame {
         grid.push(K_FRAME, frame, ItemKind::Outline { radii: [FRAME_PAD + 1.0; 4], color: colors.text, width: 1.0, nits: p.minimap.band_nits });
@@ -728,7 +832,48 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
         s.clip_to(&strip.rect);
         scene.items.extend(s.items);
     }
+    if let Some(sp) = &layout.side_panel {
+        side_panel_scene(&mut scene, sp, p, grow(p.anchor));
+    }
     scene
+}
+
+fn side_panel_scene(scene: &mut BarScene, sp: &SidePanel, p: &SceneParams, hint: AnimHint) {
+    let colors = p.colors;
+    background(scene, K_SIDE, sp.rect, colors, hint);
+    let line_h = p.text.measure("Ag", &colors.font).1;
+    if let Some(r) = p.panel_sel.and_then(|i| sp.rows.get(i)).map(|r| r.rect) {
+        scene.push_hinted(
+            K_SIDE + 2,
+            LocalRect::new(r.x + 3.0, r.y, r.w - 6.0, r.h),
+            ItemKind::Shape { radii: [ROW_RADIUS; 4], color: alpha(colors.accent, 0.35), nits: None },
+            AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() },
+        );
+    }
+    for (i, (item, row)) in sp.items.iter().zip(&sp.rows).enumerate() {
+        let (key, r) = (K_SIDE + 16 + i as u64 * 4, row.rect);
+        if item.kind == MenuItemKind::Separator {
+            scene.push(
+                key,
+                LocalRect::new(r.x + SIDE_PAD_X, r.y + r.h / 2.0, r.w - 2.0 * SIDE_PAD_X, 1.0),
+                ItemKind::Shape { radii: [0.0; 4], color: alpha(colors.border, 0.6), nits: None },
+            );
+            continue;
+        }
+        let color = if item.enabled { colors.text } else { colors.muted };
+        let y = r.y + (r.h - line_h) / 2.0;
+        if item.kind == (MenuItemKind::Check { checked: true }) {
+            let mark = "\u{2713}";
+            let (mw, mh) = p.text.measure(mark, &colors.font);
+            scene.push(key + 1, LocalRect::new(r.x + SIDE_PAD_X, y, mw, mh), ItemKind::Text { text: mark.to_owned(), font: colors.font.clone(), color });
+        }
+        let (lw, lh) = p.text.measure(&item.label, &colors.font);
+        scene.push(
+            key,
+            LocalRect::new(r.x + SIDE_PAD_X + SIDE_MARK_W, y, lw, lh),
+            ItemKind::Text { text: item.label.clone(), font: colors.font.clone(), color },
+        );
+    }
 }
 
 fn window_row(scene: &mut BarScene, p: &SceneParams, row: &RowLayout, fade: f32, scale: f32, tile: bool) {
@@ -814,7 +959,10 @@ fn tip_body(info: Option<&WindowInfo>) -> String {
 pub(crate) fn closing_scene(last: &MapLayout, anchor: LocalRect, cells: &[(u64, LocalRect)], colors: &PopupColors) -> BarScene {
     let gone = AnimHint { to_alpha: Some(0.0), ..AnimHint::default() };
     let mut scene = BarScene::default();
-    background(&mut scene, anchor, colors, gone);
+    background(&mut scene, K_BG, anchor, colors, gone);
+    if last.side_panel.is_some() {
+        background(&mut scene, K_SIDE, anchor, colors, gone);
+    }
     for panel in &last.panels {
         scene.push_hinted(K_PANEL | panel.key, cell_rect(cells, panel.key, anchor), panel_kind(panel, colors), gone);
     }
@@ -840,6 +988,36 @@ pub(crate) struct MapState {
     pub hover: Option<(u32, Instant)>,
     /// From the last step: the hovered window's full title, set only when the rect cuts it.
     pub tip: Option<(LocalRect, String)>,
+    /// The minimap's menu entries, shown in the side panel; synced from the config each step.
+    pub user: Vec<BarMenuEntry>,
+    /// The highlighted side-panel entry. While set, the keyboard navigates the panel.
+    pub panel_sel: Option<usize>,
+    /// The selected empty group (column, row); the selection is this, `panel_sel` or `selected`, in that order.
+    pub group_sel: Option<(usize, usize)>,
+    /// From the config, refreshed each step.
+    pub keys: BarMapKeys,
+    /// Search mode (8b): printable keys go to `search_input`.
+    pub searching: bool,
+    /// The status probes have been started for this opening.
+    pub probed: bool,
+}
+
+impl MapState {
+    pub(crate) fn selection(&self) -> Option<MapSelection> {
+        self.panel_sel
+            .map(MapSelection::Item)
+            .or(self.group_sel.map(|(c, r)| MapSelection::Group(c, r)))
+            .or(self.selected.map(MapSelection::Window))
+    }
+
+    fn select(&mut self, sel: MapSelection) {
+        (self.panel_sel, self.group_sel) = (None, None);
+        match sel {
+            MapSelection::Window(id) => self.selected = Some(id),
+            MapSelection::Group(c, r) => self.group_sel = Some((c, r)),
+            MapSelection::Item(i) => self.panel_sel = Some(i),
+        }
+    }
 }
 
 pub(crate) struct StepInputs<'a> {
@@ -849,6 +1027,7 @@ pub(crate) struct StepInputs<'a> {
     pub cells: &'a [(u64, LocalRect)],
     pub minimap: &'a BarMinimapConfig,
     pub cfg: &'a BarMapConfig,
+    pub menu: &'a [BarMenuEntry],
     pub colors: &'a PopupColors,
     pub palette: &'a crate::bar_modules::BarPalette,
     pub text: &'a dyn TextMetrics,
@@ -872,19 +1051,37 @@ pub(crate) fn step_map(map: &mut MapState, s: &StepInputs) -> Option<BarScene> {
     if map.selected.is_none_or(|id| locate(&map.data, id).is_none()) {
         map.selected = default_selection(&map.data);
     }
-    let layout = layout_map(&LayoutParams {
+    map.keys = s.cfg.keys;
+    if map.user.as_slice() != s.menu {
+        map.user = s.menu.to_vec();
+    }
+    if !map.probed {
+        map.probed = true;
+        map.user.iter().for_each(BarMenuEntry::probe);
+    }
+    if map.group_sel.is_some_and(|(c, r)| map.data.cols.get(c).and_then(|col| col.groups.get(r)).is_none_or(|g| !g.is_empty())) {
+        map.group_sel = None;
+    }
+    if map.panel_sel.is_some_and(|i| !map.user.get(i).is_some_and(entry_selectable)) {
+        map.panel_sel = None;
+    }
+    let mut layout = layout_map(&LayoutParams {
         data: &map.data,
         selected: map.selected,
+        group: map.group_sel,
         anchor: s.anchor,
         side: s.side,
         out: s.out,
         cfg: s.cfg,
     });
+    layout.side_panel = layout_side_panel(layout.rect, &map.user, s.out, &|t| s.text.measure(t, &s.colors.font));
     let scene = map_scene(&SceneParams {
         layout: &layout,
         data: &map.data,
         windows: &s.inputs.windows,
-        selected: map.selected,
+        selected: if map.panel_sel.is_some() || map.group_sel.is_some() { None } else { map.selected },
+        panel_sel: map.panel_sel,
+        group_sel: map.group_sel,
         anchor: s.anchor,
         cells: s.cells,
         colors: s.colors,
@@ -903,6 +1100,14 @@ pub(crate) fn step_map(map: &mut MapState, s: &StepInputs) -> Option<BarScene> {
     });
     map.layout = Some(layout);
     Some(scene)
+}
+
+/// What the map commits to once its grabs are released.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CommitTarget {
+    Window(u32),
+    /// An empty group on `output`: (column index, row).
+    Group { output: String, col: usize, row: usize },
 }
 
 // ---- compositor side ----
@@ -952,6 +1157,12 @@ impl RubixState {
             data: MapData::default(),
             hover: None,
             tip: None,
+            user: Vec::new(),
+            panel_sel: None,
+            group_sel: None,
+            keys: BarMapKeys::default(),
+            searching: false,
+            probed: false,
         });
         let serial = SERIAL_COUNTER.next_serial();
         let location = Point::from((origin.0 + (anchor.x + anchor.w / 2.0) as f64, origin.1 + (anchor.y + anchor.h / 2.0) as f64));
@@ -1000,6 +1211,16 @@ impl RubixState {
             map.selected = Some(id);
             redraw = true;
         }
+        let (group_sel, panel_sel) = match hit {
+            MapHit::Row(_) => (None, None),
+            MapHit::Group(c, r) => (Some((c, r)), None),
+            MapHit::Item(i) => (None, Some(i)),
+            _ => (map.group_sel, map.panel_sel),
+        };
+        if (group_sel, panel_sel) != (map.group_sel, map.panel_sel) {
+            (map.group_sel, map.panel_sel) = (group_sel, panel_sel);
+            redraw = true;
+        }
         if redraw {
             self.nudge_render();
         }
@@ -1028,54 +1249,115 @@ impl RubixState {
                 true
             }
             MapHit::Row(id) if button == BTN_LEFT => {
-                self.bar_runtime.popup.map_commit = Some((id, PointerWarp::Follow));
+                self.bar_runtime.popup.map_commit = Some((CommitTarget::Window(id), PointerWarp::Follow));
                 self.map_begin_close();
                 true
             }
+            MapHit::Group(col, row) if button == BTN_LEFT => {
+                let output = self.bar_runtime.popup.map.as_ref().map(|m| m.output.clone()).unwrap_or_default();
+                self.bar_runtime.popup.map_commit = Some((CommitTarget::Group { output, col, row }, PointerWarp::Stay));
+                self.map_begin_close();
+                true
+            }
+            MapHit::Item(i) if button == BTN_LEFT => self.map_activate_item(i),
             _ => false,
         }
     }
 
-    /// A key while the map is open. True when the map closed.
-    pub(crate) fn map_key(&mut self, key: NavKey) -> bool {
-        if let Some(map) = self.bar_runtime.popup.map.as_mut() {
-            map.hover = None;
+    /// Runs side-panel entry `i`. A toggle (an entry with a status) keeps the map open and
+    /// its check follows the re-probe; any other entry closes the map. True when it closed.
+    fn map_activate_item(&mut self, i: usize) -> bool {
+        let Some(entry) = self.bar_runtime.popup.map.as_ref().and_then(|m| m.user.get(i)).cloned() else { return false };
+        self.activate_user_entry(Some(&entry));
+        if entry.is_stateful() {
+            self.nudge_render();
+            return false;
         }
-        match key {
-            NavKey::Escape => {
+        self.map_begin_close();
+        true
+    }
+
+    /// A key while the map is open. True when the map closed.
+    pub(crate) fn map_key(&mut self, key: MapKey) -> bool {
+        let Some(map) = self.bar_runtime.popup.map.as_mut() else { return false };
+        map.hover = None;
+        match map_command(map.keys, map.searching, key) {
+            MapCommand::Close => {
                 self.map_begin_close();
                 true
             }
-            NavKey::Enter => {
-                let selected = self.bar_runtime.popup.map.as_ref().and_then(|m| m.selected);
-                if let Some(id) = selected {
-                    self.bar_runtime.popup.map_commit = Some((id, PointerWarp::Follow));
+            MapCommand::Commit => {
+                let sel = map.selection();
+                match sel {
+                    Some(MapSelection::Item(i)) => return self.map_activate_item(i),
+                    Some(MapSelection::Window(id)) => {
+                        self.bar_runtime.popup.map_commit = Some((CommitTarget::Window(id), PointerWarp::Follow));
+                    }
+                    Some(MapSelection::Group(..)) => {
+                        if let Some((col, row)) = sel.and_then(|s| s.group(&map.data)) {
+                            let output = map.output.clone();
+                            self.bar_runtime.popup.map_commit = Some((CommitTarget::Group { output, col, row }, PointerWarp::Stay));
+                        }
+                    }
+                    None => {}
                 }
                 self.map_begin_close();
                 true
             }
-            _ => {
-                if let Some(map) = self.bar_runtime.popup.map.as_mut() {
-                    let next = navigate(&map.data, strip_dir(map.side), map.selected, key);
-                    if next != map.selected {
-                        map.selected = next;
-                        self.nudge_render();
-                    }
+            MapCommand::Move(dir) => {
+                let cur = map.selection();
+                let next = match (cur, map.layout.as_ref()) {
+                    (Some(cur), Some(layout)) => pick_direction(&nav_targets(layout), cur, dir),
+                    (None, _) => default_selection(&map.data).map(MapSelection::Window),
+                    _ => None,
+                };
+                if let Some(next) = next.filter(|n| Some(*n) != cur) {
+                    map.select(next);
+                    self.nudge_render();
                 }
                 false
             }
+            MapCommand::StartSearch => {
+                map.searching = true;
+                false
+            }
+            MapCommand::EndSearch => {
+                map.searching = false;
+                false
+            }
+            MapCommand::SearchChar(c) => {
+                self.search_input(c);
+                false
+            }
+            MapCommand::None => false,
         }
     }
+
+    /// Search typing lands here; the search itself arrives with 8b.
+    fn search_input(&mut self, _c: char) {}
 
     /// Focus the window the map committed to. Runs once the grabs are released: the keyboard
     /// grab holds the keyboard lock while it handles a key, and a warp is skipped under a grab.
     pub(crate) fn run_map_commit(&mut self) {
-        let Some((id, warp)) = self.bar_runtime.popup.map_commit.take() else { return };
-        if !self.windows.contains_key(&id) {
-            return;
+        let Some((target, warp)) = self.bar_runtime.popup.map_commit.take() else { return };
+        match target {
+            CommitTarget::Window(id) => {
+                if !self.windows.contains_key(&id) {
+                    return;
+                }
+                self.focus_by_id(id);
+                self.warp_pointer_to_focused_window(warp);
+            }
+            CommitTarget::Group { output, col, row } => {
+                let monitor = self
+                    .space
+                    .outputs()
+                    .find(|o| o.name() == output)
+                    .and_then(|o| o.user_data().get::<crate::state::MonitorId>().map(|m| m.0));
+                let Some(monitor) = monitor else { return };
+                self.focus_group_at(monitor, col, row);
+            }
         }
-        self.focus_by_id(id);
-        self.warp_pointer_to_focused_window(warp);
         self.ipc_dirty = true;
     }
 }
