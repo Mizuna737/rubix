@@ -377,7 +377,7 @@ const LAYOUT_SCHEMA: &[(&str, Schema)] =
 const ANIMATION_SCHEMA: &[(&str, Schema)] = &[("duration_ms", Schema::Leaf)];
 const INPUT_SCHEMA: &[(&str, Schema)] =
     &[("focus_follows_mouse", Schema::Leaf), ("mouse_follows_focus", Schema::Leaf)];
-const DIAGNOSTICS_SCHEMA: &[(&str, Schema)] = &[("config_errors", Schema::Leaf)];
+const DIAGNOSTICS_SCHEMA: &[(&str, Schema)] = &[("config_errors", Schema::Leaf), ("watchdog_secs", Schema::Leaf)];
 const THEME_SCHEMA: &[(&str, Schema)] = &[
     ("enable", Schema::Leaf),
     ("output_path", Schema::Leaf),

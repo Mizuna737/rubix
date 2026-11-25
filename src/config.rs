@@ -106,9 +106,19 @@ impl ConfigErrorSink {
 }
 
 /// Resolved `[diagnostics]` section.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct DiagnosticsConfig {
     pub config_errors: ConfigErrorSink,
+    /// Seconds the main loop may go without dispatching before the watchdog aborts; 0 = off.
+    pub watchdog_secs: u64,
+}
+
+const DEFAULT_WATCHDOG_SECS: u64 = 10;
+
+impl Default for DiagnosticsConfig {
+    fn default() -> Self {
+        Self { config_errors: ConfigErrorSink::default(), watchdog_secs: DEFAULT_WATCHDOG_SECS }
+    }
 }
 
 impl DiagnosticsConfig {
@@ -121,10 +131,22 @@ impl DiagnosticsConfig {
 }
 
 // Optional section: a config omitting `[diagnostics]` parses fine and gets `Osd`.
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct RawDiagnostics {
     #[serde(default)]
     config_errors: ConfigErrorSink,
+    #[serde(default = "default_watchdog_secs")]
+    watchdog_secs: u64,
+}
+
+fn default_watchdog_secs() -> u64 {
+    DEFAULT_WATCHDOG_SECS
+}
+
+impl Default for RawDiagnostics {
+    fn default() -> Self {
+        Self { config_errors: ConfigErrorSink::default(), watchdog_secs: DEFAULT_WATCHDOG_SECS }
+    }
 }
 
 /// Runtime configuration, resolved from `config.toml` (or the built-in default).
@@ -1584,7 +1606,7 @@ impl Config {
         let sdr_white_nits = raw.sdr_white_nits.clamp(80.0, 300.0);
         Config {
             visible_columns: raw.layout.visible_columns,
-            diagnostics: DiagnosticsConfig { config_errors: raw.diagnostics.config_errors },
+            diagnostics: DiagnosticsConfig { config_errors: raw.diagnostics.config_errors, watchdog_secs: raw.diagnostics.watchdog_secs },
             outer_gap: raw.layout.outer_gap,
             inner_gap: raw.layout.inner_gap,
             keybinds,

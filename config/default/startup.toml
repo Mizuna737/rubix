@@ -45,6 +45,10 @@ startup = [
 # connected yet.
 config_errors = "Osd"
 
+# Seconds the main loop may go silent before the compositor aborts itself, which frees
+# the display and returns you to the TTY instead of a frozen machine. 0 turns it off.
+watchdog_secs = 10
+
 [idle]
 # Master switch. Optional section: omitting [idle] entirely takes these
 # defaults (a fresh install blanks its screen out of the box).

@@ -75,6 +75,8 @@ uniform vec4 rubix_radii;
 uniform float rubix_soft;
 uniform float rubix_stroke;
 uniform float rubix_taper;
+uniform vec4 rubix_line;
+uniform float rubix_line_w;
 
 void main() {
     vec2 p = v_coords * size;
@@ -88,7 +90,12 @@ void main() {
     vec2 q = abs(q0) - half_size + r;
     float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     float fade = 1.0;
-    if (rubix_taper > 0.0) {
+    if (rubix_line_w > 0.0) {
+        vec2 a0 = rubix_line.xy;
+        vec2 ab = rubix_line.zw - a0;
+        float t = clamp(dot(p - a0, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
+        d = length(p - (a0 + ab * t)) - rubix_line_w * 0.5;
+    } else if (rubix_taper > 0.0) {
         bool horizontal = half_size.x >= half_size.y;
         float along = horizontal ? q0.x : q0.y;
         float across = horizontal ? q0.y : q0.x;
@@ -121,6 +128,8 @@ struct ShapeInputs {
     soft: f32,
     stroke: f32,
     taper: f32,
+    line: (f32, f32, f32, f32),
+    line_w: f32,
 }
 
 thread_local! {
@@ -206,6 +215,8 @@ fn shape_program(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
                         UniformName::new("rubix_soft", UniformType::_1f),
                         UniformName::new("rubix_stroke", UniformType::_1f),
                         UniformName::new("rubix_taper", UniformType::_1f),
+                        UniformName::new("rubix_line", UniformType::_4f),
+                        UniformName::new("rubix_line_w", UniformType::_1f),
                     ],
                 ) {
                     Ok(program) => Some(program),
@@ -223,13 +234,25 @@ fn shape_program(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
 /// The element's area is the rect grown to whole pixels (plus the glow's reach);
 /// the exact rect goes to the shader so a tween moves smoothly between pixels.
 fn shape_inputs(visual: &Visual, color: Color32F, scale: f64) -> Option<ShapeInputs> {
+    let mut line = ((0.0, 0.0), (0.0, 0.0), 0.0);
     let (radii, soft, stroke, taper) = match &visual.kind {
         ItemKind::Shape { radii, .. } => (*radii, 0.0, 0.0, 0.0),
         ItemKind::Glow { radii, softness, taper, .. } => (*radii, softness.max(0.0), 0.0, *taper),
         ItemKind::Outline { radii, width, .. } => (*radii, 0.0, width.max(0.0), 0.0),
+        ItemKind::Line { from, to, width, .. } => {
+            let finite = [from.0, from.1, to.0, to.1, *width].iter().all(|v| v.is_finite());
+            if !finite || *width <= 0.0 {
+                return None;
+            }
+            line = (*from, *to, *width);
+            ([0.0; 4], 0.0, 0.0, 0.0)
+        }
         _ => return None,
     };
     let r = visual.rect;
+    if ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let alpha = visual.alpha.clamp(0.0, 1.0);
     if r.w <= 0.0 || r.h <= 0.0 || alpha <= 0.0 || color.a() <= 0.0 {
         return None;
@@ -248,6 +271,8 @@ fn shape_inputs(visual: &Visual, color: Color32F, scale: f64) -> Option<ShapeInp
         soft: soft * s,
         stroke: stroke * s,
         taper,
+        line: ((r.x + line.0 .0 - x0 as f32) * s, (r.y + line.0 .1 - y0 as f32) * s, (r.x + line.1 .0 - x0 as f32) * s, (r.y + line.1 .1 - y0 as f32) * s),
+        line_w: line.2 * s,
     })
 }
 
@@ -326,7 +351,8 @@ where
             match &v.kind {
                 ItemKind::Shape { color, nits, .. }
                 | ItemKind::Glow { color, nits, .. }
-                | ItemKind::Outline { color, nits, .. } => {
+                | ItemKind::Outline { color, nits, .. }
+                | ItemKind::Line { color, nits, .. } => {
                     let Some(program) = program.as_ref() else { continue };
                     let dest = rgba_to_color(*color, *nits, hdr, bar_white_nits);
                     let Some(inputs) = shape_inputs(v, dest, scale) else { continue };
@@ -350,6 +376,8 @@ where
                                 Uniform::new("rubix_soft", inputs.soft),
                                 Uniform::new("rubix_stroke", inputs.stroke),
                                 Uniform::new("rubix_taper", inputs.taper),
+                                Uniform::new("rubix_line", inputs.line),
+                                Uniform::new("rubix_line_w", inputs.line_w),
                             ],
                             Kind::Unspecified,
                         );

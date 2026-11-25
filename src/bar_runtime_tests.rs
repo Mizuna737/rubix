@@ -67,6 +67,7 @@ fn inputs<'a>(
         bounds: None,
         lines: None,
         map: None,
+        windows: Box::leak(Box::new(HashMap::new())),
     }
 }
 

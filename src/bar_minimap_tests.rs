@@ -84,3 +84,23 @@ fn strip_length_covers_the_cells_and_the_frame_margin() {
     assert_eq!(strip_length(1, &m), 8.0 + 4.0);
     assert_eq!(strip_length(3, &m), 24.0 + 4.0 + 4.0);
 }
+
+#[test]
+fn group_tooltip_lists_titles_and_caps_at_eight() {
+    let lines: Vec<String> = (0..10).map(|i| format!("w{i}")).collect();
+    let tip = group_tooltip(0, 1, &lines);
+    assert!(tip.starts_with("Column 1, row 2: 10 windows\nw0\n"));
+    assert!(tip.contains("\nw7\n"));
+    assert!(!tip.contains("w8"));
+    assert!(tip.ends_with("\u{2026}and 2 more"));
+    assert_eq!(group_tooltip(0, 0, &lines[..1]), "Column 1, row 1: 1 window\nw0");
+}
+
+#[test]
+fn window_line_names_title_then_app_id() {
+    let id = |a: Option<&str>, t: Option<&str>| (a.map(str::to_owned), t.map(str::to_owned));
+    assert_eq!(window_line(Some(&id(Some("kitty"), Some("vim")))), "vim (kitty)");
+    assert_eq!(window_line(Some(&id(Some("kitty"), None))), "kitty");
+    assert_eq!(window_line(Some(&id(None, None))), "Untitled");
+    assert_eq!(window_line(None), "Untitled");
+}

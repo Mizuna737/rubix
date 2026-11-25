@@ -53,6 +53,17 @@ const K_GROUP_SEL: u64 = K_MISC + 32;
 const K_SIDE: u64 = K_MISC + (1 << 40);
 const K_SEARCH: u64 = K_MISC + (2 << 40);
 
+const K_MARK: u64 = K_MISC + (3 << 40);
+const K_DRAG: u64 = K_MISC + (4 << 40);
+/// What a marked (cut or close) window shrinks to.
+const MARK_SCALE: f32 = 0.7;
+const CLOSE_BTN: f32 = 16.0;
+const CLOSE_COLOR: Rgba = [0.90, 0.28, 0.28, 1.0];
+/// Pointer travel before a press on a window becomes a drag.
+const DRAG_SLOP: f64 = 6.0;
+/// How long the "can't duplicate" notice stays up.
+pub(crate) const NOTICE_FOR: Duration = Duration::from_millis(1800);
+
 const SIDE_GAP: f32 = 4.0;
 const SIDE_PAD: f32 = 6.0;
 const SIDE_PAD_X: f32 = 8.0;
@@ -316,13 +327,15 @@ pub(crate) enum MapKey {
     Nav(NavKey),
     Char(char),
     Backspace,
-    /// A printable key held with Ctrl alone (only `is_ctrl_search_char` ones reach the map).
+    /// A printable key held with Ctrl alone (only `is_ctrl_map_char` ones reach the map).
     Ctrl(char),
+    Delete,
 }
 
-/// The Ctrl chords the search answers to: j/n next result, k/p previous, u clear.
-pub(crate) fn is_ctrl_search_char(c: char) -> bool {
-    matches!(c, 'j' | 'k' | 'n' | 'p' | 'u')
+/// The Ctrl chords the map answers to: the search's j/n next result, k/p previous, u clear,
+/// and the edit chords x cut, c copy, v paste, z undo.
+pub(crate) fn is_ctrl_map_char(c: char) -> bool {
+    matches!(c, 'j' | 'k' | 'n' | 'p' | 'u' | 'x' | 'c' | 'v' | 'z')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,6 +353,11 @@ pub(crate) enum MapCommand {
     /// Move the result selection by this many rows.
     ResultMove(i32),
     SearchChar(char),
+    MarkClose,
+    MarkCut,
+    MarkCopy,
+    Paste,
+    Undo,
     None,
 }
 
@@ -369,7 +387,15 @@ pub(crate) fn map_command(keys: BarMapKeys, searching: bool, has_query: bool, ke
             'k' | 'p' => MapCommand::ResultMove(-1),
             _ => MapCommand::None,
         },
+        MapKey::Ctrl(c) if !vim => match c {
+            'x' => MapCommand::MarkCut,
+            'c' => MapCommand::MarkCopy,
+            'v' => MapCommand::Paste,
+            'z' => MapCommand::Undo,
+            _ => MapCommand::None,
+        },
         MapKey::Ctrl(_) => MapCommand::None,
+        MapKey::Delete => if !vim && !searching { MapCommand::MarkClose } else { MapCommand::None },
         MapKey::Char(c) => match keys {
             BarMapKeys::Arrows => MapCommand::SearchChar(c),
             BarMapKeys::Vim if searching => MapCommand::SearchChar(c),
@@ -379,10 +405,157 @@ pub(crate) fn map_command(keys: BarMapKeys, searching: bool, has_query: bool, ke
                 'k' => MapCommand::Move(Dir::Up),
                 'l' => MapCommand::Move(Dir::Right),
                 '/' => MapCommand::StartSearch,
+                'd' => MapCommand::MarkClose,
+                'x' => MapCommand::MarkCut,
+                'c' => MapCommand::MarkCopy,
+                'p' => MapCommand::Paste,
+                'z' => MapCommand::Undo,
                 _ => MapCommand::None,
             },
         },
     }
+}
+
+/// One undoable step of a map session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UndoAction {
+    Close(u32),
+    Cut(u32),
+    /// A window moved out of `from` (column, row); undoing moves it back.
+    Move { id: u32, from: (usize, usize) },
+}
+
+/// What the map session has marked: windows to close when it ends, the cut and copied
+/// window, and the undo stack. Marks die with the map.
+#[derive(Debug, Default)]
+pub(crate) struct MapMarks {
+    pub close: HashSet<u32>,
+    pub cut: Option<u32>,
+    pub copied: Option<u32>,
+    undo: Vec<UndoAction>,
+}
+
+impl MapMarks {
+    pub(crate) fn mark_close(&mut self, id: u32) {
+        if self.close.insert(id) {
+            self.undo.push(UndoAction::Close(id));
+        }
+    }
+
+    /// A cut replaces a copy.
+    pub(crate) fn mark_cut(&mut self, id: u32) {
+        self.copied = None;
+        if self.cut.replace(id) != Some(id) {
+            self.undo.push(UndoAction::Cut(id));
+        }
+    }
+
+    /// A copy replaces a cut; not undoable.
+    pub(crate) fn mark_copy(&mut self, id: u32) {
+        self.cut = None;
+        self.copied = Some(id);
+    }
+
+    /// `id` was moved out of `from`: the cut is spent and the move can be undone.
+    pub(crate) fn record_move(&mut self, id: u32, from: (usize, usize)) {
+        if self.cut == Some(id) {
+            self.cut = None;
+        }
+        self.undo.push(UndoAction::Move { id, from });
+    }
+
+    /// Pops the latest step that still has an effect. A close or cut is un-marked here; a
+    /// move is returned for the caller to reverse.
+    pub(crate) fn undo(&mut self) -> Option<UndoAction> {
+        while let Some(action) = self.undo.pop() {
+            match action {
+                UndoAction::Close(id) => {
+                    if self.close.remove(&id) {
+                        return Some(action);
+                    }
+                }
+                UndoAction::Cut(id) => {
+                    if self.cut == Some(id) {
+                        self.cut = None;
+                        return Some(action);
+                    }
+                }
+                UndoAction::Move { .. } => return Some(action),
+            }
+        }
+        None
+    }
+
+    /// Forgets windows that are gone.
+    pub(crate) fn retain(&mut self, alive: impl Fn(u32) -> bool) {
+        self.close.retain(|&id| alive(id));
+        self.cut = self.cut.filter(|&id| alive(id));
+        self.copied = self.copied.filter(|&id| alive(id));
+        self.undo.retain(|a| match *a {
+            UndoAction::Close(id) | UndoAction::Cut(id) | UndoAction::Move { id, .. } => alive(id),
+        });
+    }
+}
+
+/// Queued map edits cap; a burst of keys can't grow the queue without bound.
+const MAP_EDITS_MAX: usize = 8;
+
+/// A model change the map asks for while a grab holds the input locks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MapEdit {
+    Move { id: u32, from: (usize, usize), to: (usize, usize) },
+    UndoMove { id: u32, from: (usize, usize) },
+}
+
+/// A window being dragged: the pointer in output-local pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DragState {
+    pub id: u32,
+    pub pos: (f32, f32),
+}
+
+/// The group panel under a point (column, row), whether or not it holds windows.
+pub(crate) fn drop_target(layout: &MapLayout, x: f32, y: f32) -> Option<(usize, usize)> {
+    layout
+        .panels
+        .iter()
+        .find(|p| x >= p.rect.x && x < p.rect.x + p.rect.w && y >= p.rect.y && y < p.rect.y + p.rect.h)
+        .map(|p| (p.col, p.row))
+}
+
+/// The × button in a highlighted window rect's upper-right corner; `None` when the rect is too small.
+pub(crate) fn close_button_rect(r: LocalRect) -> Option<LocalRect> {
+    let s = CLOSE_BTN.min(r.h - 4.0).min(r.w / 2.0);
+    (s >= 8.0).then(|| LocalRect::new(r.x + r.w - s - 2.0, r.y + 2.0, s, s))
+}
+
+fn shrink_about_center(r: LocalRect, k: f32) -> LocalRect {
+    LocalRect::new(r.x + r.w * (1.0 - k) / 2.0, r.y + r.h * (1.0 - k) / 2.0, r.w * k, r.h * k)
+}
+
+/// Strokes of a mark on `r`: an X through it, plus a dashed edge when `dashed`. A fixed number of
+/// strokes, built with `ItemKind::line`, which refuses non-finite or empty input, so a zero-size
+/// or NaN rect yields none.
+fn mark_strokes(r: LocalRect, dashed: bool, color: Rgba) -> Vec<(LocalRect, ItemKind)> {
+    const DASHES: usize = 6;
+    let width = (r.w.min(r.h) * 0.07).clamp(2.0, 4.0);
+    let (x0, y0, x1, y1) = (r.x + r.w * 0.18, r.y + r.h * 0.18, r.x + r.w * 0.82, r.y + r.h * 0.82);
+    let mut out: Vec<Option<(LocalRect, ItemKind)>> = vec![
+        ItemKind::line((x0, y0), (x1, y1), width, color, None),
+        ItemKind::line((x0, y1), (x1, y0), width, color, None),
+    ];
+    if dashed {
+        let (l, t, rt, b) = (r.x, r.y, r.x + r.w, r.y + r.h);
+        let edges = [((l, t), (rt, t)), ((l, b), (rt, b)), ((l, t), (l, b)), ((rt, t), (rt, b))];
+        for (from, to) in edges {
+            for i in 0..DASHES {
+                let at = |f: f32| (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+                let (s, e) = ((i as f32 + 0.2) / DASHES as f32, (i as f32 + 0.8) / DASHES as f32);
+                out.push(ItemKind::line(at(s), at(e), 1.5, color, None));
+            }
+        }
+    }
+    out.into_iter().flatten().collect()
 }
 
 /// The group a launch goes to: the one the selection sits in, else the output's active group.
@@ -812,6 +985,16 @@ pub(crate) struct SceneParams<'a> {
     /// While searching: the windows that match; everything else dims. `None` leaves the map lit.
     pub lit: Option<&'a HashSet<u32>>,
     pub search: Option<SearchView<'a>>,
+    pub marks: &'a MapMarks,
+    pub drag: Option<DragView>,
+}
+
+/// A drag in progress, for the scene: the window, the pointer, the highlighted drop group.
+#[derive(Clone, Copy)]
+pub(crate) struct DragView {
+    pub id: u32,
+    pub pos: (f32, f32),
+    pub target: Option<(usize, usize)>,
 }
 
 /// What the search panel shows.
@@ -927,6 +1110,9 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
     if let (Some(panel), Some(view)) = (&layout.search, &p.search) {
         search_scene(&mut scene, panel, view, p);
     }
+    if let Some(d) = &p.drag {
+        drag_scene(&mut scene, d, p);
+    }
     scene
 }
 
@@ -1021,7 +1207,10 @@ fn side_panel_scene(scene: &mut BarScene, sp: &SidePanel, p: &SceneParams, hint:
 fn window_row(scene: &mut BarScene, p: &SceneParams, row: &RowLayout, fade: f32, scale: f32, tile: bool) {
     let colors = p.colors;
     let base = K_WIN | ((row.id as u64) << 4);
-    let r = row.rect;
+    let closing = p.marks.close.contains(&row.id);
+    let cut = p.marks.cut == Some(row.id);
+    let r = if closing || cut { shrink_about_center(row.rect, MARK_SCALE) } else { row.rect };
+    let fade = if p.drag.is_some_and(|d| d.id == row.id) { fade * 0.5 } else { fade };
     let focused = p.data.focused == Some(row.id);
     if tile {
         scene.push(
@@ -1053,6 +1242,82 @@ fn window_row(scene: &mut BarScene, p: &SceneParams, row: &RowLayout, fade: f32,
         let color = if focused { p.focus } else { colors.text };
         scene.push(base, rect, ItemKind::Text { text: label, font, color: alpha(color, fade) });
     }
+    let mark = K_MARK + ((row.id as u64) << 8);
+    let dot = |scene: &mut BarScene, key: u64, rect: LocalRect, color: Rgba| {
+        scene.push(key, rect, ItemKind::Shape { radii: [rect.w.min(rect.h) / 2.0; 4], color, nits: None });
+    };
+    if closing || cut {
+        let color = alpha(if closing { CLOSE_COLOR } else { colors.accent }, fade);
+        for (i, (rect, kind)) in mark_strokes(r, cut, color).into_iter().enumerate() {
+            scene.push(mark + i as u64, rect, kind);
+        }
+    }
+    if p.marks.copied == Some(row.id) {
+        let b = 14.0_f32;
+        if r.w >= 2.0 * b && r.h >= 2.0 * b {
+            let badge = LocalRect::new(r.x + 3.0, r.y + 3.0, b, b);
+            dot(scene, mark + 200, badge, alpha(colors.accent, 0.9 * fade));
+            let (tw, th) = p.text.measure("+", &colors.font);
+            scene.push(
+                mark + 201,
+                LocalRect::new(badge.x + (b - tw) / 2.0, badge.y + (b - th) / 2.0, tw, th),
+                ItemKind::Text { text: "+".to_owned(), font: colors.font.clone(), color: alpha(colors.surface, fade) },
+            );
+        }
+    }
+    if p.selected == Some(row.id) && !closing {
+        if let Some(btn) = close_button_rect(row.rect) {
+            let snap = AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() };
+            scene.push_hinted(
+                mark + 210,
+                btn,
+                ItemKind::Shape { radii: [btn.w / 2.0; 4], color: alpha(CLOSE_COLOR, 0.9 * fade), nits: None },
+                snap,
+            );
+            let (tw, th) = p.text.measure("\u{d7}", &colors.font);
+            scene.push_hinted(
+                mark + 211,
+                LocalRect::new(btn.x + (btn.w - tw) / 2.0, btn.y + (btn.h - th) / 2.0, tw, th),
+                ItemKind::Text { text: "\u{d7}".to_owned(), font: colors.font.clone(), color: [1.0, 1.0, 1.0, fade] },
+                snap,
+            );
+        }
+    }
+}
+
+/// The drop-target highlight and the ghost that follows the pointer, above everything.
+fn drag_scene(scene: &mut BarScene, d: &DragView, p: &SceneParams) {
+    let colors = p.colors;
+    let snap = AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() };
+    if let Some(panel) = p.layout.panels.iter().find(|pn| Some((pn.col, pn.row)) == d.target) {
+        scene.push_hinted(
+            K_DRAG,
+            panel.rect,
+            ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: alpha(colors.accent, 0.25), nits: None },
+            snap,
+        );
+    }
+    let Some(row) = p
+        .layout
+        .panels
+        .iter()
+        .flat_map(|pn| &pn.rows)
+        .chain(p.layout.strip.iter().flat_map(|s| &s.rows))
+        .find(|r| r.id == d.id)
+    else {
+        return;
+    };
+    let (w, h) = (row.rect.w.clamp(60.0, 180.0), row.rect.h.clamp(20.0, 40.0));
+    let ghost = LocalRect::new(d.pos.0 - w / 2.0, d.pos.1 - h / 2.0, w, h);
+    scene.push_hinted(K_DRAG + 2, ghost, ItemKind::Shape { radii: [ROW_RADIUS; 4], color: alpha(colors.accent, 0.55), nits: None }, snap);
+    let label = truncate_to(&row_label(p.windows.get(&d.id)), w - 2.0 * ROW_PAD_X, &|t| p.text.measure(t, &colors.font).0);
+    let (tw, th) = p.text.measure(&label, &colors.font);
+    scene.push_hinted(
+        K_DRAG + 3,
+        LocalRect::new(ghost.x + (w - tw) / 2.0, ghost.y + (h - th) / 2.0, tw, th),
+        ItemKind::Text { text: label, font: colors.font.clone(), color: colors.text },
+        snap,
+    );
 }
 
 struct RowPlan {
@@ -1162,6 +1427,15 @@ pub(crate) struct MapState {
     pub cycle: Option<Vec<u32>>,
     /// The modifiers of the chord that started cycling: releasing all of them commits.
     pub release_mods: Option<ModMask>,
+    pub marks: MapMarks,
+    /// A left press on a window rect: the window and the global pointer position. It commits on
+    /// release unless the pointer travelled past `DRAG_SLOP`.
+    pub press: Option<(u32, (f64, f64))>,
+    pub drag: Option<DragState>,
+    /// The group panel under a drag.
+    pub drop: Option<(usize, usize)>,
+    /// A transient tooltip-style message at a rect, and when it was raised.
+    pub notice: Option<(LocalRect, String, Instant)>,
 }
 
 impl MapState {
@@ -1222,6 +1496,13 @@ pub(crate) fn step_map(map: &mut MapState, s: &StepInputs) -> Option<BarScene> {
     map.terminal = s.cfg.terminal.clone();
     map.use_history = s.cfg.history;
     update_results(map, s);
+    {
+        let data = &map.data;
+        map.marks.retain(|id| locate(data, id).is_some());
+    }
+    if map.notice.as_ref().is_some_and(|(_, _, at)| s.now >= *at + NOTICE_FOR) {
+        map.notice = None;
+    }
     if map.user.as_slice() != s.menu {
         map.user = s.menu.to_vec();
     }
@@ -1278,6 +1559,8 @@ pub(crate) fn step_map(map: &mut MapState, s: &StepInputs) -> Option<BarScene> {
         text: s.text,
         lit: map.lit.as_ref(),
         search: map.search_visible().then(|| SearchView { query: &map.query, results: &map.results, sel: map.result_sel }),
+        marks: &map.marks,
+        drag: map.drag.map(|d| DragView { id: d.id, pos: d.pos, target: map.drop }),
     });
     map.tip = map.hover.and_then(|(id, _)| {
         let (_, rect) = layout.panels.iter().flat_map(|p| &p.rows).find(|r| r.id == id).map(|r| (r.id, r.rect))?;
@@ -1468,6 +1751,11 @@ impl RubixState {
             use_history: true,
             cycle: None,
             release_mods: None,
+            marks: MapMarks::default(),
+            press: None,
+            drag: None,
+            drop: None,
+            notice: None,
         });
         let serial = SERIAL_COUNTER.next_serial();
         let location = Point::from((origin.0 + (anchor.x + anchor.w / 2.0) as f64, origin.1 + (anchor.y + anchor.h / 2.0) as f64));
@@ -1482,17 +1770,26 @@ impl RubixState {
     }
 
     /// Start folding the map back into the minimap. The grabs are the caller's to release.
+    /// Every window marked for close gets the same polite close request as the `RemoveWindow` keybind.
     pub(crate) fn map_begin_close(&mut self) {
+        let mut doomed: Vec<u32> = Vec::new();
         if let Some(map) = self.bar_runtime.popup.map.as_mut().filter(|m| m.closing.is_none()) {
             map.closing = Some(Instant::now());
+            (map.press, map.drag, map.drop) = (None, None, None);
+            doomed = map.marks.close.drain().collect();
         }
+        doomed.sort_unstable();
+        doomed.into_iter().for_each(|id| self.close_window(id));
         self.nudge_render();
     }
 
     /// Hard stop, for when the grabs were taken away from under the map.
     pub(crate) fn map_abort(&mut self) {
         // A closing map is still folding away: its grabs letting go is the expected end.
-        if self.bar_runtime.popup.map.take_if(|m| m.closing.is_none()).is_some() {
+        if let Some(map) = self.bar_runtime.popup.map.take_if(|m| m.closing.is_none()) {
+            let mut doomed: Vec<u32> = map.marks.close.into_iter().collect();
+            doomed.sort_unstable();
+            doomed.into_iter().for_each(|id| self.close_window(id));
             self.nudge_render();
         }
     }
@@ -1506,6 +1803,20 @@ impl RubixState {
     pub(crate) fn map_pointer_motion(&mut self, global: smithay::utils::Point<f64, smithay::utils::Logical>) {
         let hit = self.map_hit(global);
         let Some(map) = self.bar_runtime.popup.map.as_mut().filter(|m| m.closing.is_none()) else { return };
+        if let Some((id, (px, py))) = map.press {
+            let local = ((global.x - map.origin.0) as f32, (global.y - map.origin.1) as f32);
+            if map.drag.is_none() && (global.x - px).hypot(global.y - py) > DRAG_SLOP {
+                map.drag = Some(DragState { id, pos: local });
+                map.selected = Some(id);
+                (map.group_sel, map.panel_sel, map.hover) = (None, None, None);
+            }
+            if let Some(drag) = map.drag.as_mut() {
+                drag.pos = local;
+                map.drop = map.layout.as_ref().and_then(|l| drop_target(l, local.0, local.1));
+                self.nudge_render();
+                return;
+            }
+        }
         let over = if let MapHit::Row(id) = hit { Some(id) } else { None };
         let mut redraw = false;
         if let MapHit::Result(i) = hit {
@@ -1560,9 +1871,20 @@ impl RubixState {
                 true
             }
             MapHit::Row(id) if button == BTN_LEFT => {
-                self.bar_runtime.popup.map_commit = Some((CommitTarget::Window(id), PointerWarp::Follow));
-                self.map_begin_close();
-                true
+                let Some(map) = self.bar_runtime.popup.map.as_mut() else { return false };
+                let (x, y) = ((global.x - map.origin.0) as f32, (global.y - map.origin.1) as f32);
+                let button_rect = map
+                    .layout
+                    .as_ref()
+                    .and_then(|l| l.panels.iter().flat_map(|p| &p.rows).chain(l.strip.iter().flat_map(|s| &s.rows)).find(|r| r.id == id))
+                    .and_then(|r| close_button_rect(r.rect));
+                if button_rect.is_some_and(|b| x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) {
+                    map.marks.mark_close(id);
+                } else {
+                    map.press = Some((id, (global.x, global.y)));
+                }
+                self.nudge_render();
+                false
             }
             MapHit::Group(col, row) if button == BTN_LEFT => {
                 let output = self.bar_runtime.popup.map.as_ref().map(|m| m.output.clone()).unwrap_or_default();
@@ -1574,6 +1896,171 @@ impl RubixState {
             MapHit::Result(i) if button == BTN_LEFT => self.map_commit_result(i),
             _ => false,
         }
+    }
+
+    /// A left release: a press on a window that never became a drag commits it; a drag drops
+    /// the window on the group under the pointer. True when the map closed.
+    pub(crate) fn map_pointer_release(&mut self, global: smithay::utils::Point<f64, smithay::utils::Logical>, button: u32) -> bool {
+        if button != BTN_LEFT {
+            return false;
+        }
+        let Some(map) = self.bar_runtime.popup.map.as_mut().filter(|m| m.closing.is_none()) else { return false };
+        let Some((id, _)) = map.press.take() else { return false };
+        if map.drag.take().is_none() {
+            self.bar_runtime.popup.map_commit = Some((CommitTarget::Window(id), PointerWarp::Follow));
+            self.map_begin_close();
+            return true;
+        }
+        map.drop = None;
+        let local = ((global.x - map.origin.0) as f32, (global.y - map.origin.1) as f32);
+        let target = map.layout.as_ref().and_then(|l| drop_target(l, local.0, local.1));
+        if let Some(to) = target {
+            self.map_move_window(id, to);
+        }
+        self.nudge_render();
+        false
+    }
+
+    /// Queues moving window `id` into group `to` (column, row). The model move re-focuses and
+    /// re-lays out, which takes the keyboard and pointer locks the map's grabs are holding while
+    /// they handle an event, so `run_map_edits` performs it once the grabs have returned. A move
+    /// onto the window's own group does nothing.
+    fn map_move_window(&mut self, id: u32, to: (usize, usize)) -> bool {
+        let Some(map) = self.bar_runtime.popup.map.as_ref() else { return false };
+        let Some(from) = MapSelection::Window(id).group(&map.data) else { return false };
+        if from == to || self.bar_runtime.popup.map_edits.len() >= MAP_EDITS_MAX {
+            return false;
+        }
+        self.bar_runtime.popup.map_edits.push(MapEdit::Move { id, from, to });
+        true
+    }
+
+    /// Runs the queued map edits; called with no grab handling an event. The queue is taken first,
+    /// so an edit can never queue another one into this run.
+    pub(crate) fn run_map_edits(&mut self) {
+        let edits = std::mem::take(&mut self.bar_runtime.popup.map_edits);
+        for edit in edits {
+            let Some(map) = self.bar_runtime.popup.map.as_ref() else { return };
+            let output = map.output.clone();
+            match edit {
+                MapEdit::Move { id, from, to } => {
+                    if self.move_window_in_model(&output, id, to) {
+                        if let Some(map) = self.bar_runtime.popup.map.as_mut() {
+                            map.marks.record_move(id, from);
+                        }
+                    }
+                }
+                MapEdit::UndoMove { id, from } => {
+                    self.move_window_in_model(&output, id, from);
+                }
+            }
+        }
+        self.nudge_render();
+    }
+
+    /// The model side of a map move: `move_window_to_group`, then the reveal, focus and layout
+    /// the keyboard move (`move_focused_window_by_direction`) runs after it.
+    fn move_window_in_model(&mut self, output: &str, id: u32, (col, row): (usize, usize)) -> bool {
+        use crate::model::{geometry::Rect, grid::RevealKind, tiling::SplitDirection};
+        use crate::state::Transition;
+        let Some(monitor_id) = self
+            .space
+            .outputs()
+            .find(|o| o.name() == output)
+            .and_then(|o| o.user_data().get::<crate::state::MonitorId>().map(|m| m.0))
+        else {
+            return false;
+        };
+        let Some(monitor) = self.workspace.monitor(monitor_id) else { return false };
+        if monitor.locate(id).is_none() || monitor.columns().get(col).and_then(|c| c.groups().get(row)).is_none() {
+            return false;
+        }
+        let split = monitor
+            .find_first_leaf_id(col, row)
+            .and_then(|target| self.window_rect(target))
+            .map(Rect::longer_axis)
+            .unwrap_or(SplitDirection::Horizontal);
+        self.set_active_monitor(monitor_id);
+        let Some(monitor) = self.workspace.monitor_mut(monitor_id) else { return false };
+        monitor.move_window_to_group(id, col, row, split);
+        let revealed = monitor.locate(id).and_then(|(c, r)| {
+            let kind = monitor.reveal_slot(c, r, None).map(|(kind, _, _)| kind);
+            monitor.focus_window(id);
+            kind
+        });
+        match revealed {
+            Some(RevealKind::Scrolled { down }) => self.pending_transition = Some(Transition::Scroll { down }),
+            Some(RevealKind::Rotated { right }) => self.pending_transition = Some(Transition::Rotate { right }),
+            Some(RevealKind::Swapped) => self.pending_transition = Some(Transition::Reveal),
+            Some(RevealKind::AlreadyVisible) | None => {}
+        }
+        self.apply_layout();
+        self.ipc_dirty = true;
+        true
+    }
+
+    /// Marks the selected window (a no-op unless a window is selected).
+    fn map_mark_selected(&mut self, command: MapCommand) {
+        let Some(map) = self.bar_runtime.popup.map.as_mut().filter(|m| m.closing.is_none()) else { return };
+        let Some(MapSelection::Window(id)) = map.selection() else { return };
+        match command {
+            MapCommand::MarkClose => map.marks.mark_close(id),
+            MapCommand::MarkCut => map.marks.mark_cut(id),
+            MapCommand::MarkCopy => map.marks.mark_copy(id),
+            _ => return,
+        }
+        self.nudge_render();
+    }
+
+    /// Paste onto the selected group: moves the cut window there, or launches the copied
+    /// window's app into it.
+    fn map_paste(&mut self) {
+        let Some(map) = self.bar_runtime.popup.map.as_ref().filter(|m| m.closing.is_none()) else { return };
+        let Some(to) = map.selection().and_then(|s| s.group(&map.data)) else { return };
+        let (cut, copied) = (map.marks.cut, map.marks.copied);
+        if let Some(id) = cut {
+            self.map_move_window(id, to);
+        } else if let Some(id) = copied {
+            self.map_launch_copy(id, to);
+        }
+        self.nudge_render();
+    }
+
+    /// Starts a new instance of `id`'s app in group `to`; the map stays open. An app with no
+    /// desktop entry raises a notice instead.
+    fn map_launch_copy(&mut self, id: u32, (col, row): (usize, usize)) {
+        let (app_id, _) = self.window_identity(id);
+        let (_, apps, _) = map_search::catalog();
+        let entry = app_id.as_deref().and_then(|a| map_search::match_app(a, &apps));
+        let Some(map) = self.bar_runtime.popup.map.as_mut() else { return };
+        let Some(entry) = entry else {
+            let rect = map
+                .layout
+                .as_ref()
+                .and_then(|l| l.panels.iter().flat_map(|p| &p.rows).chain(l.strip.iter().flat_map(|s| &s.rows)).find(|r| r.id == id))
+                .map(|r| r.rect);
+            if let Some(rect) = rect {
+                map.notice = Some((rect, format!("can't duplicate {}", app_id.as_deref().unwrap_or("this window")), Instant::now()));
+            }
+            return;
+        };
+        let kind = ResultKind::App { id: entry.id.clone(), exec: entry.exec.clone(), terminal: entry.terminal };
+        let Some(command) = map_search::launch_command(&kind, &map.terminal) else { return };
+        let output = map.output.clone();
+        // Deferred like a move: focusing the group takes the keyboard lock the grab holds.
+        self.bar_runtime.popup.map_commit =
+            Some((CommitTarget::Launch { output, group: Some((col, row)), command, kind }, PointerWarp::Stay));
+    }
+
+    /// Pops one undo step: un-marks a close or cut, or moves a pasted window back.
+    fn map_undo(&mut self) {
+        let Some(map) = self.bar_runtime.popup.map.as_mut().filter(|m| m.closing.is_none()) else { return };
+        if let Some(UndoAction::Move { id, from }) = map.marks.undo() {
+            if self.bar_runtime.popup.map_edits.len() < MAP_EDITS_MAX {
+                self.bar_runtime.popup.map_edits.push(MapEdit::UndoMove { id, from });
+            }
+        }
+        self.nudge_render();
     }
 
     /// Commits the selection (Enter, or the modifier release of a cycle). True: the map closed.
@@ -1681,13 +2168,14 @@ impl RubixState {
         let Some(map) = self.bar_runtime.popup.map.as_mut() else { return false };
         map.hover = None;
         // Cycle mode takes only Escape, Enter and the arrows (and hjkl); typing is ignored.
-        if map.cycle.is_some() && matches!(key, MapKey::Char(_) | MapKey::Backspace | MapKey::Ctrl(_)) {
+        if map.cycle.is_some() && matches!(key, MapKey::Char(_) | MapKey::Backspace | MapKey::Ctrl(_) | MapKey::Delete) {
             let vim_move = map.keys == BarMapKeys::Vim && matches!(key, MapKey::Char('h' | 'j' | 'k' | 'l'));
             if !vim_move {
                 return false;
             }
         }
-        match map_command(map.keys, map.searching, !map.query.is_empty(), key) {
+        let command = map_command(map.keys, map.searching, !map.query.is_empty(), key);
+        match command {
             MapCommand::Close => {
                 self.map_begin_close();
                 true
@@ -1757,6 +2245,18 @@ impl RubixState {
                 self.nudge_render();
                 false
             }
+            MapCommand::MarkClose | MapCommand::MarkCut | MapCommand::MarkCopy => {
+                self.map_mark_selected(command);
+                false
+            }
+            MapCommand::Paste => {
+                self.map_paste();
+                false
+            }
+            MapCommand::Undo => {
+                self.map_undo();
+                false
+            }
             MapCommand::None => false,
         }
     }
@@ -1782,6 +2282,7 @@ impl RubixState {
     /// Focus the window the map committed to. Runs once the grabs are released: the keyboard
     /// grab holds the keyboard lock while it handles a key, and a warp is skipped under a grab.
     pub(crate) fn run_map_commit(&mut self) {
+        self.run_map_edits();
         let Some((target, warp)) = self.bar_runtime.popup.map_commit.take() else { return };
         match target {
             CommitTarget::Window(id) => {

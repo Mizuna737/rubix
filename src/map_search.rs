@@ -30,6 +30,7 @@ pub(crate) struct DesktopEntry {
     pub exec: String,
     pub icon: Option<String>,
     pub terminal: bool,
+    pub startup_wm_class: Option<String>,
 }
 
 /// Removes the `Exec` field codes (`%f %F %u %U %i %c %k`, plus the deprecated ones) and
@@ -100,7 +101,18 @@ pub(crate) fn parse_desktop(id: &str, text: &str, try_exec_ok: &dyn Fn(&str) -> 
         exec,
         icon: text_of("Icon"),
         terminal: flag("Terminal"),
+        startup_wm_class: text_of("StartupWMClass"),
     })
+}
+
+/// The entry that launches the app behind `app_id`: its desktop id (without `.desktop`) or
+/// `StartupWMClass` equals the id, ignoring case. A desktop id match beats a class match.
+pub(crate) fn match_app<'a>(app_id: &str, entries: &'a [DesktopEntry]) -> Option<&'a DesktopEntry> {
+    if app_id.is_empty() {
+        return None;
+    }
+    let by_id = entries.iter().find(|e| e.id.strip_suffix(".desktop").unwrap_or(&e.id).eq_ignore_ascii_case(app_id));
+    by_id.or_else(|| entries.iter().find(|e| e.startup_wm_class.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(app_id))))
 }
 
 /// `$XDG_DATA_HOME/applications` then `$XDG_DATA_DIRS/*/applications`, earliest first.

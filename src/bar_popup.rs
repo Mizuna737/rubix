@@ -555,6 +555,8 @@ pub(crate) struct PopupLayer {
     pub map: Option<crate::bar_map::MapState>,
     /// The window or group the map committed to, focused once the grabs are released.
     pub map_commit: Option<(crate::bar_map::CommitTarget, crate::state::PointerWarp)>,
+    /// Moves the map asked for, run once the grabs are released.
+    pub map_edits: Vec<crate::bar_map::MapEdit>,
     /// Modifiers held by the MapCycle chord that just fired, stashed by the keyboard filter.
     pub cycle_mods: Option<crate::bar_map::ModMask>,
 }
@@ -834,6 +836,12 @@ impl crate::state::RubixState {
             _ => MenuOutcome::Stay,
         };
         self.menu_apply(outcome)
+    }
+
+    /// A button release while the menu is open: only the map cares (a click on a window
+    /// commits on release, a drag drops). True when the map closed.
+    pub(crate) fn menu_pointer_release(&mut self, global: smithay::utils::Point<f64, smithay::utils::Logical>, button: u32) -> bool {
+        self.map_is_open() && self.map_pointer_release(global, button)
     }
 
     /// A key press while the menu is open. True when the menu closed.

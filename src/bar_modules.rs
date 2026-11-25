@@ -58,6 +58,8 @@ pub(crate) struct ModuleContext<'a> {
     pub custom: &'a CustomFeeds,
     /// `[bar] spacing`: logical px between neighbors in a slot.
     pub spacing: f32,
+    /// (app id, title) of the windows on this output's grid.
+    pub windows: &'a std::collections::HashMap<u32, (Option<String>, Option<String>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

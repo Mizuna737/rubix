@@ -154,6 +154,8 @@ pub(crate) struct OutputInputs<'a> {
     pub lines: Option<&'a HashMap<u32, Rect>>,
     /// The grid and window identities, while the map is open on this output.
     pub map: Option<&'a crate::bar_map::MapInputs>,
+    /// (app id, title) of every window on the grid, for module tooltips.
+    pub windows: &'a HashMap<u32, (Option<String>, Option<String>)>,
 }
 
 /// The earliest of several optional deadlines.
@@ -240,7 +242,13 @@ impl BarRuntime {
                 .as_ref()
                 .filter(|m| m.output == name)
                 .map(|m| crate::bar_map::collect_inputs(state, &name, grid, !m.query.is_empty()));
+            let identities: HashMap<u32, (Option<String>, Option<String>)> = grid
+                .map(|m| {
+                    m.columns().iter().flat_map(|c| c.groups().iter().flat_map(|g| g.window_ids())).map(|id| (id, state.window_identity(id))).collect()
+                })
+                .unwrap_or_default();
             let inputs = OutputInputs {
+                windows: &identities,
                 map: map_inputs.as_ref(),
                 transition,
                 inner_radius,
@@ -282,6 +290,7 @@ impl BarRuntime {
             text: inp.text,
             custom: inp.custom,
             spacing: inp.cfg.style.spacing,
+            windows: inp.windows,
         };
         let mut dirty = false;
 
@@ -454,7 +463,8 @@ impl BarRuntime {
             .or_else(|| self.popup.menu.as_ref().filter(|m| m.output == output).and_then(|m| m.stack.rest_due()))
             .or_else(|| {
                 let map = self.popup.map.as_ref().filter(|m| m.output == output)?;
-                map.tip.as_ref().zip(map.hover).map(|(_, (_, since))| since + TOOLTIP_DELAY).filter(|due| *due > now)
+                let notice = map.notice.as_ref().map(|(_, _, at)| *at + crate::bar_map::NOTICE_FOR);
+                map.tip.as_ref().zip(map.hover).map(|(_, (_, since))| since + TOOLTIP_DELAY).or(notice).filter(|due| *due > now)
             });
         let bar = self.outputs.get_mut(output)?;
         let earliest = earliest_tick(bar.modules.iter().map(|m| m.next_tick).chain([hover_due]));
@@ -681,6 +691,12 @@ fn update_map(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs, f
                         let out = (inp.size.0 as f32, inp.size.1 as f32);
                         tip = tooltip_scene(body, *rect, map.side, out, &colors, &measure);
                     }
+                }
+                if let Some((rect, text, _)) = map.notice.as_ref() {
+                    let font = font.clone();
+                    let measure = |t: &str| inp.text.measure(t, &font);
+                    let out = (inp.size.0 as f32, inp.size.1 as f32);
+                    tip = tooltip_scene(text, *rect, map.side, out, &colors, &measure);
                 }
                 stepped
             }

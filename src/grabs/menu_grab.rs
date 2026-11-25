@@ -1,11 +1,11 @@
-use crate::bar_map::{is_ctrl_search_char, MapKey};
+use crate::bar_map::{is_ctrl_map_char, MapKey};
 use crate::bar_popup::{MenuOutside, NavKey};
 use crate::RubixState;
 use smithay::{
     backend::input::{ButtonState, KeyState},
     input::{
         keyboard::{
-            keysyms::{KEY_BackSpace, KEY_Down, KEY_Escape, KEY_KP_Enter, KEY_Left, KEY_Return, KEY_Right, KEY_Up},
+            keysyms::{KEY_BackSpace, KEY_Delete, KEY_Down, KEY_Escape, KEY_KP_Enter, KEY_Left, KEY_Return, KEY_Right, KEY_Up},
             GrabStartData as KeyboardGrabStartData, KeyboardGrab, KeyboardInnerHandle, Keycode,
         },
         pointer::{
@@ -54,10 +54,16 @@ impl PointerGrab<RubixState> for MenuPointerGrab {
         handle: &mut PointerInnerHandle<'_, RubixState>,
         event: &ButtonEvent,
     ) {
+        let pos = handle.current_location();
         if event.state != ButtonState::Pressed {
+            if data.menu_pointer_release(pos, event.button) {
+                if let Some(keyboard) = data.seat.get_keyboard() {
+                    keyboard.unset_grab(data);
+                }
+                handle.unset_grab(self, data, event.serial, event.time, true);
+            }
             return;
         }
-        let pos = handle.current_location();
         if let MenuOutside::Bar { same } = data.menu_outside(pos) {
             data.menu_close();
             if let Some(keyboard) = data.seat.get_keyboard() {
@@ -150,7 +156,8 @@ impl KeyboardGrab<RubixState> for MenuKeyboardGrab {
         let closed = match nav {
             Some(key) => data.menu_key(key),
             None if sym.raw() == KEY_BackSpace => data.menu_map_key(MapKey::Backspace),
-            None if ctrl_only => match sym.key_char().filter(|c| is_ctrl_search_char(*c)) {
+            None if sym.raw() == KEY_Delete => data.menu_map_key(MapKey::Delete),
+            None if ctrl_only => match sym.key_char().filter(|c| is_ctrl_map_char(*c)) {
                 Some(c) => data.menu_map_key(MapKey::Ctrl(c)),
                 None => return,
             },

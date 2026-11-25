@@ -110,19 +110,37 @@ pub(crate) enum ItemKind {
     /// A hollow rounded rect: only the ring `width` px thick inside `rect`.
     Outline { radii: [f32; 4], color: Rgba, width: f32, nits: Option<f32> },
     Text { text: String, font: FontStyle, color: Rgba },
+    /// A round-capped stroke `width` px thick. `from` and `to` are relative to the item's rect
+    /// origin and the rect is the stroke's bounding box grown by half the width; build it with
+    /// `ItemKind::line`.
+    Line { from: (f32, f32), to: (f32, f32), width: f32, color: Rgba, nits: Option<f32> },
     /// A `bar_icons::register` key plus the edge, in logical px, to rasterize it at (times the
     /// output scale). Drawn at the item's rect.
     Icon { image: u64, size: f32 },
 }
 
 impl ItemKind {
+    /// A stroke from `a` to `b` in module-local coordinates, with the rect it needs. `None` for a
+    /// non-finite point or a width that is not positive, so a degenerate rect draws nothing.
+    pub(crate) fn line(a: (f32, f32), b: (f32, f32), width: f32, color: Rgba, nits: Option<f32>) -> Option<(LocalRect, ItemKind)> {
+        if ![a.0, a.1, b.0, b.1, width].iter().all(|v| v.is_finite()) || width <= 0.0 {
+            return None;
+        }
+        let half = width / 2.0;
+        let (x0, y0) = (a.0.min(b.0) - half, a.1.min(b.1) - half);
+        let rect = LocalRect::new(x0, y0, (a.0 - b.0).abs() + width, (a.1 - b.1).abs() + width);
+        let kind = ItemKind::Line { from: (a.0 - x0, a.1 - y0), to: (b.0 - x0, b.1 - y0), width, color, nits };
+        Some((rect, kind))
+    }
+
     /// Whether one kind can morph into the other. Text with a different string
     /// and different variants crossfade instead.
     fn morphs_into(&self, other: &ItemKind) -> bool {
         match (self, other) {
             (ItemKind::Shape { .. }, ItemKind::Shape { .. })
             | (ItemKind::Glow { .. }, ItemKind::Glow { .. })
-            | (ItemKind::Outline { .. }, ItemKind::Outline { .. }) => true,
+            | (ItemKind::Outline { .. }, ItemKind::Outline { .. })
+            | (ItemKind::Line { .. }, ItemKind::Line { .. }) => true,
             (ItemKind::Text { text: a, font: fa, .. }, ItemKind::Text { text: b, font: fb, .. }) => {
                 a == b && fa == fb
             }
@@ -164,6 +182,16 @@ impl ItemKind {
                 radii: radii(*ra, *rb),
                 color: color(*ca, *cb),
                 width: wa + (wb - wa) * e,
+                nits: nits(*na, *nb),
+            },
+            (
+                ItemKind::Line { from: fa, to: ta, width: wa, color: ca, nits: na },
+                ItemKind::Line { from: fb, to: tb, width: wb, color: cb, nits: nb },
+            ) => ItemKind::Line {
+                from: (fa.0 + (fb.0 - fa.0) * e, fa.1 + (fb.1 - fa.1) * e),
+                to: (ta.0 + (tb.0 - ta.0) * e, ta.1 + (tb.1 - ta.1) * e),
+                width: wa + (wb - wa) * e,
+                color: color(*ca, *cb),
                 nits: nits(*na, *nb),
             },
             (ItemKind::Text { color: ca, .. }, ItemKind::Text { text, font, color: cb }) => {
@@ -222,7 +250,7 @@ impl BarScene {
                 // it starts inside, and `SceneTween::clip` cuts it as it slides.
                 None => item.anim.from_rect.is_some_and(|f| f.clamped_to(bounds).is_some()),
             },
-            ItemKind::Text { .. } | ItemKind::Icon { .. } => item.rect.within(bounds),
+            ItemKind::Text { .. } | ItemKind::Icon { .. } | ItemKind::Line { .. } => item.rect.within(bounds),
         });
     }
 }

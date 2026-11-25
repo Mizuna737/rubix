@@ -133,6 +133,7 @@ fn ctx<'a>(wall: &'a WallTime, font: &'a FontStyle) -> ModuleContext<'a> {
         text: &Mono,
         custom: Box::leak(Box::new(CustomFeeds::default())),
         spacing: 8.0,
+        windows: Box::leak(Box::new(std::collections::HashMap::new())),
     }
 }
 

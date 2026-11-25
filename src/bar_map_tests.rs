@@ -310,7 +310,7 @@ fn the_vim_scheme_moves_on_hjkl_and_searches_after_a_slash() {
     assert_eq!(k(false, MapKey::Char('l')), MapCommand::Move(Dir::Right));
     assert_eq!(k(false, MapKey::Nav(NavKey::Down)), MapCommand::Move(Dir::Down), "arrows still work");
     assert_eq!(k(false, MapKey::Char('/')), MapCommand::StartSearch);
-    assert_eq!(k(false, MapKey::Char('x')), MapCommand::None);
+    assert_eq!(k(false, MapKey::Char('q')), MapCommand::None);
     assert_eq!(k(false, MapKey::Nav(NavKey::Escape)), MapCommand::Close);
     assert_eq!(k(true, MapKey::Char('h')), MapCommand::SearchChar('h'), "hjkl type letters while searching");
     assert_eq!(k(true, MapKey::Nav(NavKey::Escape)), MapCommand::EndSearch);
@@ -385,4 +385,94 @@ fn cycling_starts_on_the_previous_window_and_wraps() {
     assert_eq!(cycle_step(&list, Some(20), false), Some(30));
     assert_eq!(cycle_step(&list, Some(99), false), Some(10));
     assert_eq!(cycle_step(&list, None, true), Some(30));
+}
+
+#[test]
+fn edit_keys_map_in_both_schemes_and_stay_out_of_typing() {
+    let vim = |searching, key| map_command(BarMapKeys::Vim, searching, false, key);
+    assert_eq!(vim(false, MapKey::Char('d')), MapCommand::MarkClose);
+    assert_eq!(vim(false, MapKey::Char('x')), MapCommand::MarkCut);
+    assert_eq!(vim(false, MapKey::Char('c')), MapCommand::MarkCopy);
+    assert_eq!(vim(false, MapKey::Char('p')), MapCommand::Paste);
+    assert_eq!(vim(false, MapKey::Char('z')), MapCommand::Undo);
+    assert_eq!(vim(true, MapKey::Char('d')), MapCommand::SearchChar('d'));
+    assert_eq!(vim(false, MapKey::Delete), MapCommand::None);
+    let arrows = |searching, key| map_command(BarMapKeys::Arrows, searching, false, key);
+    assert_eq!(arrows(false, MapKey::Delete), MapCommand::MarkClose);
+    assert_eq!(arrows(false, MapKey::Ctrl('x')), MapCommand::MarkCut);
+    assert_eq!(arrows(false, MapKey::Ctrl('c')), MapCommand::MarkCopy);
+    assert_eq!(arrows(false, MapKey::Ctrl('v')), MapCommand::Paste);
+    assert_eq!(arrows(false, MapKey::Ctrl('z')), MapCommand::Undo);
+    assert_eq!(arrows(false, MapKey::Char('d')), MapCommand::SearchChar('d'));
+    assert_eq!(arrows(true, MapKey::Delete), MapCommand::None);
+    assert_eq!(arrows(true, MapKey::Ctrl('z')), MapCommand::None);
+    assert_eq!(arrows(true, MapKey::Ctrl('u')), MapCommand::ClearQuery);
+}
+
+#[test]
+fn undo_unmarks_close_and_cut_and_hands_back_moves() {
+    let mut m = MapMarks::default();
+    m.mark_close(1);
+    m.mark_close(1);
+    m.mark_cut(2);
+    m.mark_cut(2);
+    m.record_move(2, (0, 1));
+    assert_eq!(m.cut, None, "a move spends the cut");
+    assert_eq!(m.undo(), Some(UndoAction::Move { id: 2, from: (0, 1) }));
+    assert_eq!(m.undo(), Some(UndoAction::Close(1)), "the spent cut and the duplicate marks are skipped");
+    assert!(m.close.is_empty());
+    assert_eq!(m.undo(), None);
+}
+
+#[test]
+fn cut_and_copy_replace_each_other_and_copy_is_not_undoable() {
+    let mut m = MapMarks::default();
+    m.mark_cut(1);
+    m.mark_copy(2);
+    assert_eq!((m.cut, m.copied), (None, Some(2)));
+    m.mark_cut(3);
+    assert_eq!((m.cut, m.copied), (Some(3), None));
+    assert_eq!(m.undo(), Some(UndoAction::Cut(3)));
+    assert_eq!(m.cut, None);
+    assert_eq!(m.undo(), None, "the replaced cut and the copy leave nothing to undo");
+}
+
+#[test]
+fn marks_of_vanished_windows_are_forgotten() {
+    let mut m = MapMarks::default();
+    m.mark_close(1);
+    m.mark_cut(2);
+    m.record_move(3, (0, 0));
+    m.retain(|id| id == 3);
+    assert!(m.close.is_empty() && m.cut.is_none());
+    assert_eq!(m.undo(), Some(UndoAction::Move { id: 3, from: (0, 0) }));
+    assert_eq!(m.undo(), None);
+}
+
+#[test]
+fn drop_target_is_the_panel_under_the_pointer() {
+    let d = data(vec![col(1, 0, &[&[1], &[]]), col(2, 0, &[&[2]])], vec![]);
+    let c = cfg();
+    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    for p in &l.panels {
+        let (cx, cy) = (p.rect.x + p.rect.w / 2.0, p.rect.y + p.rect.h / 2.0);
+        assert_eq!(drop_target(&l, cx, cy), Some((p.col, p.row)));
+    }
+    assert_eq!(drop_target(&l, -50.0, -50.0), None);
+}
+
+#[test]
+fn mark_strokes_are_bounded_and_skip_degenerate_rects() {
+    let c = [1.0; 4];
+    for r in [
+        LocalRect::new(0.0, 0.0, 0.0, 0.0),
+        LocalRect::new(f32::NAN, 0.0, 10.0, 10.0),
+        LocalRect::new(0.0, 0.0, f32::INFINITY, 10.0),
+        LocalRect::new(0.0, 0.0, -5.0, 3.0),
+    ] {
+        assert!(mark_strokes(r, true, c).len() <= 26);
+    }
+    assert!(mark_strokes(LocalRect::new(f32::NAN, 0.0, 10.0, 10.0), true, c).is_empty());
+    assert_eq!(mark_strokes(LocalRect::new(0.0, 0.0, 100.0, 80.0), true, c).len(), 26);
+    assert_eq!(mark_strokes(LocalRect::new(0.0, 0.0, 100.0, 80.0), false, c).len(), 2);
 }

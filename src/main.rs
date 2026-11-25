@@ -1,6 +1,7 @@
 #![allow(irrefutable_let_patterns)]
 
 mod handlers;
+mod watchdog;
 mod bar;
 mod bar_audio;
 mod bar_custom;
@@ -974,7 +975,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // completes, so it blocks before ever creating a window (the winit backend
     // got away with flushing only in its Redraw handler; the udev render loop
     // doesn't, so this backend-neutral flush is what lets clients start at all).
-    event_loop.run(None, &mut data, move |data| {
+    watchdog::set_secs(data.config.diagnostics.watchdog_secs);
+    watchdog::start();
+    // A bounded timeout wakes an idle loop so the watchdog heartbeat keeps beating.
+    event_loop.run(Some(std::time::Duration::from_secs(1)), &mut data, move |data| {
+        watchdog::pet();
         data.space.refresh();
         data.popups.cleanup();
         let _ = data.display_handle.flush_clients();

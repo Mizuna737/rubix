@@ -248,7 +248,7 @@ impl RubixState {
                                 && !mods.alt
                                 && !mods.logo
                                 && matched_kb.is_none()
-                                && char::from_u32(sym).is_some_and(crate::bar_map::is_ctrl_search_char);
+                                && char::from_u32(sym).is_some_and(crate::bar_map::is_ctrl_map_char);
                             let chord = !map_edit
                                 && (matched_kb.is_some()
                                     || ((mods.logo || mods.ctrl || mods.alt) && !is_modifier_keysym(sym)));

@@ -5,7 +5,7 @@ fn ok(_: &str) -> bool {
 }
 
 fn app(id: &str, name: &str) -> DesktopEntry {
-    DesktopEntry { id: id.into(), name: name.into(), generic_name: None, keywords: Vec::new(), exec: name.to_lowercase(), icon: None, terminal: false }
+    DesktopEntry { id: id.into(), name: name.into(), generic_name: None, keywords: Vec::new(), exec: name.to_lowercase(), icon: None, terminal: false, startup_wm_class: None }
 }
 
 fn win(id: u32, title: &str) -> SearchWindow {
@@ -123,4 +123,17 @@ fn history_round_trips_through_toml() {
     h.commands.insert("ls".into(), 1);
     let back: History = toml::from_str(&toml::to_string(&h).unwrap()).unwrap();
     assert_eq!(back, h);
+}
+
+#[test]
+fn app_ids_match_desktop_ids_before_window_classes() {
+    let mut firefox = app("org.mozilla.firefox.desktop", "Firefox");
+    firefox.startup_wm_class = Some("firefox".into());
+    let mut other = app("browser.desktop", "Other");
+    other.startup_wm_class = Some("Navigator".into());
+    let entries = vec![other, firefox];
+    assert_eq!(match_app("ORG.Mozilla.Firefox", &entries).map(|e| e.name.as_str()), Some("Firefox"));
+    assert_eq!(match_app("navigator", &entries).map(|e| e.name.as_str()), Some("Other"));
+    assert!(match_app("kitty", &entries).is_none());
+    assert!(match_app("", &entries).is_none());
 }

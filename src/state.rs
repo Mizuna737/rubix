@@ -1632,6 +1632,7 @@ impl RubixState {
         // Swapped before the report below, so an edit that changes the sink is
         // itself announced through the sink it just asked for.
         self.config.diagnostics = new.diagnostics;
+        crate::watchdog::set_secs(new.diagnostics.watchdog_secs);
         // Re-seeded like sdr_white_nits: a config edit wins over a runtime
         // toggle, so saving the file is always the way back to a known state.
         self.focus_follows_mouse = self.config.focus_follows_mouse;

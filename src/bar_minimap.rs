@@ -208,14 +208,12 @@ pub(crate) struct MinimapModule {
     snap: Snapshot,
     prev: Option<Snapshot>,
     motion: Option<Motion>,
-    /// Windows per group, per column, from the last tick; for the tooltip.
-    counts: Vec<Vec<usize>>,
     hover: Option<(f32, f32)>,
 }
 
 impl MinimapModule {
     pub(crate) fn new(cfg: BarMinimapConfig) -> Self {
-        Self { cfg, snap: Snapshot::default(), prev: None, motion: None, counts: Vec::new(), hover: None }
+        Self { cfg, snap: Snapshot::default(), prev: None, motion: None, hover: None }
     }
 
     fn metrics(&self, thickness: f32) -> Metrics {
@@ -271,12 +269,36 @@ impl MinimapModule {
     }
 }
 
+/// Most window lines the tooltip lists before it counts the rest.
+const TOOLTIP_LINES: usize = 8;
+
+/// "Title (app id)" for one window, as the map names it: the title, else the app id.
+fn window_line(identity: Option<&(Option<String>, Option<String>)>) -> String {
+    let non_empty = |s: &Option<String>| s.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
+    let (app, title) = identity.map_or((None, None), |(a, t)| (non_empty(a), non_empty(t)));
+    match (title, app) {
+        (Some(t), Some(a)) if t != a => format!("{t} ({a})"),
+        (Some(t), _) => t,
+        (None, Some(a)) => a,
+        (None, None) => "Untitled".to_owned(),
+    }
+}
+
+fn group_tooltip(col: usize, row: usize, lines: &[String]) -> String {
+    let count = lines.len();
+    let mut out = format!("Column {}, row {}: {} window{}", col + 1, row + 1, count, if count == 1 { "" } else { "s" });
+    for line in lines.iter().take(TOOLTIP_LINES) {
+        out.push('\n');
+        out.push_str(line);
+    }
+    if count > TOOLTIP_LINES {
+        out.push_str(&format!("\n\u{2026}and {} more", count - TOOLTIP_LINES));
+    }
+    out
+}
+
 impl BarModule for MinimapModule {
     fn tick(&mut self, ctx: &ModuleContext) {
-        self.counts = ctx
-            .grid
-            .map(|m| m.columns().iter().map(|c| c.groups().iter().map(|g| g.count_windows()).collect()).collect())
-            .unwrap_or_default();
         let now = snapshot_of(ctx.grid);
         if now == self.snap {
             return;
@@ -316,14 +338,15 @@ impl BarModule for MinimapModule {
         Some(ModuleAction::FocusCell { col: hit.col, row })
     }
 
-    fn tooltip(&self, _ctx: &ModuleContext, edge: &EdgeInfo) -> Option<String> {
+    fn tooltip(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> Option<String> {
         let (x, y) = self.hover?;
         let hit = self.cell_at(x, y, edge)?;
         let col = self.snap.columns.get(hit.col)?;
         let active = col.active.min(col.filled.len().saturating_sub(1)) as i32;
         let row = usize::try_from(active + hit.offset).ok()?;
-        let count = *self.counts.get(hit.col)?.get(row)?;
-        Some(format!("Column {}, row {}: {} window{}", hit.col + 1, row + 1, count, if count == 1 { "" } else { "s" }))
+        let ids = ctx.grid?.columns().get(hit.col)?.groups().get(row)?.window_ids();
+        let lines: Vec<String> = ids.iter().map(|id| window_line(ctx.windows.get(id))).collect();
+        Some(group_tooltip(hit.col, row, &lines))
     }
 
     fn size_request(&self, _ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {
