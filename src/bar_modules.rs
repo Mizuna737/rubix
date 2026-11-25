@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::bar_layout::Orientation;
 use crate::bar_scene::{BarScene, FontStyle, ItemKind, LocalRect, Rgba};
 use crate::bar_custom::{CustomFeeds, CustomOutput};
-use crate::config::{BarClockConfig, BarCpuConfig, BarCustomConfig, BarMemoryConfig, BarModuleConfigs, BarVolumeConfig};
+use crate::config::{BarMenuEntry, BarClockConfig, BarCpuConfig, BarCustomConfig, BarMemoryConfig, BarModuleConfigs, BarVolumeConfig};
 use crate::bar_popup::{MenuItem, MenuItemKind, MenuSource};
 use crate::state::Transition;
 use crate::model::grid::Monitor;
@@ -86,7 +86,7 @@ pub(crate) enum ModuleAction {
     /// Rotate the active monitor's columns, as the rotate-columns chord does.
     RotateColumns { right: bool },
     /// Open a drop-down menu anchored to the module.
-    OpenMenu { source: MenuSource, items: Vec<MenuItem> },
+    OpenMenu { source: MenuSource, items: Vec<MenuItem>, user: Vec<BarMenuEntry> },
 }
 
 pub(crate) trait BarModule {
@@ -108,6 +108,11 @@ pub(crate) trait BarModule {
     fn uses_audio(&self) -> bool {
         false
     }
+    /// True for modules that show stateful menu items or backend state: the
+    /// runtime re-ticks them whenever `bar_status` publishes.
+    fn uses_status(&self) -> bool {
+        false
+    }
     /// Extent along the bar's axis, logical px.
     fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32;
     /// The module's scene in local coordinates (x right, y down) inside
@@ -123,20 +128,36 @@ pub(crate) trait BarModule {
     }
 }
 
-pub(crate) const KNOWN_MODULES: &[&str] = &["clock", "cpu", "memory", "minimap", "volume"];
+pub(crate) const KNOWN_MODULES: &[&str] = &["clock", "cpu", "memory", "minimap", "volume", "network"];
+
+/// The right-click menu of a module: its own items, then the user's
+/// `[[bar.<module>.menu]]` entries. None when both are empty.
+pub(crate) fn menu_action(source: MenuSource, base: Vec<MenuItem>, user: &[BarMenuEntry]) -> Option<ModuleAction> {
+    let items = crate::bar_status::with_user_items(base, user);
+    (!items.is_empty()).then(|| ModuleAction::OpenMenu { source, items, user: user.to_vec() })
+}
 
 pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn BarModule>> {
     match name {
-        "clock" => Some(Box::new(ClockModule { cfg: cfg.clock.clone() })),
-        "cpu" => Some(Box::new(CpuModule::new(cfg.cpu.clone()))),
-        "memory" => Some(Box::new(MemoryModule::new(cfg.memory.clone()))),
-        "minimap" => Some(Box::new(crate::bar_minimap::MinimapModule::new(cfg.minimap.clone()))),
-        "volume" => Some(Box::new(VolumeModule::new(cfg.volume.clone()))),
+        "clock" => Some(Box::new(ClockModule { cfg: cfg.clock.clone(), menu: cfg.menus.clock.clone() })),
+        "cpu" => Some(Box::new(CpuModule::new(cfg.cpu.clone(), cfg.menus.cpu.clone()))),
+        "memory" => Some(Box::new(MemoryModule::new(cfg.memory.clone(), cfg.menus.memory.clone()))),
+        "minimap" => Some(Box::new(crate::bar_minimap::MinimapModule::new(cfg.minimap.clone(), cfg.menus.minimap.clone()))),
+        "volume" => Some(Box::new(VolumeModule::new(cfg.volume.clone(), cfg.menus.volume.clone()))),
+        "network" => Some(Box::new(crate::bar_network::NetworkModule::new(cfg.network.clone(), cfg.menus.network.clone()))),
         _ => {
             let instance = name.strip_prefix(crate::bar_custom::CUSTOM_PREFIX)?;
             let custom = cfg.custom.get(instance)?;
             Some(Box::new(CustomModule { instance: instance.to_owned(), cfg: custom.clone(), output: CustomOutput::default() }))
         }
+    }
+}
+
+/// A right click on a module whose only menu is the user's entries.
+fn right_click_menu(event: &ModuleEvent, user: &[BarMenuEntry]) -> Option<ModuleAction> {
+    match event {
+        ModuleEvent::Click { button: ClickButton::Right, .. } => menu_action(MenuSource::None, Vec::new(), user),
+        _ => None,
     }
 }
 
@@ -380,8 +401,8 @@ pub(crate) fn fill_template(format: &str, values: &[(&str, String)]) -> String {
 // ---- shared scene pieces ----
 
 const KEY_TEXT: u64 = 1;
-const KEY_TRACK: u64 = 2;
-const KEY_FILL: u64 = 3;
+pub(crate) const KEY_TRACK: u64 = 2;
+pub(crate) const KEY_FILL: u64 = 3;
 const LEVEL_BAR_HEIGHT: f32 = 2.0;
 const LEVEL_BAR_MARGIN: f32 = 3.0;
 
@@ -390,7 +411,7 @@ fn text_item(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32, f32), t
 }
 
 #[allow(clippy::too_many_arguments)]
-fn text_item_colored(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32, f32), text: String, ctx: &ModuleContext, color: Rgba) {
+pub(crate) fn text_item_colored(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32, f32), text: String, ctx: &ModuleContext, color: Rgba) {
     scene.push(
         key,
         LocalRect::new(x, y, size.0, size.1),
@@ -401,19 +422,19 @@ fn text_item_colored(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32,
 /// The HDR peak luminance of a level bar's fill, from `level_bar_nits` and
 /// `level_bar_nits_track`.
 #[derive(Clone, Copy)]
-struct LevelBarGlow {
+pub(crate) struct LevelBarGlow {
     nits: Option<f32>,
     track: bool,
 }
 
 impl LevelBarGlow {
-    fn new(nits: Option<f32>, track: bool) -> Self {
+    pub(crate) fn new(nits: Option<f32>, track: bool) -> Self {
         Self { nits, track }
     }
 
     /// `level` is 0..=1. Tracking runs from the bar's white at 0 up to the peak
     /// at 1.
-    fn nits_at(self, level: f32, white: f32) -> Option<f32> {
+    pub(crate) fn nits_at(self, level: f32, white: f32) -> Option<f32> {
         let peak = self.nits?;
         if !self.track {
             return Some(peak);
@@ -442,7 +463,7 @@ impl Emphasis {
     }
 }
 
-fn color32_to_rgba(c: smithay::backend::renderer::Color32F) -> Rgba {
+pub(crate) fn color32_to_rgba(c: smithay::backend::renderer::Color32F) -> Rgba {
     [c.r(), c.g(), c.b(), c.a()]
 }
 
@@ -515,6 +536,7 @@ fn percent_request(ctx: &ModuleContext, edge: &EdgeInfo, text: &str, level_bar: 
 
 struct ClockModule {
     cfg: BarClockConfig,
+    menu: Vec<BarMenuEntry>,
 }
 
 impl ClockModule {
@@ -566,20 +588,25 @@ impl BarModule for ClockModule {
     fn tooltip(&self, ctx: &ModuleContext, _edge: &EdgeInfo) -> Option<String> {
         Some(format_clock("%A, %B %-d%o %Y", &ctx.wall.local))
     }
+
+    fn event(&mut self, event: &ModuleEvent, _edge: &EdgeInfo) -> Option<ModuleAction> {
+        right_click_menu(event, &self.menu)
+    }
 }
 
 // ---- cpu ----
 
 struct CpuModule {
     cfg: BarCpuConfig,
+    menu: Vec<BarMenuEntry>,
     prev: Option<CpuTimes>,
     usage: f32,
     due: Option<Instant>,
 }
 
 impl CpuModule {
-    fn new(cfg: BarCpuConfig) -> Self {
-        Self { cfg, prev: None, usage: 0.0, due: None }
+    fn new(cfg: BarCpuConfig, menu: Vec<BarMenuEntry>) -> Self {
+        Self { cfg, menu, prev: None, usage: 0.0, due: None }
     }
 
     fn label(&self, orientation: Orientation) -> String {
@@ -619,19 +646,24 @@ impl BarModule for CpuModule {
     fn tooltip(&self, _ctx: &ModuleContext, _edge: &EdgeInfo) -> Option<String> {
         Some(format!("CPU {}%", self.usage.round() as u32))
     }
+
+    fn event(&mut self, event: &ModuleEvent, _edge: &EdgeInfo) -> Option<ModuleAction> {
+        right_click_menu(event, &self.menu)
+    }
 }
 
 // ---- memory ----
 
 struct MemoryModule {
     cfg: BarMemoryConfig,
+    menu: Vec<BarMenuEntry>,
     info: Option<MemInfo>,
     due: Option<Instant>,
 }
 
 impl MemoryModule {
-    fn new(cfg: BarMemoryConfig) -> Self {
-        Self { cfg, info: None, due: None }
+    fn new(cfg: BarMemoryConfig, menu: Vec<BarMenuEntry>) -> Self {
+        Self { cfg, menu, info: None, due: None }
     }
 
     fn percent(&self) -> f32 {
@@ -679,6 +711,10 @@ impl BarModule for MemoryModule {
         let info = self.info?;
         Some(format!("Memory {:.1} / {:.1} GiB", info.used_gib(), info.total_kib as f32 / (1024.0 * 1024.0)))
     }
+
+    fn event(&mut self, event: &ModuleEvent, _edge: &EdgeInfo) -> Option<ModuleAction> {
+        right_click_menu(event, &self.menu)
+    }
 }
 
 // ---- volume ----
@@ -697,6 +733,7 @@ const VOLUME_HOLD: Duration = Duration::from_millis(400);
 
 struct VolumeModule {
     cfg: BarVolumeConfig,
+    menu: Vec<BarMenuEntry>,
     snap: crate::bar_audio::AudioState,
     shown: f32,
     muted: bool,
@@ -706,9 +743,9 @@ struct VolumeModule {
 }
 
 impl VolumeModule {
-    fn new(cfg: BarVolumeConfig) -> Self {
+    fn new(cfg: BarVolumeConfig, menu: Vec<BarMenuEntry>) -> Self {
         crate::bar_audio::ensure_started();
-        Self { cfg, snap: Default::default(), shown: 0.0, muted: false, target: None, mute_hold: None }
+        Self { cfg, menu, snap: Default::default(), shown: 0.0, muted: false, target: None, mute_hold: None }
     }
 
     fn icon(&self) -> &'static str {
@@ -854,7 +891,7 @@ impl BarModule for VolumeModule {
 
     fn event(&mut self, event: &ModuleEvent, _edge: &EdgeInfo) -> Option<ModuleAction> {
         if !self.snap.available {
-            return None;
+            return right_click_menu(event, &self.menu);
         }
         match event {
             ModuleEvent::Scroll { up, .. } => {
@@ -884,7 +921,7 @@ impl BarModule for VolumeModule {
                         children: Vec::new(),
                     })
                     .collect::<Vec<_>>();
-                (!items.is_empty()).then_some(ModuleAction::OpenMenu { source: MenuSource::Volume, items })
+                menu_action(MenuSource::Volume, items, &self.menu)
             }
             _ => None,
         }
@@ -958,6 +995,7 @@ impl BarModule for CustomModule {
                     return Some(ModuleAction::OpenMenu {
                         source: MenuSource::Custom { instance: self.instance.clone() },
                         items: self.output.menu.clone(),
+                        user: Vec::new(),
                     });
                 }
                 &self.cfg.on_click_right

@@ -179,6 +179,7 @@ struct Motion {
 
 pub(crate) struct MinimapModule {
     cfg: BarMinimapConfig,
+    menu: Vec<crate::config::BarMenuEntry>,
     snap: Snapshot,
     prev: Option<Snapshot>,
     motion: Option<Motion>,
@@ -188,8 +189,8 @@ pub(crate) struct MinimapModule {
 }
 
 impl MinimapModule {
-    pub(crate) fn new(cfg: BarMinimapConfig) -> Self {
-        Self { cfg, snap: Snapshot::default(), prev: None, motion: None, counts: Vec::new(), hover: None }
+    pub(crate) fn new(cfg: BarMinimapConfig, menu: Vec<crate::config::BarMenuEntry>) -> Self {
+        Self { cfg, menu, snap: Snapshot::default(), prev: None, motion: None, counts: Vec::new(), hover: None }
     }
 
     fn metrics(&self, thickness: f32) -> Metrics {
@@ -280,6 +281,9 @@ impl BarModule for MinimapModule {
         }
         if let ModuleEvent::Scroll { up, .. } = *event {
             return Some(ModuleAction::RotateColumns { right: up == self.cfg.reverse_scroll });
+        }
+        if let ModuleEvent::Click { button: ClickButton::Right, .. } = *event {
+            return crate::bar_modules::menu_action(crate::bar_popup::MenuSource::None, Vec::new(), &self.menu);
         }
         let ModuleEvent::Click { button: ClickButton::Left, x, y } = *event else { return None };
         let hit = self.cell_at(x, y, edge)?;

@@ -2015,6 +2015,7 @@ impl RubixState {
     fn step_bar(&mut self) -> bool {
         // Taken out so the runtime can read the rest of the state while it mutates itself.
         let transition = self.bar_transition.take();
+        self.refresh_menu_checks();
         let wanted = crate::bar_custom::wanted_instances(self);
         self.bar_custom.reconcile(&wanted);
         let mut runtime = std::mem::take(&mut self.bar_runtime);

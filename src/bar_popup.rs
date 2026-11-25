@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::bar_geometry::EdgeSide;
 use crate::bar_scene::{BarScene, FontStyle, ItemKind, LocalRect, Rgba};
+use crate::bar_status::USER_ID_BASE;
 
 /// How long the pointer rests on a module before its tooltip appears.
 pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
@@ -64,6 +65,10 @@ pub(crate) enum MenuSource {
     Custom { instance: String },
     /// The volume module; item ids index the sink list it offered.
     Volume,
+    /// The network module's Wi-Fi items; ids are `bar_network::ID_*` or index its access-point list.
+    Network,
+    /// A menu made only of the user's stateful entries.
+    None,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +120,18 @@ impl MenuStack {
 
     pub(crate) fn depth(&self) -> usize {
         self.levels.len()
+    }
+
+    /// Sets the check mark of the root item `id`. True when it changed.
+    pub(crate) fn set_checked(&mut self, id: i32, on: bool) -> bool {
+        let Some(item) = self.root.iter_mut().find(|i| i.id == id) else { return false };
+        match &mut item.kind {
+            MenuItemKind::Check { checked } if *checked != on => {
+                *checked = on;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn items_at(&self, depth: usize) -> &[MenuItem] {
@@ -404,6 +421,8 @@ pub(crate) struct Hover {
 pub(crate) struct MenuState {
     pub output: String,
     pub source: MenuSource,
+    /// The user's entries, indexed by `id - USER_ID_BASE`.
+    pub user: Vec<crate::config::BarMenuEntry>,
     pub stack: MenuStack,
     pub anchor: LocalRect,
     pub side: EdgeSide,
@@ -456,6 +475,7 @@ impl crate::state::RubixState {
         local: (f64, f64),
         source: MenuSource,
         items: Vec<MenuItem>,
+        user: Vec<crate::config::BarMenuEntry>,
     ) {
         use smithay::input::{keyboard::GrabStartData as KeyboardStart, pointer::Focus, pointer::GrabStartData as PointerStart};
         use smithay::utils::{Point, SERIAL_COUNTER};
@@ -465,9 +485,13 @@ impl crate::state::RubixState {
         }
         let (Some(pointer), Some(keyboard)) = (self.seat.get_pointer(), self.seat.get_keyboard()) else { return };
         self.bar_runtime.popup.hover = None;
+        for entry in &user {
+            entry.probe();
+        }
         self.bar_runtime.popup.menu = Some(MenuState {
             output: output.to_owned(),
             source,
+            user,
             stack: MenuStack::new(items),
             anchor,
             side,
@@ -496,7 +520,10 @@ impl crate::state::RubixState {
             }
             MenuOutcome::Pick(id) => {
                 if let Some(menu) = self.bar_runtime.popup.menu.take() {
-                    self.activate_menu_item(&menu.source, id);
+                    match usize::try_from(id - USER_ID_BASE).ok().filter(|_| id >= USER_ID_BASE) {
+                        Some(i) => self.activate_user_entry(menu.user.get(i)),
+                        None => self.activate_menu_item(&menu.source, id),
+                    }
                 }
                 true
             }
@@ -505,8 +532,36 @@ impl crate::state::RubixState {
         closed
     }
 
+    /// Runs the entry's command for its current state, then re-checks the state shortly after.
+    fn activate_user_entry(&mut self, entry: Option<&crate::config::BarMenuEntry>) {
+        let Some(entry) = entry else { return };
+        let home = std::env::var("HOME").unwrap_or_default();
+        if let Some(command) = entry.command() {
+            self.spawn_command(&crate::bar_custom::expand_tilde(command, &home));
+        }
+        if entry.interface.is_none() {
+            if let Some(status) = &entry.status {
+                crate::bar_status::probe_later(status, crate::bar_status::REPROBE_DELAY);
+            }
+        }
+    }
+
+    /// Patches the open menu's check marks with probe results that arrived since it opened.
+    pub(crate) fn refresh_menu_checks(&mut self) {
+        let Some(menu) = self.bar_runtime.popup.menu.as_mut() else { return };
+        let mut changed = false;
+        for (i, entry) in menu.user.iter().enumerate().filter(|(_, e)| e.is_stateful()) {
+            changed |= menu.stack.set_checked(USER_ID_BASE + i as i32, entry.is_on());
+        }
+        if changed {
+            self.nudge_render();
+        }
+    }
+
     fn activate_menu_item(&mut self, source: &MenuSource, id: i32) {
         match source {
+            MenuSource::None => {}
+            MenuSource::Network => crate::bar_network::activate(id),
             MenuSource::Volume => {
                 let sinks = crate::bar_audio::snapshot().sinks;
                 if let Some(sink) = usize::try_from(id).ok().and_then(|i| sinks.get(i)) {

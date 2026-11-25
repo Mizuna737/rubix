@@ -358,6 +358,61 @@ pub struct BarVolumeConfig {
     pub level_bar_nits_track: bool,
 }
 
+/// One `[[bar.<module>.menu]]` entry: a command, a toggle (with `status`), or a separator.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BarMenuEntry {
+    pub label: String,
+    pub exec: Option<String>,
+    /// Exit code 0 means "on"; makes the entry a check item.
+    pub status: Option<String>,
+    /// Run instead of `exec` when the status is on.
+    pub exec_off: Option<String>,
+    pub separator: bool,
+    /// A glob of network interfaces whose presence means "on", in place of `status` (VPN entries).
+    pub interface: Option<String>,
+}
+
+/// One `[[bar.network.vpn]]` entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarVpnConfig {
+    pub name: String,
+    pub status: Option<String>,
+    pub connect: Option<String>,
+    pub disconnect: Option<String>,
+    pub interface: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarNetworkConfig {
+    pub interval_ms: u64,
+    pub ignore_interfaces: Vec<String>,
+    pub show_rates: bool,
+    pub level_bar_nits: Option<f32>,
+    pub level_bar_nits_track: bool,
+    /// `None` takes the bar palette's muted color.
+    pub muted_color: Option<Color32F>,
+    pub on_click: Option<String>,
+    pub status_interval_s: u64,
+    pub vpn: Vec<BarVpnConfig>,
+}
+
+impl Default for BarNetworkConfig {
+    fn default() -> Self {
+        resolve_bar_network(&None).0
+    }
+}
+
+/// The `[[bar.<module>.menu]]` arrays of the built-in modules.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BarModuleMenus {
+    pub clock: Vec<BarMenuEntry>,
+    pub cpu: Vec<BarMenuEntry>,
+    pub memory: Vec<BarMenuEntry>,
+    pub volume: Vec<BarMenuEntry>,
+    pub minimap: Vec<BarMenuEntry>,
+    pub network: Vec<BarMenuEntry>,
+}
+
 /// One `[bar.custom.<name>]` instance: a long-lived command whose JSON lines
 /// feed a module that is referenced in module lists as `custom.<name>`.
 #[derive(Clone, Debug, PartialEq)]
@@ -430,6 +485,8 @@ pub struct BarModuleConfigs {
     pub memory: BarMemoryConfig,
     pub minimap: BarMinimapConfig,
     pub volume: BarVolumeConfig,
+    pub network: BarNetworkConfig,
+    pub menus: BarModuleMenus,
     pub custom: std::collections::BTreeMap<String, BarCustomConfig>,
 }
 
@@ -998,8 +1055,44 @@ struct RawBarModules {
 }
 
 #[derive(Deserialize, Default, Clone)]
+struct RawBarMenuEntry {
+    label: Option<String>,
+    exec: Option<String>,
+    status: Option<String>,
+    exec_off: Option<String>,
+    separator: Option<bool>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarVpn {
+    name: Option<String>,
+    status: Option<String>,
+    connect: Option<String>,
+    disconnect: Option<String>,
+    interface: Option<String>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarNetwork {
+    interval_ms: Option<u64>,
+    ignore_interfaces: Option<Vec<String>>,
+    show_rates: Option<bool>,
+    level_bar_nits: Option<f32>,
+    level_bar_nits_track: Option<bool>,
+    muted_color: Option<String>,
+    on_click: Option<String>,
+    status_interval_s: Option<u64>,
+    #[serde(default)]
+    vpn: Vec<RawBarVpn>,
+    #[serde(default)]
+    menu: Vec<RawBarMenuEntry>,
+}
+
+#[derive(Deserialize, Default, Clone)]
 struct RawBarClock {
     format: Option<String>,
+    #[serde(default)]
+    menu: Vec<RawBarMenuEntry>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -1015,6 +1108,8 @@ struct RawBarMinimap {
     on_screen_opacity: Option<f32>,
     offscreen_opacity: Option<f32>,
     reverse_scroll: Option<bool>,
+    #[serde(default)]
+    menu: Vec<RawBarMenuEntry>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -1025,6 +1120,8 @@ struct RawBarVolume {
     muted_color: Option<String>,
     level_bar_nits: Option<f32>,
     level_bar_nits_track: Option<bool>,
+    #[serde(default)]
+    menu: Vec<RawBarMenuEntry>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -1036,6 +1133,8 @@ struct RawBarCpu {
     level_bar_nits_track: Option<bool>,
     emphasis_above: Option<f32>,
     emphasis_color: Option<String>,
+    #[serde(default)]
+    menu: Vec<RawBarMenuEntry>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -1063,6 +1162,8 @@ struct RawBarMemory {
     level_bar_nits_track: Option<bool>,
     emphasis_above: Option<f32>,
     emphasis_color: Option<String>,
+    #[serde(default)]
+    menu: Vec<RawBarMenuEntry>,
 }
 
 // Optional section: a config omitting `[bar]` parses fine, taking the
@@ -1207,6 +1308,7 @@ struct RawBar {
     memory: Option<RawBarMemory>,
     minimap: Option<RawBarMinimap>,
     volume: Option<RawBarVolume>,
+    network: Option<RawBarNetwork>,
     #[serde(default)]
     custom: HashMap<String, RawBarCustom>,
     // Singular to match the `[bar.output."<name>"]` header, same convention as
@@ -2252,7 +2354,7 @@ fn resolve_bar(raw: RawBar) -> BarConfig {
             (name, resolved)
         })
         .collect();
-    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.volume, &raw.custom);
+    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.volume, &raw.network, &raw.custom);
     let mut defaults = defaults;
     let mut outputs: HashMap<String, BarOutputConfig> = outputs;
     prune_undefined_custom(&mut defaults.modules, &module_configs.custom, "");
@@ -2271,8 +2373,10 @@ fn resolve_bar_module_configs(
     memory: &Option<RawBarMemory>,
     minimap: &Option<RawBarMinimap>,
     volume: &Option<RawBarVolume>,
+    network: &Option<RawBarNetwork>,
     custom: &HashMap<String, RawBarCustom>,
 ) -> BarModuleConfigs {
+    let (network_cfg, network_menu) = resolve_bar_network(network);
     let interval = |ms: Option<u64>| ms.unwrap_or(DEFAULT_MODULE_INTERVAL_MS).max(100);
     let clock = clock.clone().unwrap_or_default();
     let cpu = cpu.clone().unwrap_or_default();
@@ -2325,7 +2429,17 @@ fn resolve_bar_module_configs(
         );
     }
     let opacity = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).clamp(0.0, 1.0);
+    let menus = BarModuleMenus {
+        clock: resolve_menu_entries("clock", &clock.menu),
+        cpu: resolve_menu_entries("cpu", &cpu.menu),
+        memory: resolve_menu_entries("memory", &memory.menu),
+        volume: resolve_menu_entries("volume", &volume.menu),
+        minimap: resolve_menu_entries("minimap", &minimap.menu),
+        network: network_menu,
+    };
     BarModuleConfigs {
+        network: network_cfg,
+        menus,
         custom: custom_out,
         minimap: BarMinimapConfig {
             max_depth: minimap.max_depth,
@@ -2383,6 +2497,67 @@ fn resolve_bar_module_configs(
             emphasis_color: emphasis_color("memory", &memory.emphasis_color),
         },
     }
+}
+
+fn resolve_menu_entries(module: &str, raw: &[RawBarMenuEntry]) -> Vec<BarMenuEntry> {
+    let clean = |v: &Option<String>| v.clone().filter(|c| !c.trim().is_empty());
+    let mut out = Vec::new();
+    for entry in raw {
+        if entry.separator.unwrap_or(false) {
+            out.push(BarMenuEntry { separator: true, ..Default::default() });
+            continue;
+        }
+        let Some(label) = entry.label.clone().filter(|l| !l.trim().is_empty()) else {
+            note_config_problem(format!("bar.{module}.menu entry has no label; skipping it"));
+            continue;
+        };
+        out.push(BarMenuEntry {
+            label,
+            exec: clean(&entry.exec),
+            status: clean(&entry.status),
+            exec_off: clean(&entry.exec_off),
+            separator: false,
+            interface: None,
+        });
+    }
+    out
+}
+
+fn resolve_bar_network(raw: &Option<RawBarNetwork>) -> (BarNetworkConfig, Vec<BarMenuEntry>) {
+    let raw = raw.clone().unwrap_or_default();
+    let clean = |v: &Option<String>| v.clone().filter(|c| !c.trim().is_empty());
+    let mut vpn = Vec::new();
+    for entry in &raw.vpn {
+        let Some(name) = entry.name.clone().filter(|n| !n.trim().is_empty()) else {
+            note_config_problem("bar.network.vpn entry has no name; skipping it".to_owned());
+            continue;
+        };
+        vpn.push(BarVpnConfig {
+            name,
+            status: clean(&entry.status),
+            connect: clean(&entry.connect),
+            disconnect: clean(&entry.disconnect),
+            interface: clean(&entry.interface),
+        });
+    }
+    let cfg = BarNetworkConfig {
+        interval_ms: raw.interval_ms.unwrap_or(DEFAULT_MODULE_INTERVAL_MS).max(250),
+        ignore_interfaces: raw.ignore_interfaces.clone().unwrap_or_default(),
+        show_rates: raw.show_rates.unwrap_or(false),
+        level_bar_nits: resolve_luminance(raw.level_bar_nits),
+        level_bar_nits_track: raw.level_bar_nits_track.unwrap_or(true),
+        muted_color: raw.muted_color.as_deref().and_then(|t| {
+            let parsed = parse_color(t);
+            if parsed.is_none() {
+                note_config_problem(format!("unparseable bar network muted_color {t:?}; using the muted palette color"));
+            }
+            parsed
+        }),
+        on_click: clean(&raw.on_click),
+        status_interval_s: raw.status_interval_s.unwrap_or(30).max(1),
+        vpn,
+    };
+    (cfg, resolve_menu_entries("network", &raw.menu))
 }
 
 fn resolve_bar_slots(raw: Option<&RawBarSlots>, default: BarSlots, edge: &str, scope: &str) -> BarSlots {

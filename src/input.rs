@@ -615,8 +615,8 @@ impl RubixState {
                 let action = if right { NavAction::RotateColumnsRight } else { NavAction::RotateColumnsLeft };
                 self.dispatch_nav_with(action, PointerWarp::Stay);
             }
-            Some(ModuleAction::OpenMenu { source, items }) => {
-                self.open_bar_menu(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), local, source, items);
+            Some(ModuleAction::OpenMenu { source, items, user }) => {
+                self.open_bar_menu(&output.name(), (geo.loc.x as f64, geo.loc.y as f64), local, source, items, user);
             }
             None => {}
         }

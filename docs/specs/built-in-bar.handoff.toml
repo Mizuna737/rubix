@@ -3,8 +3,8 @@
 # Spec: docs/specs/built-in-bar.md
 
 [status]
-phase_done = 4  # volume module added (see [volume]); 4a (clicks/scrolls) and 4b (tooltips + menu layer) done; 5 (volume, network) then 6 (tray) next
-tests = "784 passed, 1 ignored (775 + 7 menu nav tests + 2 custom menu parse tests). Debug build and test; release not run."
+phase_done = 5  # network module + stateful menu items added (see [network], [stateful_menu]); volume module added (see [volume]); 4a (clicks/scrolls) and 4b (tooltips + menu layer) done; 5 (volume, network) then 6 (tray) next
+tests = "788 passed, 1 ignored (784 + 4 network parser tests: default-route selection, rate deltas, rate formatting). Debug build and test; release not run."
 build = "cargo build clean; only warning is cube.rs center_x/center_y"
 never_run = "Phases 1-3 were never run on a live compositor. Shaders validated offline with glslangValidator only; minimap look, edge-glow placement and wrap motion are unverified visually."
 
@@ -61,6 +61,23 @@ module = "bar_modules.rs VolumeModule; BarModule::uses_audio() makes bar_runtime
 config = "[bar.volume] step, max_volume, show_percent, muted_color, level_bar_nits, level_bar_nits_track (BarVolumeConfig)."
 minimap_scroll = "MinimapModule scroll -> ModuleAction::RotateColumns{right} -> dispatch_nav(RotateColumns*) on the ACTIVE monitor; [bar.minimap] reverse_scroll flips it."
 unverified = "Not run live; glyphs are Nerd Font code points (U+F075F muted, F057F/F0580/F057E)."
+
+[stateful_menu]
+config = "[[bar.<module>.menu]] on clock, cpu, memory, volume, minimap, network: label, exec, status, exec_off, separator. config.rs BarMenuEntry (+ internal interface glob, set only for VPN entries), BarModuleConfigs.menus (BarModuleMenus), config_loader.rs BAR_MENU_SCHEMA. Documented once in config/default/bar.toml."
+module_side = "bar_modules.rs menu_action(source, base_items, user_entries) builds ModuleAction::OpenMenu{source, items, user}; modules with no menu of their own call it with MenuSource::None and no base items (right_click_menu helper). bar_status.rs with_user_items appends the entries after the base items (separator between); item id = USER_ID_BASE (1_000_000) + index into `user`; entries with status/interface become Check items."
+probes = "bar_status.rs: probe(cmd) spawns a 'bar-probe' thread running sh -c (own process group, 3s timeout then SIGKILL of the group), caches Some(true/false) per command, bumps bar_status::version() and wakes the render loop via bar_audio::wake(). probe_if_stale(cmd, interval) and probe_later(cmd, delay). A module that sets BarModule::uses_status() is re-ticked on every version bump (shares PlacedModule.custom_version)."
+menu_side = "MenuState.user keeps the entries. open_bar_menu probes every status entry (menu opens at once with cached state). RubixState::refresh_menu_checks (called at the top of step_bar) patches Check marks via MenuStack::set_checked as probes return. A Pick with id >= USER_ID_BASE runs activate_user_entry: BarMenuEntry::command() (exec_off while on, else exec) through spawn_command, then probe_later(status, 1s). Ids below the base go to activate_menu_item(source, id) as before (MenuSource::None does nothing)."
+interface_status = "BarMenuEntry.interface (glob) replaces status: on while a matching /sys/class/net entry has operstate != down; read synchronously, never probed."
+
+[network]
+files = "src/bar_network.rs (module + pure parsers), src/bar_network_wifi.rs (WifiBackend trait + NetworkManager zbus backend), src/bar_network_tests.rs (default-route selection with ignore globs, rate deltas incl. counter reset, rate formatting)."
+data = "Primary interface: /proc/net/route default route, lowest metric (tiebreak name), skipping lo/docker*/br-*/virbr*/veth* and [bar.network] ignore_interfaces globs; with no default route, the first non-ignored interface that is up. State: operstate (+carrier for 'unknown'); wired vs wireless: /sys/class/net/<if>/wireless; speed; addresses via libc::getifaddrs (global v4/v6); rates from statistics/{rx,tx}_bytes deltas every interval_ms (re-ticks from backend events do not resample inside 3/4 of the interval)."
+display = "Horizontal: icon, lock badge (any VPN on), signal bar (Wi-Fi), SSID, optional rates (fixed width so the module does not jitter; text keys crossfade). Vertical: icon, lock badge, bar along the axis, no text. Disconnected: muted color at 0.6 alpha. Bar nits: level_bar_nits / level_bar_nits_track like volume. Glyphs are Nerd Font code points, unverified visually."
+menu = "Right click: VPN toggles (user entries 0..n), separator, Wi-Fi group (Check 'Wi-Fi' id 1, 'Networks' submenu of Radio items id 100+index into the Wi-Fi snapshot sorted by strength, lock glyph on secured, 'Rescan' id 2), separator, [[bar.network.menu]] entries. MenuSource::Network -> bar_network::activate(id). The Wi-Fi rows are a snapshot at open time (not live-updated)."
+vpn = "[[bar.network.vpn]] name/status/connect/disconnect/interface become BarMenuEntry (label, status, exec=connect, exec_off=disconnect, interface). NetworkModule.tick keeps status probes fresh every status_interval_s (default 30) while the module exists; badge and tooltip read BarMenuEntry::is_on."
+wifi_boundary = "Only bar_network_wifi.rs knows D-Bus. Trait WifiBackend {snapshot() -> WifiState{available, enabled, active_ssid, strength, aps}, set_enabled, rescan, activate(ssid, ap_path)}; backend() returns the NetworkManager impl. Its 'bar-wifi' thread (blocking zbus, system bus) checks NameHasOwner before touching NM (never bus-activates it), polls every 5s (2s after a command), publishes via bar_status::bump(). NM absent or no Wi-Fi device: available=false, no menu items, no errors; /sys/class/net/<if>/wireless/link still feeds the signal. Add iwd by implementing the trait and choosing in backend()."
+stubbed = "Wi-Fi not testable here (no hardware, no NM): activating a secured network with no saved connection fails (no secret agent); AddAndActivateConnection with empty settings is untested. Wi-Fi menu rows do not live-update. Not run live."
+windscribe = "windscribe-cli status could not be run here ('Windscribe CLI is already running' lock); the example grep 'Connect state: Connected' is from memory of the v2 output and unverified."
 
 [files.bar_scene]
 path = "src/bar_scene.rs"

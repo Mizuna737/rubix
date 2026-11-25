@@ -120,6 +120,31 @@ edge_padding = 10
 # pill_padding = 4
 
 # Per-module settings.
+# ---- Menu entries ----
+# Every built-in module (clock, cpu, memory, volume, minimap, network) takes
+# [[bar.<module>.menu]] entries, shown in its right-click menu after the
+# module's own items (with a separator between). A module with no menu of its
+# own opens just these. Entry keys:
+#   label      Text of the item. Required, except for separators.
+#   exec       Command to run (sh -c, leading ~ expanded, detached).
+#   status     Command whose exit code 0 means "on". Turns the item into a
+#              check item; its mark follows the state.
+#   exec_off   Run instead of exec while the status is on.
+#   separator  true draws a separator line instead of an item.
+# The status runs off the compositor thread (3 second timeout): when the menu
+# opens (the menu shows the last known state at once and updates when the
+# probe returns) and about 1 second after an activation. Nothing blocks.
+# [[bar.clock.menu]]
+# label = "Calendar"
+# exec = "gnome-calendar"
+# [[bar.clock.menu]]
+# separator = true
+# [[bar.clock.menu]]
+# label = "Night light"
+# status = "pgrep -x gammastep"
+# exec = "gammastep -O 4000 &"
+# exec_off = "pkill -x gammastep"
+
 [bar.clock]
 # strftime-style: %A %a weekday, %B %b month, %d %e day, %H %I %M %S, %p %P
 # AM/PM, %Y %y year, %m month number, %j day of year, %% a literal percent.
@@ -223,6 +248,45 @@ show_percent = true
 # On HDR outputs the level bar can rise above SDR white; see [bar.cpu].
 # level_bar_nits = 600
 level_bar_nits_track = true
+
+[bar.network]
+# The primary interface is the default route with the lowest metric. Wired or
+# Wi-Fi, it shows a state icon, the Wi-Fi name and a signal bar on Wi-Fi (the
+# bar runs along the edge on a vertical one, with no name). Not connected takes
+# the muted color. Right click opens the VPN toggles, then Wi-Fi controls (only
+# when NetworkManager is on the system bus), then your [[bar.network.menu]].
+# How often the interface, link and rates are read.
+interval_ms = 2000
+# Interface globs that never count as primary, on top of lo, docker*, br-*,
+# virbr* and veth*.
+# ignore_interfaces = ["tailscale*"]
+# Show download and upload rates next to the icon, as "↓1.2M ↑40K".
+show_rates = false
+# Shell command run on left click, e.g. a terminal network tool. Default none.
+# on_click = "alacritty -e nmtui"
+# Color of the icon while not connected; defaults to the bar's muted color.
+# muted_color = "#6c7086"
+# HDR peak luminance of the Wi-Fi signal bar; see [bar.cpu].
+# level_bar_nits = 600
+level_bar_nits_track = true
+# Seconds between re-checks of a VPN `status` command. They only run while the
+# module is shown, since the lock badge needs them.
+status_interval_s = 30
+# A VPN toggle in the menu, with a lock badge on the module while any is on and
+# its name in the tooltip. status, connect and disconnect are the status,
+# exec and exec_off of a menu entry. `interface` (a glob) replaces the status
+# command: the VPN counts as on while a matching interface exists and is not
+# down, and nothing is run to find out.
+# [[bar.network.vpn]]
+# name = "Windscribe"
+# status = "windscribe-cli status | grep -q 'Connect state: Connected'"
+# connect = "windscribe-cli connect"
+# disconnect = "windscribe-cli disconnect"
+# [[bar.network.vpn]]
+# name = "WireGuard"
+# interface = "wg0"
+# connect = "wg-quick up wg0"
+# disconnect = "wg-quick down wg0"
 
 # ---- Custom command modules ----
 # Each [bar.custom.<name>] runs a long-lived command and shows its latest

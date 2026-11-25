@@ -74,6 +74,13 @@ pub(crate) fn ensure_started() {
     });
 }
 
+/// Wakes the render loop from any thread.
+pub(crate) fn wake() {
+    if let Some(wake) = WAKE.get() {
+        let _ = wake.send(());
+    }
+}
+
 pub(crate) fn version() -> u64 {
     VERSION.load(Ordering::Acquire)
 }

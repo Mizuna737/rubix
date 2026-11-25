@@ -399,7 +399,23 @@ const BAR_MODULES_SCHEMA: &[(&str, Schema)] = &[
     ("right", Schema::Table(BAR_SLOTS_SCHEMA)),
 ];
 
-const BAR_CLOCK_SCHEMA: &[(&str, Schema)] = &[("format", Schema::Leaf)];
+const BAR_MENU_SCHEMA: &[(&str, Schema)] = &[
+    ("label", Schema::Leaf),
+    ("exec", Schema::Leaf),
+    ("status", Schema::Leaf),
+    ("exec_off", Schema::Leaf),
+    ("separator", Schema::Leaf),
+];
+
+const BAR_VPN_SCHEMA: &[(&str, Schema)] = &[
+    ("name", Schema::Leaf),
+    ("status", Schema::Leaf),
+    ("connect", Schema::Leaf),
+    ("disconnect", Schema::Leaf),
+    ("interface", Schema::Leaf),
+];
+
+const BAR_CLOCK_SCHEMA: &[(&str, Schema)] = &[("format", Schema::Leaf), ("menu", Schema::ArrayOfTables(BAR_MENU_SCHEMA))];
 const BAR_PERCENT_SCHEMA: &[(&str, Schema)] =
     &[
     ("interval_ms", Schema::Leaf),
@@ -409,6 +425,7 @@ const BAR_PERCENT_SCHEMA: &[(&str, Schema)] =
     ("level_bar_nits_track", Schema::Leaf),
     ("emphasis_above", Schema::Leaf),
     ("emphasis_color", Schema::Leaf),
+    ("menu", Schema::ArrayOfTables(BAR_MENU_SCHEMA)),
 ];
 
 const BAR_VOLUME_SCHEMA: &[(&str, Schema)] = &[
@@ -418,6 +435,20 @@ const BAR_VOLUME_SCHEMA: &[(&str, Schema)] = &[
     ("muted_color", Schema::Leaf),
     ("level_bar_nits", Schema::Leaf),
     ("level_bar_nits_track", Schema::Leaf),
+    ("menu", Schema::ArrayOfTables(BAR_MENU_SCHEMA)),
+];
+
+const BAR_NETWORK_SCHEMA: &[(&str, Schema)] = &[
+    ("interval_ms", Schema::Leaf),
+    ("ignore_interfaces", Schema::Leaf),
+    ("show_rates", Schema::Leaf),
+    ("level_bar_nits", Schema::Leaf),
+    ("level_bar_nits_track", Schema::Leaf),
+    ("muted_color", Schema::Leaf),
+    ("on_click", Schema::Leaf),
+    ("status_interval_s", Schema::Leaf),
+    ("vpn", Schema::ArrayOfTables(BAR_VPN_SCHEMA)),
+    ("menu", Schema::ArrayOfTables(BAR_MENU_SCHEMA)),
 ];
 
 const BAR_CUSTOM_SCHEMA: &[(&str, Schema)] = &[
@@ -447,6 +478,7 @@ const BAR_MINIMAP_SCHEMA: &[(&str, Schema)] = &[
     ("on_screen_opacity", Schema::Leaf),
     ("offscreen_opacity", Schema::Leaf),
     ("reverse_scroll", Schema::Leaf),
+    ("menu", Schema::ArrayOfTables(BAR_MENU_SCHEMA)),
 ];
 
 const BAR_SCHEMA: &[(&str, Schema)] = &[
@@ -488,6 +520,7 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("memory", Schema::Table(BAR_PERCENT_SCHEMA)),
     ("minimap", Schema::Table(BAR_MINIMAP_SCHEMA)),
     ("volume", Schema::Table(BAR_VOLUME_SCHEMA)),
+    ("network", Schema::Table(BAR_NETWORK_SCHEMA)),
     ("custom", Schema::Keyed(BAR_CUSTOM_SCHEMA)),
     // Keyed by connector name, so the keys cannot be listed.
     ("output", Schema::FreeForm),
