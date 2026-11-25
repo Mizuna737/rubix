@@ -132,6 +132,7 @@ fn ctx<'a>(wall: &'a WallTime, font: &'a FontStyle) -> ModuleContext<'a> {
         anim_duration: Duration::from_millis(100),
         text: &Mono,
         custom: Box::leak(Box::new(CustomFeeds::default())),
+        spacing: 8.0,
     }
 }
 
@@ -143,6 +144,8 @@ fn configs() -> BarModuleConfigs {
         minimap: crate::config::BarMinimapConfig { max_depth: None, cell_width: 8.0, cell_height: 4.0, cell_gap: 2.0, band_nits: Some(400.0), focus_nits: Some(600.0), glow: true, focus_color: crate::config::BarPaletteColor::Glow, on_screen_opacity: 0.7, offscreen_opacity: 0.5, reverse_scroll: false },
         volume: crate::config::BarVolumeConfig { step: 5.0, max_volume: 100.0, show_percent: true, muted_color: None, level_bar_nits: None, level_bar_nits_track: true },
         network: Default::default(),
+        tray: Default::default(),
+        lengths: Default::default(),
         menus: Default::default(),
         custom: Default::default(),
     }

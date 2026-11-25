@@ -415,9 +415,15 @@ const BAR_VPN_SCHEMA: &[(&str, Schema)] = &[
     ("interface", Schema::Leaf),
 ];
 
-const BAR_CLOCK_SCHEMA: &[(&str, Schema)] = &[("format", Schema::Leaf), ("menu", Schema::ArrayOfTables(BAR_MENU_SCHEMA))];
+const BAR_CLOCK_SCHEMA: &[(&str, Schema)] = &[
+    ("size", Schema::Leaf),
+    ("min_size", Schema::Leaf),
+    ("max_size", Schema::Leaf),("format", Schema::Leaf), ("menu", Schema::ArrayOfTables(BAR_MENU_SCHEMA))];
 const BAR_PERCENT_SCHEMA: &[(&str, Schema)] =
     &[
+    ("size", Schema::Leaf),
+    ("min_size", Schema::Leaf),
+    ("max_size", Schema::Leaf),
     ("interval_ms", Schema::Leaf),
     ("format", Schema::Leaf),
     ("level_bar", Schema::Leaf),
@@ -428,7 +434,19 @@ const BAR_PERCENT_SCHEMA: &[(&str, Schema)] =
     ("menu", Schema::ArrayOfTables(BAR_MENU_SCHEMA)),
 ];
 
+const BAR_TRAY_SCHEMA: &[(&str, Schema)] = &[
+    ("size", Schema::Leaf),
+    ("min_size", Schema::Leaf),
+    ("max_size", Schema::Leaf),
+    ("slots", Schema::Leaf),
+    ("icon_size", Schema::Leaf),
+    ("hidden", Schema::Leaf),
+];
+
 const BAR_VOLUME_SCHEMA: &[(&str, Schema)] = &[
+    ("size", Schema::Leaf),
+    ("min_size", Schema::Leaf),
+    ("max_size", Schema::Leaf),
     ("step", Schema::Leaf),
     ("max_volume", Schema::Leaf),
     ("show_percent", Schema::Leaf),
@@ -439,6 +457,9 @@ const BAR_VOLUME_SCHEMA: &[(&str, Schema)] = &[
 ];
 
 const BAR_NETWORK_SCHEMA: &[(&str, Schema)] = &[
+    ("size", Schema::Leaf),
+    ("min_size", Schema::Leaf),
+    ("max_size", Schema::Leaf),
     ("interval_ms", Schema::Leaf),
     ("ignore_interfaces", Schema::Leaf),
     ("show_rates", Schema::Leaf),
@@ -452,6 +473,9 @@ const BAR_NETWORK_SCHEMA: &[(&str, Schema)] = &[
 ];
 
 const BAR_CUSTOM_SCHEMA: &[(&str, Schema)] = &[
+    ("size", Schema::Leaf),
+    ("min_size", Schema::Leaf),
+    ("max_size", Schema::Leaf),
     ("exec", Schema::Leaf),
     ("on_click", Schema::Leaf),
     ("on_click_right", Schema::Leaf),
@@ -467,6 +491,9 @@ const BAR_CUSTOM_SCHEMA: &[(&str, Schema)] = &[
 ];
 
 const BAR_MINIMAP_SCHEMA: &[(&str, Schema)] = &[
+    ("size", Schema::Leaf),
+    ("min_size", Schema::Leaf),
+    ("max_size", Schema::Leaf),
     ("max_depth", Schema::Leaf),
     ("cell_width", Schema::Leaf),
     ("cell_height", Schema::Leaf),
@@ -521,6 +548,7 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("minimap", Schema::Table(BAR_MINIMAP_SCHEMA)),
     ("volume", Schema::Table(BAR_VOLUME_SCHEMA)),
     ("network", Schema::Table(BAR_NETWORK_SCHEMA)),
+    ("tray", Schema::Table(BAR_TRAY_SCHEMA)),
     ("custom", Schema::Keyed(BAR_CUSTOM_SCHEMA)),
     // Keyed by connector name, so the keys cannot be listed.
     ("output", Schema::FreeForm),

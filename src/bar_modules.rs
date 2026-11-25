@@ -56,6 +56,8 @@ pub(crate) struct ModuleContext<'a> {
     pub text: &'a dyn TextMetrics,
     /// The latest output of each custom-command instance.
     pub custom: &'a CustomFeeds,
+    /// `[bar] spacing`: logical px between neighbors in a slot.
+    pub spacing: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +130,7 @@ pub(crate) trait BarModule {
     }
 }
 
-pub(crate) const KNOWN_MODULES: &[&str] = &["clock", "cpu", "memory", "minimap", "volume", "network"];
+pub(crate) const KNOWN_MODULES: &[&str] = &["clock", "cpu", "memory", "minimap", "volume", "network", "tray"];
 
 /// The right-click menu of a module: its own items, then the user's
 /// `[[bar.<module>.menu]]` entries. None when both are empty.
@@ -145,6 +147,7 @@ pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn
         "minimap" => Some(Box::new(crate::bar_minimap::MinimapModule::new(cfg.minimap.clone(), cfg.menus.minimap.clone()))),
         "volume" => Some(Box::new(VolumeModule::new(cfg.volume.clone(), cfg.menus.volume.clone()))),
         "network" => Some(Box::new(crate::bar_network::NetworkModule::new(cfg.network.clone(), cfg.menus.network.clone()))),
+        "tray" => Some(Box::new(crate::bar_tray::TrayModule::new(cfg.tray.clone()))),
         _ => {
             let instance = name.strip_prefix(crate::bar_custom::CUSTOM_PREFIX)?;
             let custom = cfg.custom.get(instance)?;
@@ -845,29 +848,34 @@ impl BarModule for VolumeModule {
         match edge.orientation {
             Orientation::Horizontal => {
                 let wide = ctx.text.measure("\u{f057e}", ctx.font).0;
+                let percent_w = percent.as_ref().map_or(0.0, |t| VOLUME_ICON_GAP + ctx.text.measure(t, ctx.font).0);
+                // The bar takes whatever the icon and the number leave.
+                let bar_len = (length - wide - VOLUME_ICON_GAP - percent_w).max(0.0);
                 text_item_colored(&mut scene, VOLUME_KEY_ICON, 0.0, (edge.thickness - icon_size.1) / 2.0, icon_size, icon.to_owned(), ctx, text_color);
                 let bx = wide + VOLUME_ICON_GAP;
                 let by = (edge.thickness - VOLUME_BAR_THICKNESS) / 2.0;
-                scene.push(KEY_TRACK, LocalRect::new(bx, by, VOLUME_BAR_LENGTH_H, VOLUME_BAR_THICKNESS), ItemKind::Shape { radii, color: track, nits: None });
-                scene.push(KEY_FILL, LocalRect::new(bx, by, VOLUME_BAR_LENGTH_H * level, VOLUME_BAR_THICKNESS), ItemKind::Shape { radii, color: bar_color, nits });
+                scene.push(KEY_TRACK, LocalRect::new(bx, by, bar_len, VOLUME_BAR_THICKNESS), ItemKind::Shape { radii, color: track, nits: None });
+                scene.push(KEY_FILL, LocalRect::new(bx, by, bar_len * level, VOLUME_BAR_THICKNESS), ItemKind::Shape { radii, color: bar_color, nits });
                 if let Some(text) = percent {
                     let size = ctx.text.measure(&text, ctx.font);
-                    text_item_colored(&mut scene, VOLUME_KEY_PERCENT, bx + VOLUME_BAR_LENGTH_H + VOLUME_ICON_GAP, (edge.thickness - size.1) / 2.0, size, text, ctx, text_color);
+                    text_item_colored(&mut scene, VOLUME_KEY_PERCENT, bx + bar_len + VOLUME_ICON_GAP, (edge.thickness - size.1) / 2.0, size, text, ctx, text_color);
                 }
             }
             Orientation::Vertical => {
-                let request = self.size_request(ctx, edge);
-                let mut y = ((length - request) / 2.0).max(0.0);
-                text_item_colored(&mut scene, VOLUME_KEY_ICON, (edge.thickness - icon_size.0) / 2.0, y, icon_size, icon.to_owned(), ctx, text_color);
+                let percent_h = percent.as_ref().map_or(0.0, |t| VOLUME_VERTICAL_GAP + ctx.text.measure(t, ctx.font).1);
                 let wide_h = ctx.text.measure("\u{f057e}", ctx.font).1;
+                // The bar takes whatever the icon and the number leave of the length.
+                let bar_len = (length - wide_h - VOLUME_VERTICAL_GAP - percent_h).max(0.0);
+                let mut y = 0.0;
+                text_item_colored(&mut scene, VOLUME_KEY_ICON, (edge.thickness - icon_size.0) / 2.0, y, icon_size, icon.to_owned(), ctx, text_color);
                 y += wide_h + VOLUME_VERTICAL_GAP;
                 let bx = (edge.thickness - VOLUME_BAR_THICKNESS) / 2.0;
-                scene.push(KEY_TRACK, LocalRect::new(bx, y, VOLUME_BAR_THICKNESS, VOLUME_BAR_LENGTH_V), ItemKind::Shape { radii, color: track, nits: None });
-                let fill = VOLUME_BAR_LENGTH_V * level;
-                scene.push(KEY_FILL, LocalRect::new(bx, y + VOLUME_BAR_LENGTH_V - fill, VOLUME_BAR_THICKNESS, fill), ItemKind::Shape { radii, color: bar_color, nits });
+                scene.push(KEY_TRACK, LocalRect::new(bx, y, VOLUME_BAR_THICKNESS, bar_len), ItemKind::Shape { radii, color: track, nits: None });
+                let fill = bar_len * level;
+                scene.push(KEY_FILL, LocalRect::new(bx, y + bar_len - fill, VOLUME_BAR_THICKNESS, fill), ItemKind::Shape { radii, color: bar_color, nits });
                 if let Some(text) = percent {
                     let size = ctx.text.measure(&text, ctx.font);
-                    text_item_colored(&mut scene, VOLUME_KEY_PERCENT, (edge.thickness - size.0) / 2.0, y + VOLUME_BAR_LENGTH_V + VOLUME_VERTICAL_GAP, size, text, ctx, text_color);
+                    text_item_colored(&mut scene, VOLUME_KEY_PERCENT, (edge.thickness - size.0) / 2.0, y + bar_len + VOLUME_VERTICAL_GAP, size, text, ctx, text_color);
                 }
             }
         }

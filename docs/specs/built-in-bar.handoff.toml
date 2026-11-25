@@ -3,8 +3,8 @@
 # Spec: docs/specs/built-in-bar.md
 
 [status]
-phase_done = 5  # network module + stateful menu items added (see [network], [stateful_menu]); volume module added (see [volume]); 4a (clicks/scrolls) and 4b (tooltips + menu layer) done; 5 (volume, network) then 6 (tray) next
-tests = "788 passed, 1 ignored (784 + 4 network parser tests: default-route selection, rate deltas, rate formatting). Debug build and test; release not run."
+phase_done = "6a"  # tray + icon rendering done (see [tray], [icons]); was 5  # network module + stateful menu items added (see [network], [stateful_menu]); volume module added (see [volume]); 4a (clicks/scrolls) and 4b (tooltips + menu layer) done; 5 (volume, network) then 6 (tray) next
+tests = "791 passed, 1 ignored (788 + 3 icon tests: ARGB->RGBA, best pixmap size). Debug build and test; release not run."
 build = "cargo build clean; only warning is cube.rs center_x/center_y"
 never_run = "Phases 1-3 were never run on a live compositor. Shaders validated offline with glslangValidator only; minimap look, edge-glow placement and wrap motion are unverified visually."
 
@@ -20,7 +20,7 @@ menus = "DONE (4b): see [phase4b]. Not run live; icons in menu rows are not draw
 urgent = "Minimap draws no urgent pulse: the grid model has no urgency flag."
 
 [status.stubbed_or_gap]
-icon = "ItemKind::Icon is declared; module_elements logs once and draws nothing (tray, phase 6)."
+icon = "DONE (6a): ItemKind::Icon is drawn; see [icons]."
 event = "Click/Scroll sent by 4a, Hover by 4b; see [phase4a], [phase4b]."
 curve_linear = "Curve::Linear and AnimHint are plumbed but no module sets a hint; Linear carries allow(dead_code)."
 font_style = "FontStyle is family + size only; no weight/italic."
@@ -200,3 +200,34 @@ hdr = "Pixel shaders take color already in destination space (srgb_to_bt2020_abs
 glsl = "GLSL ES 100; validate with glslangValidator -S frag after prefixing '#version 100'."
 verification = "Debug cargo build/test while iterating. Never launch the compositor."
 conventions = "snake_case Rust; tests via #[path] *_tests.rs; no comments unless the why is non-obvious; no git add/commit by agents."
+
+[icons]
+file = "src/bar_icons.rs (+ bar_icons_tests.rs: argb_to_rgba, best_pixmap)"
+registry = "bar_icons::register(IconSource::{File(path), Raw{width,height,straight rgba}}) -> u64 key (content hash, global Mutex map, cleared at 1024). ItemKind::Icon{image: key, size} names it; same key morphs, new key crossfades."
+render = "bar.rs draw_list_elements ItemKind::Icon: bar_icons::texture(key, px = round(size*scale)) -> shared MemoryRenderBuffer (Argb8888 premultiplied, px square, fitted+centered), drawn as RubixRenderElement::Memory at rect (rounded to physical px) sized to rect logical. Same Memory path as bar text, so HDR gets the same wrap_decode (SDR content at the fixed bar white)."
+cache = "thread-local HashMap<(key, px), Option<MemoryRenderBuffer>> (failures cached as None), cleared at 256. Reusing the buffer keeps the element id stable for damage. Rasterized at output scale."
+decode = "SVG/SVGZ: resvg (no default features, so no text) + tiny-skia; PNG/JPEG: image crate; both fitted to the square (CatmullRom for rasters). Dependencies added: resvg 0.47 (default-features off), freedesktop-icons 0.4."
+pure = "argb_to_rgba (network byte order A,R,G,B -> straight RGBA), best_pixmap(sizes, target) (smallest edge >= target, else largest, skips non-positive, ties earliest)."
+gaps = "XPM and other formats are not decoded (draw nothing). Registry clear can drop a key still in a tweening scene (it then draws nothing until the next scene). Not run live."
+
+[tray]
+file = "src/bar_tray.rs: bus thread + TrayModule. Module named 'tray' in KNOWN_MODULES/build_module. uses_status() = true; the thread calls bar_status::bump() (which wakes the render loop) after every publish."
+thread = "'bar-tray' started by TrayModule::new via ensure_started; async_io::block_on over one zbus session connection. One event channel (async_channel) is the single writer: Register, Unregister, NameOwner, ItemSignal, Call. Forwarder tasks (MessageStream::for_match_rule, spawned on the connection executor) feed it: NameOwnerChanged, org.kde.StatusNotifierItem signals, org.kde.StatusNotifierWatcher signals. No bus: run() returns, STATE stays empty."
+watcher_or_host = "The connection serves org.kde.StatusNotifierWatcher at /StatusNotifierWatcher, then request_name_with_flags(DoNotQueue). Owned: this process is the watcher (RegisterStatusNotifierItem/Host, RegisteredStatusNotifierItems, IsStatusNotifierHostRegistered, ProtocolVersion, the four signals). Taken (stopgap waybar): request our host name org.freedesktop.StatusNotifierHost-<pid>-rubix, call RegisterStatusNotifierHost on the owner, read RegisteredStatusNotifierItems and mirror its Registered/Unregistered signals. When the watcher name vanishes in host-only mode the thread tries to take it over and seeds its list from the items it has."
+lifetime = "Items are keyed (service, path); registration with a bare name uses /StatusNotifierItem, with a path uses the sender. GetNameOwner is checked on add; a NameOwnerChanged to empty for the service or its unique owner drops its items (and emits Unregistered when we are the watcher)."
+props = "One fdo Properties.GetAll per read (3s timeout): Id, Title, Status, IconName, IconPixmap, AttentionIconName, AttentionIconPixmap, IconThemePath, ToolTip, ItemIsMenu, Menu. NewIcon/NewAttentionIcon/NewOverlayIcon/NewStatus/NewTitle/NewToolTip/NewIconThemePath re-read the whole item (a GetAll, not one property)."
+icon_lookup = "resolve_icon (on the bus thread): absolute IconName path; IconThemePath (flat or hicolor-shaped, 4 levels, SVG first else the raster nearest 64px); user theme from gtk-3.0/settings.ini gtk-icon-theme-name through freedesktop-icons (size 64, hicolor fallback). Item icon = resolved file, else the best pixmap (picked in scene() for 2x the icon size). NeedsAttention uses the attention icon when it has one. No icon at all draws a muted dot."
+module = "TrayModule: items filtered (Passive and [bar.tray] hidden by id/title, case-insensitive) and sorted (order, id) in tick. size_request is always slots icons + spacing (ModuleContext.spacing = [bar] spacing, new field), whatever the item count. Icon size = icon_size or thickness-8. Scene shows only the window [offset, offset+slots): keyed per item (hash of service+path), so kept icons slide and entering/leaving ones fade through the scene diff. A 2px accent mark at an end shows hidden icons that way. Offset is clamped in tick."
+events = "Left click: Activate(x,y) (ContextMenu for ItemIsMenu items); middle: SecondaryActivate; right: ContextMenu(x,y) (TODO(6b) in code); calls run as detached tasks with a 3s timeout. The wheel scrolls the window one icon per step (clamped, no wrap) and never calls SNI Scroll. Hover sets the tooltip item: ToolTip title (+ text, tags stripped), else Title, else Id. x,y passed are module-local, not screen coordinates."
+config = "[bar.tray] slots (default 5, 1..=64), icon_size, hidden; size/min_size/max_size on every module table (see [lengths]). config.rs BarTrayConfig/RawBarTray, config_loader.rs BAR_TRAY_SCHEMA, documented in config/default/bar.toml."
+gaps = "Not run live. An empty tray still reserves its slots (and gets a pill if the style has one). Entering icons fade rather than slide in. Activate/ContextMenu coordinates are not screen positions. Overlay icons are not drawn. Pixmaps are assumed straight ARGB."
+
+[lengths]
+config = "config.rs ModuleLength{size,min,max}::apply(request) (size wins, else clamp to [min,max]); BarModuleConfigs.lengths: BTreeMap keyed 'clock','cpu','memory','minimap','volume','network','tray','custom.<name>' (only non-default entries). size/min_size/max_size are Option<f32> fields of every Raw module struct and in each schema; documented once in config/default/bar.toml."
+runtime = "bar_runtime.rs PlacedModule.length is looked up at build_modules; relayout applies it to size_request before layout_slots. Modules get the resulting length in scene()."
+stretch = "Volume's level bar now fills length minus icon and percent (both orientations; on vertical edges size is the bar's height). cpu/memory/custom horizontal level bars already filled the length; on vertical edges they run across the edge, so they do not stretch."
+
+[gaps_6b]
+dbusmenu = "Replace the right-click ContextMenu call in bar_tray.rs (TODO(6b)) with the item's dbusmenu: TrayItem.menu holds the object path (com.canonical.dbusmenu). GetLayout builds a MenuItem tree (ids = dbusmenu ids), returned as ModuleAction::OpenMenu with a new MenuSource::Tray{service,path}; add its arm in RubixState::activate_menu_item."
+protocol = "Call AboutToShow(id) before showing a submenu/menu; on pick send Event(id, 'clicked', 0, timestamp); refresh the open menu on LayoutUpdated and ItemsPropertiesUpdated signals (bus thread forwarders like the item ones). Menu rows still have no icons in MenuItem."
+fallbacks = "ItemIsMenu items without a Menu path should keep calling ContextMenu; items with no dbusmenu fall back to ContextMenu too."

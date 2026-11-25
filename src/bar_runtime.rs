@@ -64,6 +64,8 @@ struct PlacedModule {
     /// as of the last layout: what pointer events are translated with.
     origin: (f32, f32),
     edge: Option<EdgeInfo>,
+    /// `size`/`min_size`/`max_size` applied to the module's request.
+    length: crate::config::ModuleLength,
 }
 
 /// Everything that decides which modules exist. A change rebuilds them.
@@ -266,6 +268,7 @@ impl BarRuntime {
             anim_duration: inp.default_duration,
             text: inp.text,
             custom: inp.custom,
+            spacing: inp.cfg.style.spacing,
         };
         let mut dirty = false;
 
@@ -604,7 +607,7 @@ fn build_modules(setup: &Setup, ctx: &ModuleContext) -> Vec<PlacedModule> {
                 module.tick(ctx);
                 let next_tick = module.next_tick(ctx);
                 let custom_version = module.custom_instance().map(|n| ctx.custom.version(n)).or_else(|| module.uses_audio().then(crate::bar_audio::version)).or_else(|| module.uses_status().then(crate::bar_status::version)).unwrap_or(0);
-                out.push(PlacedModule { side, slot, module, next_tick, tween: SceneTween::default(), custom_version, origin: (0.0, 0.0), edge: None });
+                out.push(PlacedModule { side, slot, module, next_tick, tween: SceneTween::default(), custom_version, origin: (0.0, 0.0), edge: None, length: setup.configs.lengths.get(name.as_str()).copied().unwrap_or_default() });
             }
         }
     }
@@ -661,7 +664,7 @@ fn relayout(bar: &mut OutputBar, inp: &OutputInputs, ctx: &ModuleContext) {
                 Slot::Center => 1,
                 Slot::End => 2,
             };
-            sizes[s].push(bar.modules[i].module.size_request(ctx, &edge) + 2.0 * inset);
+            sizes[s].push(bar.modules[i].length.apply(bar.modules[i].module.size_request(ctx, &edge)) + 2.0 * inset);
             slot_members[s].push(i);
         }
         let layout = layout_slots(axis_len, style.edge_padding, style.spacing, &sizes[0], &sizes[1], &sizes[2]);

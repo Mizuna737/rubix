@@ -110,8 +110,8 @@ pub(crate) enum ItemKind {
     /// A hollow rounded rect: only the ring `width` px thick inside `rect`.
     Outline { radii: [f32; 4], color: Rgba, width: f32, nits: Option<f32> },
     Text { text: String, font: FontStyle, color: Rgba },
-    /// Image handle plus the pixel size wanted. Not drawn until the tray (phase 6).
-    #[allow(dead_code)]
+    /// A `bar_icons::register` key plus the edge, in logical px, to rasterize it at (times the
+    /// output scale). Drawn at the item's rect.
     Icon { image: u64, size: f32 },
 }
 

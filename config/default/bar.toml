@@ -120,6 +120,16 @@ edge_padding = 10
 # pill_padding = 4
 
 # Per-module settings.
+# ---- Module lengths ----
+# Every built-in module and every [bar.custom.<name>] table takes, in logical px
+# along the edge (on a vertical edge that is the height):
+#   size      Fixes the module's length outright.
+#   min_size  Otherwise the module's own length is raised to at least this ...
+#   max_size  ... and held to at most this.
+# Content that does not fit is clipped. Volume's level bar and the level bars
+# of cpu, memory and custom modules stretch to the length they are given.
+# Example: [bar.volume] size = 160
+
 # ---- Menu entries ----
 # Every built-in module (clock, cpu, memory, volume, minimap, network) takes
 # [[bar.<module>.menu]] entries, shown in its right-click menu after the
@@ -248,6 +258,23 @@ show_percent = true
 # On HDR outputs the level bar can rise above SDR white; see [bar.cpu].
 # level_bar_nits = 600
 level_bar_nits_track = true
+
+[bar.tray]
+# Status icons from running apps (StatusNotifierItem). Left click activates the
+# app (or opens its menu for menu-only items), middle click is the secondary
+# action, the wheel scrolls, right click opens the context menu. Hover shows the
+# app's tooltip. Icons are spaced by [bar] spacing. Items that report Passive
+# are hidden; NeedsAttention items show their attention icon.
+# Icon slots the tray always reserves along the edge, however many apps are
+# running, so the modules beside it never move. With more apps than slots the
+# wheel scrolls the visible window one icon per step (it stops at the ends and
+# never reaches the apps); a thin mark at an end shows hidden icons that way.
+# `size` (see "Module lengths") overrides the length slots give.
+slots = 5
+# Icon edge in px; by default it fits the bar's thickness.
+# icon_size = 20
+# Item ids or titles that are never shown, e.g. ["nm-applet", "Bluetooth"].
+hidden = []
 
 [bar.network]
 # The primary interface is the default route with the lowest metric. Wired or

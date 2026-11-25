@@ -347,6 +347,36 @@ pub struct BarMemoryConfig {
     pub emphasis_color: Option<Color32F>,
 }
 
+/// A module's optional `size`, `min_size` and `max_size`: lengths along the
+/// edge in logical px, applied to its size request by the runtime.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModuleLength {
+    pub size: Option<f32>,
+    pub min: Option<f32>,
+    pub max: Option<f32>,
+}
+
+impl ModuleLength {
+    /// `size` fixes the length; otherwise the request is clamped to [min, max].
+    pub(crate) fn apply(&self, request: f32) -> f32 {
+        match self.size {
+            Some(size) => size,
+            None => request.max(self.min.unwrap_or(0.0)).min(self.max.unwrap_or(f32::INFINITY)),
+        }
+    }
+}
+
+/// `[bar.tray]`: the StatusNotifierItem tray.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarTrayConfig {
+    /// Icon slots reserved along the edge, whatever the item count.
+    pub slots: usize,
+    /// Icon edge in logical px; `None` fits the bar's thickness.
+    pub icon_size: Option<f32>,
+    /// Item ids or titles that are never shown.
+    pub hidden: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarVolumeConfig {
     pub step: f32,
@@ -394,6 +424,12 @@ pub struct BarNetworkConfig {
     pub on_click: Option<String>,
     pub status_interval_s: u64,
     pub vpn: Vec<BarVpnConfig>,
+}
+
+impl Default for BarTrayConfig {
+    fn default() -> Self {
+        Self { slots: 5, icon_size: None, hidden: Vec::new() }
+    }
 }
 
 impl Default for BarNetworkConfig {
@@ -486,6 +522,9 @@ pub struct BarModuleConfigs {
     pub minimap: BarMinimapConfig,
     pub volume: BarVolumeConfig,
     pub network: BarNetworkConfig,
+    pub tray: BarTrayConfig,
+    /// `size`/`min_size`/`max_size` per module name (`custom.<name>` for custom instances).
+    pub lengths: std::collections::BTreeMap<String, ModuleLength>,
     pub menus: BarModuleMenus,
     pub custom: std::collections::BTreeMap<String, BarCustomConfig>,
 }
@@ -1074,6 +1113,9 @@ struct RawBarVpn {
 
 #[derive(Deserialize, Default, Clone)]
 struct RawBarNetwork {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
     interval_ms: Option<u64>,
     ignore_interfaces: Option<Vec<String>>,
     show_rates: Option<bool>,
@@ -1090,6 +1132,9 @@ struct RawBarNetwork {
 
 #[derive(Deserialize, Default, Clone)]
 struct RawBarClock {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
     format: Option<String>,
     #[serde(default)]
     menu: Vec<RawBarMenuEntry>,
@@ -1097,6 +1142,9 @@ struct RawBarClock {
 
 #[derive(Deserialize, Default, Clone)]
 struct RawBarMinimap {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
     max_depth: Option<u32>,
     cell_width: Option<f32>,
     cell_height: Option<f32>,
@@ -1113,7 +1161,21 @@ struct RawBarMinimap {
 }
 
 #[derive(Deserialize, Default, Clone)]
+struct RawBarTray {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
+    slots: Option<usize>,
+    icon_size: Option<f32>,
+    #[serde(default)]
+    hidden: Vec<String>,
+}
+
+#[derive(Deserialize, Default, Clone)]
 struct RawBarVolume {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
     step: Option<f32>,
     max_volume: Option<f32>,
     show_percent: Option<bool>,
@@ -1126,6 +1188,9 @@ struct RawBarVolume {
 
 #[derive(Deserialize, Default, Clone)]
 struct RawBarCpu {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
     interval_ms: Option<u64>,
     format: Option<String>,
     level_bar: Option<bool>,
@@ -1139,6 +1204,9 @@ struct RawBarCpu {
 
 #[derive(Deserialize, Default, Clone)]
 struct RawBarCustom {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
     exec: Option<String>,
     on_click: Option<String>,
     on_click_right: Option<String>,
@@ -1155,6 +1223,9 @@ struct RawBarCustom {
 
 #[derive(Deserialize, Default, Clone)]
 struct RawBarMemory {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
     interval_ms: Option<u64>,
     format: Option<String>,
     level_bar: Option<bool>,
@@ -1309,6 +1380,7 @@ struct RawBar {
     minimap: Option<RawBarMinimap>,
     volume: Option<RawBarVolume>,
     network: Option<RawBarNetwork>,
+    tray: Option<RawBarTray>,
     #[serde(default)]
     custom: HashMap<String, RawBarCustom>,
     // Singular to match the `[bar.output."<name>"]` header, same convention as
@@ -2354,7 +2426,7 @@ fn resolve_bar(raw: RawBar) -> BarConfig {
             (name, resolved)
         })
         .collect();
-    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.volume, &raw.network, &raw.custom);
+    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.volume, &raw.network, &raw.tray, &raw.custom);
     let mut defaults = defaults;
     let mut outputs: HashMap<String, BarOutputConfig> = outputs;
     prune_undefined_custom(&mut defaults.modules, &module_configs.custom, "");
@@ -2374,6 +2446,7 @@ fn resolve_bar_module_configs(
     minimap: &Option<RawBarMinimap>,
     volume: &Option<RawBarVolume>,
     network: &Option<RawBarNetwork>,
+    tray: &Option<RawBarTray>,
     custom: &HashMap<String, RawBarCustom>,
 ) -> BarModuleConfigs {
     let (network_cfg, network_menu) = resolve_bar_network(network);
@@ -2383,6 +2456,7 @@ fn resolve_bar_module_configs(
     let memory = memory.clone().unwrap_or_default();
     let minimap = minimap.clone().unwrap_or_default();
     let volume = volume.clone().unwrap_or_default();
+    let tray = tray.clone().unwrap_or_default();
     let size = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(1.0);
     let emphasis_above = |v: Option<f32>| v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
     let emphasis_color = |name: &str, text: &Option<String>| {
@@ -2437,7 +2511,31 @@ fn resolve_bar_module_configs(
         minimap: resolve_menu_entries("minimap", &minimap.menu),
         network: network_menu,
     };
+    let length = |name: String, size: Option<f32>, min: Option<f32>, max: Option<f32>| {
+        let ok = |v: Option<f32>| v.filter(|v| v.is_finite() && *v >= 0.0);
+        (name, ModuleLength { size: ok(size), min: ok(min), max: ok(max) })
+    };
+    let net = network.clone().unwrap_or_default();
+    let mut lengths: std::collections::BTreeMap<String, ModuleLength> = [
+        length("clock".into(), clock.size, clock.min_size, clock.max_size),
+        length("cpu".into(), cpu.size, cpu.min_size, cpu.max_size),
+        length("memory".into(), memory.size, memory.min_size, memory.max_size),
+        length("minimap".into(), minimap.size, minimap.min_size, minimap.max_size),
+        length("volume".into(), volume.size, volume.min_size, volume.max_size),
+        length("network".into(), net.size, net.min_size, net.max_size),
+        length("tray".into(), tray.size, tray.min_size, tray.max_size),
+    ]
+    .into_iter()
+    .filter(|(_, l)| *l != ModuleLength::default())
+    .collect();
+    for (name, raw) in custom {
+        let (name, l) = length(format!("custom.{name}"), raw.size, raw.min_size, raw.max_size);
+        if l != ModuleLength::default() {
+            lengths.insert(name, l);
+        }
+    }
     BarModuleConfigs {
+        lengths,
         network: network_cfg,
         menus,
         custom: custom_out,
@@ -2472,6 +2570,11 @@ fn resolve_bar_module_configs(
             level_bar_nits_track: cpu.level_bar_nits_track.unwrap_or(true),
             emphasis_above: emphasis_above(cpu.emphasis_above),
             emphasis_color: emphasis_color("cpu", &cpu.emphasis_color),
+        },
+        tray: BarTrayConfig {
+            slots: tray.slots.unwrap_or(5).clamp(1, 64),
+            icon_size: tray.icon_size.filter(|v| v.is_finite() && *v >= 1.0),
+            hidden: tray.hidden.clone(),
         },
         volume: BarVolumeConfig {
             step: size(volume.step, 5.0),

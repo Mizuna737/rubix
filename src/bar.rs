@@ -137,7 +137,6 @@ thread_local! {
     static SHAPE_CACHE: RefCell<HashMap<(String, usize, u64), (ShapeInputs, PixelShaderElement)>> =
         RefCell::new(HashMap::new());
     static SHAPE_PROGRAM: RefCell<Option<Option<GlesPixelProgram>>> = const { RefCell::new(None) };
-    static ICON_WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
     // Compiled once; a failure is remembered so it warns once, not per frame.
     static FILL_PROGRAM: RefCell<Option<Option<GlesPixelProgram>>> = const { RefCell::new(None) };
@@ -394,9 +393,32 @@ where
                         Err(e) => tracing::warn!("bar text import failed: {e:?}"),
                     }
                 }
-                ItemKind::Icon { .. } => {
-                    if !ICON_WARNED.replace(true) {
-                        tracing::warn!("bar icons are not drawn yet; the tray lands in a later phase");
+                ItemKind::Icon { image, size } => {
+                    let alpha = v.alpha.clamp(0.0, 1.0);
+                    if alpha <= 0.0 || v.rect.w <= 0.0 || v.rect.h <= 0.0 {
+                        continue;
+                    }
+                    let px = (size.max(1.0) as f64 * scale).round().max(1.0) as u32;
+                    let Some(buffer) = crate::bar_icons::texture(*image, px) else { continue };
+                    let loc = Point::<f64, Physical>::from((
+                        (v.rect.x as f64 * scale).round(),
+                        (v.rect.y as f64 * scale).round(),
+                    ));
+                    let logical = Size::<i32, Logical>::from((
+                        (v.rect.w as f64).round().max(1.0) as i32,
+                        (v.rect.h as f64).round().max(1.0) as i32,
+                    ));
+                    match MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        loc,
+                        &buffer,
+                        Some(alpha),
+                        None,
+                        Some(logical),
+                        Kind::Unspecified,
+                    ) {
+                        Ok(element) => out.push(RubixRenderElement::Memory(element)),
+                        Err(e) => tracing::warn!("bar icon import failed: {e:?}"),
                     }
                 }
             }
