@@ -178,3 +178,33 @@ when phase 7 lands.
 ## Ownership
 - Minimap: Max sets what it shows and how it maps to the grid. Those decisions
   are recorded above. Claude builds the drawing and the animation hookup.
+
+## Map view (phase 8, after the tray)
+The minimap expands into a full map: a built-in switcher and launcher that
+replaces rofi's Alt+Tab and launcher.
+- **Opening:** clicking the minimap or a keybind opens it. It grows out of the
+  minimap, the cells tweening up into full panels through the same keyed scene
+  engine, and reverses on close.
+- **Placement:** it is anchored to the minimap and grows away from the minimap's
+  edge, so it works for a minimap on any edge, side or corner. Its size is
+  configurable per output.
+- **Layout:** the minimap's stacked columns at a readable size. Each group
+  panel lists its windows as icon + title, with the focused one highlighted.
+  Empty groups are hollow slots, the visible band is framed, and the active row
+  sits on the center line.
+- **Navigation:**
+  - Tab cycles windows most-recent-first, and releasing the modifier commits.
+  - The arrow keys switch to spatial navigation, mirroring the grid keybinds:
+    left/right between columns, up/down between groups and windows.
+  - Committing focuses the window through the normal reveal transition.
+  - Recent-first ordering needs a focus history; build it to be shared with v1
+    nav-history.
+- **Search** works like Max's rofi launcher:
+  - typing filters both open windows and launchable apps (desktop entries)
+  - open windows rank first, then apps
+  - matching windows stay lit in the map and the rest dim
+  - Enter focuses the window or launches the app
+- **Possible extras:** close a window from the map; pick a window up and drop it
+  on another cell to move it.
+- **Prerequisites:** icon-theme lookup (built for the tray in phase 6), and
+  read-only window titles and app ids from the grid.
