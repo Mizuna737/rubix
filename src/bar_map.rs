@@ -348,9 +348,12 @@ pub(crate) enum MapCommand {
 /// non-empty query, whose result list takes Up/Down and Enter.
 pub(crate) fn map_command(keys: BarMapKeys, searching: bool, has_query: bool, key: MapKey) -> MapCommand {
     let vim = keys == BarMapKeys::Vim;
+    // Vim's normal mode drives the map even with a query kept; the result
+    // list only takes keys while typing.
+    let in_results = has_query && (searching || !vim);
     match key {
-        MapKey::Nav(NavKey::Up) => if has_query { MapCommand::ResultMove(-1) } else { MapCommand::Move(Dir::Up) },
-        MapKey::Nav(NavKey::Down) => if has_query { MapCommand::ResultMove(1) } else { MapCommand::Move(Dir::Down) },
+        MapKey::Nav(NavKey::Up) => if in_results { MapCommand::ResultMove(-1) } else { MapCommand::Move(Dir::Up) },
+        MapKey::Nav(NavKey::Down) => if in_results { MapCommand::ResultMove(1) } else { MapCommand::Move(Dir::Down) },
         MapKey::Nav(NavKey::Left) => if searching && has_query { MapCommand::None } else { MapCommand::Move(Dir::Left) },
         MapKey::Nav(NavKey::Right) => if searching && has_query { MapCommand::None } else { MapCommand::Move(Dir::Right) },
         MapKey::Nav(NavKey::Enter) => if vim && searching && !has_query { MapCommand::EndSearch } else { MapCommand::Commit },
@@ -1536,7 +1539,7 @@ impl RubixState {
                 self.map_begin_close();
                 true
             }
-            MapCommand::Commit if !map.query.is_empty() => {
+            MapCommand::Commit if !map.query.is_empty() && (map.searching || map.keys != BarMapKeys::Vim) => {
                 let i = map.result_sel;
                 self.map_commit_result(i)
             }

@@ -325,7 +325,9 @@ fn vim_search_with_a_query_commits_and_escape_keeps_the_query() {
     assert_eq!(k(true, MapKey::Nav(NavKey::Escape)), MapCommand::EndSearch);
     assert_eq!(k(true, MapKey::Nav(NavKey::Down)), MapCommand::ResultMove(1));
     assert_eq!(k(true, MapKey::Ctrl('u')), MapCommand::ClearQuery);
-    assert_eq!(k(false, MapKey::Nav(NavKey::Enter)), MapCommand::Commit, "the kept results still commit");
+    assert_eq!(k(false, MapKey::Nav(NavKey::Enter)), MapCommand::Commit, "commits the map selection");
+    assert_eq!(k(false, MapKey::Nav(NavKey::Down)), MapCommand::Move(Dir::Down), "arrows move in the map");
+    assert_eq!(k(false, MapKey::Char('/')), MapCommand::StartSearch, "re-enters the kept search");
     assert_eq!(k(false, MapKey::Nav(NavKey::Escape)), MapCommand::Close);
     assert_eq!(k(false, MapKey::Char('j')), MapCommand::Move(Dir::Down), "back to navigating the map");
 }
