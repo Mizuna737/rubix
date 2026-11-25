@@ -22,6 +22,7 @@ use crate::state::{PointerWarp, RubixState};
 const PANEL_W: f32 = 260.0;
 const MIN_SCALE: f32 = 0.6;
 const PANEL_GAP: f32 = 8.0;
+const MAX_PANEL_H: f32 = 0.6;
 const PANEL_PAD: f32 = 6.0;
 const MAP_PAD: f32 = 10.0;
 const MIN_MAP: f32 = 120.0;
@@ -34,6 +35,8 @@ const MAP_RADIUS: f32 = 12.0;
 const PANEL_RADIUS: f32 = 8.0;
 const ROW_RADIUS: f32 = 5.0;
 const ICON_GAP: f32 = 6.0;
+const TILE_RADIUS: f32 = 3.0;
+const MIN_TEXT_W: f32 = 24.0;
 const ROW_PAD_X: f32 = 6.0;
 const ELLIPSIS: &str = "\u{2026}";
 
@@ -64,6 +67,11 @@ pub(crate) struct MapData {
     /// Fullscreen windows owned by this output, outside the grid.
     pub fullscreen: Vec<u32>,
     pub focused: Option<u32>,
+    /// One column slot of the real output (usable width / visible columns, usable height), in pixels.
+    pub slot: (f32, f32),
+    /// Every tiled window's rect inside its group's slot, as the compositor would tile it
+    /// (x, y, w, h). Computed for all groups, on screen or not.
+    pub rects: HashMap<u32, [f32; 4]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -89,9 +97,16 @@ pub(crate) fn collect_inputs(state: &RubixState, output: &str, grid: Option<&cra
     if let Some(m) = grid {
         data.band = m.band();
         data.focus_col = m.active_column();
+        let slots = m.visible_columns().max(1) as u32;
+        if let Some(b) = state.output_bounds_for(m.id) {
+            data.slot = ((b.width / slots) as f32, b.height as f32);
+        }
         for c in m.columns() {
             let groups: Vec<Vec<u32>> = c.groups().iter().map(|g| g.window_ids()).collect();
             groups.iter().flatten().for_each(|&id| note(id));
+            for g in c.groups() {
+                data.rects.extend(slot_rects(g.layout.as_ref(), data.slot, state.config.outer_gap, state.config.inner_gap));
+            }
             data.cols.push(ColData { id: c.id(), active: c.active_row(), groups });
         }
     }
@@ -106,6 +121,37 @@ pub(crate) fn collect_inputs(state: &RubixState, output: &str, grid: Option<&cra
     full.iter().for_each(|&id| note(id));
     data.fullscreen = full;
     MapInputs { data, windows }
+}
+
+/// Where each window of a group's split tree sits inside one column slot, tiled exactly as
+/// `Monitor::compute_layout` tiles the active group of a column (the same edge inset and
+/// `geometry::compute_layout`), but against a virtual rect at the origin.
+pub(crate) fn slot_rects(
+    layout: Option<&crate::model::tiling::TilingNode>,
+    slot: (f32, f32),
+    outer_gap: u32,
+    inner_gap: u32,
+) -> Vec<(u32, [f32; 4])> {
+    use crate::model::geometry::{compute_layout, Rect};
+    let Some(layout) = layout else { return Vec::new() };
+    let (sw, sh) = (slot.0.max(0.0) as u32, slot.1.max(0.0) as u32);
+    let side = outer_gap / 2;
+    let bounds = Rect { x: side, y: outer_gap, width: sw.saturating_sub(2 * side), height: sh.saturating_sub(2 * outer_gap) };
+    compute_layout(layout, bounds, inner_gap)
+        .into_iter()
+        .map(|(id, r)| (id, [r.x as f32, r.y as f32, r.width as f32, r.height as f32]))
+        .collect()
+}
+
+/// A window's slot rect scaled into its group's `panel` on the map.
+pub(crate) fn scale_into_panel(panel: LocalRect, slot: (f32, f32), r: [f32; 4]) -> LocalRect {
+    let (kx, ky) = (panel.w / slot.0.max(1.0), panel.h / slot.1.max(1.0));
+    LocalRect::new(panel.x + r[0] * kx, panel.y + r[1] * ky, (r[2] * kx).max(1.0), (r[3] * ky).max(1.0))
+}
+
+/// The slot the panels mimic; a 16:9 stand-in until the output reports one.
+fn slot_of(data: &MapData) -> (f32, f32) {
+    if data.slot.0 >= 1.0 && data.slot.1 >= 1.0 { data.slot } else { (640.0, 360.0) }
 }
 
 // ---- navigation ----
@@ -435,12 +481,11 @@ fn layout_grid(p: &LayoutParams, layout: &mut MapLayout, sel: Option<Loc>) {
     let anchor_col = sel_cell.map_or(data.focus_col, |(c, _)| c).min(n - 1);
     let range = col_window(n, cols_fit, anchor_col);
 
-    let row_h = p.cfg.row_height * scale;
-    let pad = PANEL_PAD * scale;
-    let k_cap = (((grid.h - 2.0 * FRAME_PAD - 2.0 * pad) / row_h).floor() as usize).max(1);
-    let k_max = data.cols[range.clone()].iter().flat_map(|c| c.groups.iter().map(Vec::len)).max().unwrap_or(1).max(1);
-    let k = k_max.min(k_cap);
-    let panel_h = k as f32 * row_h + 2.0 * pad;
+    let slot = slot_of(data);
+    let aspect = slot.1 / slot.0;
+    let panel_h = (panel_w * aspect).min(((grid.h - 2.0 * FRAME_PAD) * MAX_PANEL_H).max(1.0));
+    let panel_w = panel_h / aspect;
+    let scale = (panel_w / PANEL_W).clamp(MIN_SCALE, 1.0);
     let m = Metrics { along: panel_w, across: panel_h, gap: PANEL_GAP, extent: grid.h, max_depth: None };
     let depth = m.depth_limit() as i64;
 
@@ -478,18 +523,9 @@ fn layout_grid(p: &LayoutParams, layout: &mut MapLayout, sel: Option<Loc>) {
         if (cell.col == 0 && layout.clipped.0) || (cell.col + 1 == range.len() && layout.clipped.1) {
             fade = fade.min(FADE);
         }
-        let sel_idx = sel_cell.filter(|&(c, g)| c == col_idx && g == row).and_then(|_| match sel {
-            Some(Loc::Tile { w, .. }) => Some(w),
-            _ => None,
-        });
-        let shown = visible_range(group.len(), k, sel_idx);
-        let rows = shown
-            .clone()
-            .enumerate()
-            .map(|(i, wi)| RowLayout {
-                id: group[wi],
-                rect: LocalRect::new(rect.x + pad, rect.y + pad + i as f32 * row_h, rect.w - 2.0 * pad, row_h),
-            })
+        let rows = group
+            .iter()
+            .map(|&id| RowLayout { id, rect: scale_into_panel(rect, slot, data.rects.get(&id).copied().unwrap_or([0.0, 0.0, slot.0, slot.1])) })
             .collect();
         layout.panels.push(PanelLayout { key: cell.key, rect, filled: !group.is_empty(), fade, rows });
     }
@@ -664,7 +700,7 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
     }
     for panel in &layout.panels {
         for row in &panel.rows {
-            window_row(&mut grid, p, row, panel.fade, layout.scale);
+            window_row(&mut grid, p, row, panel.fade, layout.scale, true);
         }
     }
     grid.clip_to(&layout.grid);
@@ -687,7 +723,7 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
             ItemKind::Text { text: label.to_owned(), font, color: colors.muted },
         );
         for row in &strip.rows {
-            window_row(&mut s, p, row, 1.0, 1.0);
+            window_row(&mut s, p, row, 1.0, 1.0, false);
         }
         s.clip_to(&strip.rect);
         scene.items.extend(s.items);
@@ -695,11 +731,18 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
     scene
 }
 
-fn window_row(scene: &mut BarScene, p: &SceneParams, row: &RowLayout, fade: f32, scale: f32) {
+fn window_row(scene: &mut BarScene, p: &SceneParams, row: &RowLayout, fade: f32, scale: f32, tile: bool) {
     let colors = p.colors;
     let base = K_WIN | ((row.id as u64) << 4);
     let r = row.rect;
     let focused = p.data.focused == Some(row.id);
+    if tile {
+        scene.push(
+            base | 4,
+            LocalRect::new(r.x + 1.0, r.y + 1.0, (r.w - 2.0).max(1.0), (r.h - 2.0).max(1.0)),
+            ItemKind::Shape { radii: [TILE_RADIUS; 4], color: alpha(colors.text, 0.12 * fade), nits: None },
+        );
+    }
     if focused {
         scene.push(
             base | 3,
@@ -715,19 +758,55 @@ fn window_row(scene: &mut BarScene, p: &SceneParams, row: &RowLayout, fade: f32,
             AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() },
         );
     }
-    let info = p.windows.get(&row.id);
-    let icon_size = (p.cfg.icon_size * scale).min(r.h - 2.0).max(1.0);
+    let plan = plan_row(r, p.windows.get(&row.id), scale, p.cfg.icon_size, colors, p.text);
+    if let Some((key, rect, size)) = plan.icon {
+        scene.push(base | 1, rect, ItemKind::Icon { image: key, size });
+    }
+    if let Some((label, rect, font)) = plan.text {
+        let color = if focused { p.focus } else { colors.text };
+        scene.push(base, rect, ItemKind::Text { text: label, font, color: alpha(color, fade) });
+    }
+}
+
+struct RowPlan {
+    icon: Option<(u64, LocalRect, f32)>,
+    text: Option<(String, LocalRect, FontStyle)>,
+    /// The whole title is on screen, untruncated.
+    complete: bool,
+}
+
+/// What a window rect shows: its icon and title when they fit, the title cut with an ellipsis
+/// or dropped when the rect is too small.
+fn plan_row(r: LocalRect, info: Option<&WindowInfo>, scale: f32, icon_size: f32, colors: &PopupColors, text: &dyn TextMetrics) -> RowPlan {
+    let icon_size = (icon_size * scale).min(r.h - 2.0).max(1.0);
     let mut x = r.x + ROW_PAD_X;
-    if let Some(key) = info.and_then(|i| i.app_id.as_deref()).and_then(app_icon) {
-        scene.push(base | 1, LocalRect::new(x, r.y + (r.h - icon_size) / 2.0, icon_size, icon_size), ItemKind::Icon { image: key, size: icon_size });
-        x += icon_size + ICON_GAP;
+    let mut icon = None;
+    if r.w >= icon_size + 2.0 * ROW_PAD_X && r.h >= icon_size + 2.0 {
+        if let Some(key) = info.and_then(|i| i.app_id.as_deref()).and_then(app_icon) {
+            icon = Some((key, LocalRect::new(x, r.y + (r.h - icon_size) / 2.0, icon_size, icon_size), icon_size));
+            x += icon_size + ICON_GAP;
+        }
     }
     let font = FontStyle { family: colors.font.family.clone(), size: colors.font.size * scale };
-    let max_w = (r.x + r.w - ROW_PAD_X - x).max(1.0);
-    let label = truncate_to(&row_label(info), max_w, &|t| p.text.measure(t, &font).0);
-    let (tw, th) = p.text.measure(&label, &font);
-    let color = if focused { p.focus } else { colors.text };
-    scene.push(base, LocalRect::new(x, r.y + (r.h - th) / 2.0, tw, th), ItemKind::Text { text: label, font, color: alpha(color, fade) });
+    let max_w = r.x + r.w - ROW_PAD_X - x;
+    let full = row_label(info);
+    let (_, th) = text.measure(&full, &font);
+    if max_w < MIN_TEXT_W || th > r.h {
+        return RowPlan { icon, text: None, complete: false };
+    }
+    let label = truncate_to(&full, max_w, &|t| text.measure(t, &font).0);
+    let (tw, th) = text.measure(&label, &font);
+    let complete = label == full;
+    RowPlan { icon, text: Some((label, LocalRect::new(x, r.y + (r.h - th) / 2.0, tw, th), font)), complete }
+}
+
+/// The hover tooltip body for a window whose title is truncated or hidden: full title, then app id.
+fn tip_body(info: Option<&WindowInfo>) -> String {
+    let title = row_label(info);
+    match info.and_then(|i| i.app_id.as_deref()).filter(|a| !a.is_empty() && *a != title) {
+        Some(app) => format!("{title}\n{app}"),
+        None => title,
+    }
 }
 
 /// The map folding back into the minimap: the background and every panel shrink to their
@@ -757,6 +836,10 @@ pub(crate) struct MapState {
     /// From the last step; hit-testing and keys read these.
     pub layout: Option<MapLayout>,
     pub data: MapData,
+    /// The window rect the pointer rests on, and since when (tooltip delay).
+    pub hover: Option<(u32, Instant)>,
+    /// From the last step: the hovered window's full title, set only when the rect cuts it.
+    pub tip: Option<(LocalRect, String)>,
 }
 
 pub(crate) struct StepInputs<'a> {
@@ -778,6 +861,8 @@ pub(crate) struct StepInputs<'a> {
 pub(crate) fn step_map(map: &mut MapState, s: &StepInputs) -> Option<BarScene> {
     map.data = s.inputs.data.clone();
     if let Some(closed) = map.closing {
+        map.hover = None;
+        map.tip = None;
         if s.now >= closed + s.duration {
             return None;
         }
@@ -808,6 +893,13 @@ pub(crate) fn step_map(map: &mut MapState, s: &StepInputs) -> Option<BarScene> {
         cfg: s.cfg,
         opening: s.now < map.opened + s.duration,
         text: s.text,
+    });
+    map.tip = map.hover.and_then(|(id, _)| {
+        let (_, rect) = layout.panels.iter().flat_map(|p| &p.rows).find(|r| r.id == id).map(|r| (r.id, r.rect))?;
+        let rect = rect.clamped_to(&layout.grid)?;
+        let info = s.inputs.windows.get(&id);
+        let plan = plan_row(rect, info, layout.scale, s.cfg.icon_size, s.colors, s.text);
+        (!plan.complete).then(|| (rect, tip_body(info)))
     });
     map.layout = Some(layout);
     Some(scene)
@@ -858,6 +950,8 @@ impl RubixState {
             closing: None,
             layout: None,
             data: MapData::default(),
+            hover: None,
+            tip: None,
         });
         let serial = SERIAL_COUNTER.next_serial();
         let location = Point::from((origin.0 + (anchor.x + anchor.w / 2.0) as f64, origin.1 + (anchor.y + anchor.h / 2.0) as f64));
@@ -894,11 +988,20 @@ impl RubixState {
     }
 
     pub(crate) fn map_pointer_motion(&mut self, global: smithay::utils::Point<f64, smithay::utils::Logical>) {
-        if let MapHit::Row(id) = self.map_hit(global) {
-            if let Some(map) = self.bar_runtime.popup.map.as_mut().filter(|m| m.selected != Some(id)) {
-                map.selected = Some(id);
-                self.nudge_render();
-            }
+        let hit = self.map_hit(global);
+        let Some(map) = self.bar_runtime.popup.map.as_mut().filter(|m| m.closing.is_none()) else { return };
+        let over = if let MapHit::Row(id) = hit { Some(id) } else { None };
+        let mut redraw = false;
+        if map.hover.map(|(id, _)| id) != over {
+            map.hover = over.map(|id| (id, Instant::now()));
+            redraw = true;
+        }
+        if let Some(id) = over.filter(|&id| map.selected != Some(id)) {
+            map.selected = Some(id);
+            redraw = true;
+        }
+        if redraw {
+            self.nudge_render();
         }
     }
 
@@ -925,7 +1028,7 @@ impl RubixState {
                 true
             }
             MapHit::Row(id) if button == BTN_LEFT => {
-                self.bar_runtime.popup.map_commit = Some((id, PointerWarp::Stay));
+                self.bar_runtime.popup.map_commit = Some((id, PointerWarp::Follow));
                 self.map_begin_close();
                 true
             }
@@ -935,6 +1038,9 @@ impl RubixState {
 
     /// A key while the map is open. True when the map closed.
     pub(crate) fn map_key(&mut self, key: NavKey) -> bool {
+        if let Some(map) = self.bar_runtime.popup.map.as_mut() {
+            map.hover = None;
+        }
         match key {
             NavKey::Escape => {
                 self.map_begin_close();

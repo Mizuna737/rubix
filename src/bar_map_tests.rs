@@ -6,7 +6,7 @@ fn col(id: u32, active: usize, groups: &[&[u32]]) -> ColData {
 
 fn data(cols: Vec<ColData>, fullscreen: Vec<u32>) -> MapData {
     let n = cols.len();
-    MapData { cols, band: 0..n, focus_col: 0, fullscreen, focused: None }
+    MapData { cols, band: 0..n, focus_col: 0, fullscreen, focused: None, ..MapData::default() }
 }
 
 fn cfg() -> BarMapConfig {
@@ -213,4 +213,35 @@ fn the_selection_starts_on_the_focused_window_else_the_first() {
     assert_eq!(default_selection(&d), Some(1));
     assert_eq!(navigate(&d, Dir::Down, None, NavKey::Down), Some(1));
     assert_eq!(navigate(&data(vec![], vec![]), Dir::Down, None, NavKey::Down), None);
+}
+
+#[test]
+fn window_rects_scale_from_the_slot_into_the_panel() {
+    let panel = LocalRect::new(100.0, 50.0, 200.0, 100.0);
+    let r = scale_into_panel(panel, (1000.0, 500.0), [500.0, 250.0, 250.0, 125.0]);
+    assert_eq!((r.x, r.y, r.w, r.h), (200.0, 100.0, 50.0, 25.0));
+}
+
+#[test]
+fn a_split_tree_tiles_into_the_slot_with_its_ratio() {
+    use crate::model::tiling::{SplitDirection, TilingNode};
+    let tree = TilingNode::Split {
+        split_direction: SplitDirection::Horizontal,
+        split_ratio: 0.5,
+        left_child: Box::new(TilingNode::Leaf { window_id: 1 }),
+        right_child: Box::new(TilingNode::Leaf { window_id: 2 }),
+    };
+    let rects = slot_rects(Some(&tree), (1000.0, 500.0), 0, 0);
+    assert_eq!(rects, vec![(1, [0.0, 0.0, 500.0, 500.0]), (2, [500.0, 0.0, 500.0, 500.0])]);
+    assert!(slot_rects(None, (1000.0, 500.0), 0, 0).is_empty());
+}
+
+#[test]
+fn panels_take_the_slot_aspect_ratio() {
+    let mut d = data(vec![col(1, 0, &[&[1]])], vec![]);
+    d.slot = (800.0, 600.0);
+    let c = cfg();
+    let l = layout_map(&params(&d, &c, EdgeSide::Top, LocalRect::new(900.0, 0.0, 120.0, 30.0)));
+    let r = l.panels[0].rect;
+    assert!((r.w / r.h - 800.0 / 600.0).abs() < 0.01);
 }

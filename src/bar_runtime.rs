@@ -119,6 +119,8 @@ struct OutputBar {
     tooltip_tween: SceneTween,
     menu_tween: SceneTween,
     map_tween: SceneTween,
+    /// The map's hover tooltip, drawn above the map.
+    map_tip_tween: SceneTween,
 }
 
 #[derive(Default)]
@@ -337,6 +339,7 @@ impl BarRuntime {
         live |= bar.tooltip_tween.step(inp.now);
         live |= bar.menu_tween.step(inp.now);
         live |= bar.map_tween.step(inp.now);
+        live |= bar.map_tip_tween.step(inp.now);
         for placed in &mut bar.modules {
             live |= placed.tween.step(inp.now);
         }
@@ -363,7 +366,7 @@ impl BarRuntime {
     /// The tooltip and menu draw lists for `output`, tooltip first so the menu sits above it.
     pub(crate) fn popup_drawn(&self, output: &str) -> impl Iterator<Item = (usize, &[Drawn])> {
         self.outputs.get(output).into_iter().flat_map(|bar| {
-            [(0, bar.tooltip_tween.drawn()), (1, bar.menu_tween.drawn()), (2, bar.map_tween.drawn())]
+            [(0, bar.tooltip_tween.drawn()), (1, bar.menu_tween.drawn()), (2, bar.map_tween.drawn()), (3, bar.map_tip_tween.drawn())]
                 .into_iter()
                 .filter(|(_, d)| !d.is_empty())
         })
@@ -448,7 +451,11 @@ impl BarRuntime {
             .as_ref()
             .filter(|h| h.output == output && !h.elapsed)
             .map(|h| h.since + TOOLTIP_DELAY)
-            .or_else(|| self.popup.menu.as_ref().filter(|m| m.output == output).and_then(|m| m.stack.rest_due()));
+            .or_else(|| self.popup.menu.as_ref().filter(|m| m.output == output).and_then(|m| m.stack.rest_due()))
+            .or_else(|| {
+                let map = self.popup.map.as_ref().filter(|m| m.output == output)?;
+                map.tip.as_ref().zip(map.hover).map(|(_, (_, since))| since + TOOLTIP_DELAY).filter(|due| *due > now)
+            });
         let bar = self.outputs.get_mut(output)?;
         let earliest = earliest_tick(bar.modules.iter().map(|m| m.next_tick).chain([hover_due]));
         wake_delay(&mut bar.armed, earliest, now)
@@ -629,6 +636,7 @@ fn update_popups(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs
 /// back into it. It goes away with its minimap, and once a closing map has finished.
 fn update_map(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs, font: &FontStyle) {
     let mut scene = BarScene::default();
+    let mut tip = BarScene::default();
     if let Some(map) = popup.map.as_mut().filter(|m| m.output == inp.name) {
         let minimap = bar.modules.iter().find_map(|placed| {
             let cfg = placed.module.minimap_config()?;
@@ -648,7 +656,7 @@ fn update_map(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs, f
                     accent: inp.palette.accent,
                     font: font.clone(),
                 };
-                crate::bar_map::step_map(
+                let stepped = crate::bar_map::step_map(
                     map,
                     &crate::bar_map::StepInputs {
                         inputs,
@@ -664,7 +672,16 @@ fn update_map(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs, f
                         now: inp.now,
                         duration: inp.default_duration,
                     },
-                )
+                );
+                if let (Some((rect, body)), Some((_, since))) = (map.tip.as_ref(), map.hover) {
+                    if inp.now >= since + TOOLTIP_DELAY {
+                        let font = font.clone();
+                        let measure = |t: &str| inp.text.measure(t, &font);
+                        let out = (inp.size.0 as f32, inp.size.1 as f32);
+                        tip = tooltip_scene(body, *rect, map.side, out, &colors, &measure);
+                    }
+                }
+                stepped
             }
             _ => None,
         };
@@ -675,6 +692,8 @@ fn update_map(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs, f
     }
     bar.map_tween.white_nits = inp.palette.white_nits;
     bar.map_tween.apply(inp.now, &scene, inp.default_duration);
+    bar.map_tip_tween.white_nits = inp.palette.white_nits;
+    bar.map_tip_tween.apply(inp.now, &tip, inp.default_duration);
 }
 
 fn build_modules(setup: &Setup, ctx: &ModuleContext) -> Vec<PlacedModule> {

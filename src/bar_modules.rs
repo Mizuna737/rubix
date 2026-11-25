@@ -152,7 +152,7 @@ pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn
         "clock" => Some(Box::new(ClockModule { cfg: cfg.clock.clone(), menu: cfg.menus.clock.clone() })),
         "cpu" => Some(Box::new(CpuModule::new(cfg.cpu.clone(), cfg.menus.cpu.clone()))),
         "memory" => Some(Box::new(MemoryModule::new(cfg.memory.clone(), cfg.menus.memory.clone()))),
-        "minimap" => Some(Box::new(crate::bar_minimap::MinimapModule::new(cfg.minimap.clone(), cfg.menus.minimap.clone()))),
+        "minimap" => Some(Box::new(crate::bar_minimap::MinimapModule::new(cfg.minimap.clone()))),
         "volume" => Some(Box::new(VolumeModule::new(cfg.volume.clone(), cfg.menus.volume.clone()))),
         "network" => Some(Box::new(crate::bar_network::NetworkModule::new(cfg.network.clone(), cfg.menus.network.clone()))),
         "tray" => Some(Box::new(crate::bar_tray::TrayModule::new(cfg.tray.clone()))),

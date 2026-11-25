@@ -205,7 +205,6 @@ struct Motion {
 
 pub(crate) struct MinimapModule {
     cfg: BarMinimapConfig,
-    menu: Vec<crate::config::BarMenuEntry>,
     snap: Snapshot,
     prev: Option<Snapshot>,
     motion: Option<Motion>,
@@ -215,8 +214,8 @@ pub(crate) struct MinimapModule {
 }
 
 impl MinimapModule {
-    pub(crate) fn new(cfg: BarMinimapConfig, menu: Vec<crate::config::BarMenuEntry>) -> Self {
-        Self { cfg, menu, snap: Snapshot::default(), prev: None, motion: None, counts: Vec::new(), hover: None }
+    pub(crate) fn new(cfg: BarMinimapConfig) -> Self {
+        Self { cfg, snap: Snapshot::default(), prev: None, motion: None, counts: Vec::new(), hover: None }
     }
 
     fn metrics(&self, thickness: f32) -> Metrics {
@@ -307,10 +306,10 @@ impl BarModule for MinimapModule {
             return Some(ModuleAction::RotateColumns { right: up == self.cfg.reverse_scroll });
         }
         if let ModuleEvent::Click { button: ClickButton::Right, .. } = *event {
-            return crate::bar_modules::menu_action(crate::bar_popup::MenuSource::None, Vec::new(), &self.menu);
+            return Some(ModuleAction::OpenMap);
         }
         let ModuleEvent::Click { button: ClickButton::Left, x, y } = *event else { return None };
-        let Some(hit) = self.cell_at(x, y, edge) else { return Some(ModuleAction::OpenMap) };
+        let hit = self.cell_at(x, y, edge)?;
         let col = self.snap.columns.get(hit.col)?;
         let active = col.active.min(col.filled.len().saturating_sub(1)) as i32;
         let row = usize::try_from(active + hit.offset).ok()?;
