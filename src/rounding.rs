@@ -694,6 +694,10 @@ impl<E: Element> RoundedElement<E> {
             Uniform::new("rubix_refract_uv_per_px", refraction.uv_per_px),
             Uniform::new("rubix_refract_facet_size", refraction.facet_size),
             Uniform::new("rubix_refract_dispersion", refraction.dispersion),
+            // Always set: GL keeps uniform values per program, and the cap's
+            // backdrop shares this program, so an unset flag inherits the
+            // cap's mask from whichever element drew last.
+            Uniform::new("rubix_cap_on", 0.0_f32),
         ];
         if RoundShaders::wants_sdr_white_nits(mode) {
             uniforms.push(Uniform::new("sdr_white_nits", sdr_white_nits));
@@ -710,6 +714,7 @@ impl<E: Element> RoundedElement<E> {
     /// rect. The element must carry a refraction mapping (`uv_origin`,
     /// `uv_per_px`), which is how the shader recovers pixel positions.
     pub(crate) fn with_cap(mut self, cap: CapMask) -> Self {
+        self.uniforms.retain(|u| u.name != "rubix_cap_on");
         self.uniforms.push(Uniform::new("rubix_cap_on", 1.0_f32));
         self.uniforms.push(Uniform::new(
             "rubix_cap_hole",
