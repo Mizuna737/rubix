@@ -188,7 +188,7 @@ impl RubixState {
         );
 
         if is_activity {
-            self.notify_activity();
+            self.notify_activity(crate::state::ActivitySource::Input);
         }
 
         // Keyboard/pointer-button *presses* that cause the wake are consumed

@@ -25,7 +25,10 @@ use serde::{Deserialize, Serialize};
 use smithay::reexports::calloop::{generic::Generic, EventLoop, Interest, Mode, PostAction};
 use smithay::wayland::seat::WaylandFocus;
 
-use crate::{input::NavAction, state::RubixState};
+use crate::{
+    input::NavAction,
+    state::{ActivitySource, RubixState},
+};
 
 /// One subscriber's write-side handle, kept in the shared registry so the
 /// run-loop's coalesced broadcast (see `broadcast_snapshot`) can reach every
@@ -192,6 +195,11 @@ struct StateSnapshot {
     /// *before* a game exhausts it rather than reacting to a 95%-full card --
     /// see the 2026-09-04 postmortem. A bar can also use it to hide chrome.
     fullscreen_active: bool,
+    /// Milliseconds since `RubixState::last_activity`, the one idle clock.
+    activity_idle_ms: u64,
+    /// Who stamped that clock last: `"input"` (keyboard/pointer) or `"ipc"`
+    /// (a `notify_activity` request).
+    activity_source: ActivitySource,
 }
 
 #[derive(Serialize)]
@@ -251,6 +259,8 @@ fn build_snapshot(state: &RubixState) -> StateSnapshot {
             idle_inhibited: false,
             idle_inhibitors: 0,
             fullscreen_active: !state.fullscreen_windows.is_empty(),
+            activity_idle_ms: state.last_activity.elapsed().as_millis() as u64,
+            activity_source: state.last_activity_source,
         };
     };
     let columns = monitor
@@ -281,6 +291,8 @@ fn build_snapshot(state: &RubixState) -> StateSnapshot {
         idle_inhibited: state.idle_inhibited,
         idle_inhibitors: state.idle_inhibitors.len(),
         fullscreen_active: !state.fullscreen_windows.is_empty(),
+        activity_idle_ms: state.last_activity.elapsed().as_millis() as u64,
+        activity_source: state.last_activity_source,
     }
 }
 
@@ -355,7 +367,7 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
                 Reply::Ok
             }
             Ok(Request::NotifyActivity) => {
-                data.notify_activity();
+                data.notify_activity(crate::state::ActivitySource::Ipc);
                 Reply::Ok
             }
             Ok(Request::ScreenStatus) => Reply::ScreenStatus {
@@ -678,5 +690,11 @@ mod tests {
     fn notify_activity_request_deserializes() {
         let request = serde_json::from_str::<Request>(r#"{"type":"notify_activity"}"#).unwrap();
         assert!(matches!(request, Request::NotifyActivity));
+    }
+
+    #[test]
+    fn activity_source_serializes_snake_case() {
+        assert_eq!(serde_json::to_string(&ActivitySource::Input).unwrap(), r#""input""#);
+        assert_eq!(serde_json::to_string(&ActivitySource::Ipc).unwrap(), r#""ipc""#);
     }
 }

@@ -257,6 +257,14 @@ pub struct DndIcon {
     pub offset: Point<i32, Logical>,
 }
 
+/// Which subsystem last stamped `RubixState::last_activity`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivitySource {
+    Input,
+    Ipc,
+}
+
 pub struct RubixState {
     pub start_time: std::time::Instant,
     pub socket_name: OsString,
@@ -621,6 +629,10 @@ pub struct RubixState {
     // computes the next timeout's delay from it -- one signal feeding every
     // consumer, not a second parallel clock.
     pub(crate) last_activity: std::time::Instant,
+    // Who stamped `last_activity` last. Not a second clock: it only tags the
+    // one above so IPC subscribers can tell a camera-presence ping from a
+    // physical keypress. A change of source sets `ipc_dirty`.
+    pub(crate) last_activity_source: ActivitySource,
     // The pending idle-timeout calloop timer, if one is armed. `None` while
     // disarmed (screen already off, idle disabled/`screen_off_seconds == 0`,
     // or an inhibitor is held) -- see `rearm_idle_timer`.
@@ -844,6 +856,7 @@ impl RubixState {
             loop_handle,
 
             last_activity: start_time,
+            last_activity_source: ActivitySource::Input,
             idle_timer: None,
             idle_inhibitors: HashSet::new(),
             idle_inhibited: false,
@@ -986,8 +999,13 @@ impl RubixState {
     /// (screen on or off). Stamps `last_activity`, pings ext-idle-notify
     /// listeners, and re-arms the idle timeout -- the one clock phase-1's
     /// wake hook, the idle timer, and ext-idle-notify all read.
-    pub(crate) fn notify_activity(&mut self) {
+    pub(crate) fn notify_activity(&mut self, source: ActivitySource) {
         self.last_activity = std::time::Instant::now();
+        if self.last_activity_source != source {
+            tracing::info!("activity source changed: {:?} -> {:?}", self.last_activity_source, source);
+            self.last_activity_source = source;
+            self.ipc_dirty = true;
+        }
         let seat = self.seat.clone();
         self.idle_notifier_state.notify_activity(&seat);
         self.rearm_idle_timer();
