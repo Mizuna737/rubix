@@ -97,3 +97,22 @@ Every key and button event goes through four stages, in order:
    keyd from the system.
 6. Typing-grade tap/hold tuning.
 7. Learn and assign UI over the device profiles.
+8. Analog keys (see below).
+
+## Analog keys (Razer Tartarus Pro, verified 2026-11-30)
+- Probe: `tools/tartarusAnalogProbe.py CONTROL_HIDRAW REPORT_HIDRAW SECONDS`.
+- Control: interface 2 (90-byte Razer feature report, report id 0), txn
+  `0x1f`. Get mode = class `0x00` cmd `0x84`; set mode = class `0x00` cmd
+  `0x04`, args `03 00` (driver/analog) or `00 00` (normal, the default).
+- Reports: interface 1, input report id `0x06`, 24 bytes, ~1 kHz while a key
+  moves. Byte n = key T0n depth, n = 1..20, 0..255.
+- Driver mode stops the keypad's normal key events, so Rubix produces press
+  and release from depth itself (actuation point + hysteresis per key), and
+  must restore normal mode on exit and on crash where it can.
+- At least two keys report independently at once; three or more is untested.
+- Product: every analog detail lives in the device profile (interfaces,
+  commands, report id, byte-to-key map, restore), so other analog devices are
+  data, not code. Depth is a gesture source: several actuation points per key,
+  each with its own action and hysteresis (`"t07:Press@30"`), and later
+  continuous bindings driven by depth.
+- hidraw access: open to the user here; other systems need a udev rule.
