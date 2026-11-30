@@ -1,5 +1,5 @@
-# Handoff through batch 4. Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures, batch 3 = pointer bindings + drags, batch 4 = layers. Next: batch 5 (port keyd + tartarus.toml).
-batch = 4
+# Handoff through batch 4. Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures, batch 3 = pointer bindings + drags, batch 4 = layers. Batch 5 = keyd port (see end). Next: batch 6 (typing-grade tap/hold), then test 4+5 live and remove keyd.
+batch = 5
 branch = "feat/input-bindings"
 
 [files]
@@ -213,4 +213,50 @@ items = [
   "keyd layers/overloads map to [modifiers]/gestures; per-layer remap tables exist for remap-only layers",
   "a layer's [modifiers] names join the global name space (from_scopes labels: layer.<n>.modifiers)",
   "tartarus.toml bindings are global/device tables; check shadowed-chord warnings on load",
+]
+
+# ---------------------------------------------------------------- batch 5
+[batch5.files]
+new = [
+  "src/emit_key.rs          # EmitKey::parse / sequence (pure); tests in emit_key_tests.rs",
+  "src/key_fates.rs         # KeyFates: per-key press outcome so releases follow it; tests in key_fates_tests.rs",
+]
+changed = [
+  "src/input.rs          # NavAction +EmitKey(String)/NoOp (handled early in dispatch_nav_with); emit_key() injects via seat keyboard with a Forward filter; key_filter_tracked wraps key_filter (old closure body) with fates",
+  "src/config.rs         # resolve_when (rejects empty `when` entry), bad_emit_key (drops bind), [gestures.device], WindowMatcher::is_empty",
+  "src/input_bindings.rs # GestureTiming per_device; for_key(facts, code): key override > device > global",
+  "src/state.rs, main.rs, config_loader.rs, config/default/input.toml",
+]
+dotfiles = ["tartarusDevice.toml", "corsairDevices.toml", "gameLayer.toml"]
+
+[batch5.config]
+emit_key = '{ EmitKey = "grave" } | "Control+x": Super/Alt/Ctrl/Shift + one evdev key name; held modifiers are not touched; bad text drops the bind at load'
+noop = "NoOp: consumes a gesture key or click with no effect"
+gesture_device = '[gestures.device."<selector>"] long_tap_ms/double_tap_ms; per field key override > device > global'
+fates = "release consumed iff its press was (key = device id + remapped evdev code); no recorded press -> fresh decision. Also fixes Super-released-first chord releases and drag-swallowed presses."
+
+[batch5.design]
+capslock = "remapped to f24 (keyboards) / f20 (Tartarus) before XKB: a consumed Caps Lock would still latch in smithay's xkb state and leak on the next modifiers event"
+tartarus_thumb = "leftalt->leftshift and leftshift(T16)->f13 in the same remap table so gestures on f13 do not catch the thumb (remap is one step)"
+middlemouse = "pointer click binding MiddleClick = EmitKey enter (remap does not touch buttons); fires on press, no repeat"
+game_layer = "priority 20 (above layerTest fsTest), passthrough, when fullscreen; mouse remaps 1..0,minus -> f13..f23; keeps hatches (Super+f, Super+Shift+f, space, Tab, Escape, volume), f24 capslock gestures and mouse equal toggle"
+real_config_check = "RUBIX_TEST_CONFIG_DIR=<dir> cargo test real_config -- --nocapture: loads a real config dir through the loader and asserts zero problems"
+
+[batch5.known_gaps]
+items = [
+  "mouse button 5 held is not a real Super: only M5 chords work (M5+Control+Return is not bound; Super+Control+Return is, raw)",
+  "keyd long tap fired at the timeout, Rubix fires LongTap on release",
+  "side buttons 2,3,4,6..minus: tap = NoOp, long press = tap (keyd sent unbound chords)",
+  "Shift variants of the thumbstick arrows are not bound (arrows only have Tap/LongTap without Shift)",
+  "EmitKey does not repeat while held; capslock tap grave and MiddleClick Enter are one press+release",
+  "Shift+f24 is the only modified capslock tap bound (Ctrl+caps etc. are consumed, do nothing)",
+  "with keyd running the passthrough game layer disables Super chords in fullscreen",
+]
+
+[batch5.deferred_to_batch6]
+items = [
+  "home-row mods: a s d f ; l k j (overloadi, 100ms quick-roll, 150/200ms hold)",
+  "e long = esc, x/c/v long = Ctrl+x/c/v, esc long = Super+Esc",
+  "1..0 minus equal long = F1..F12 (keyd had 0 -> f0, a typo), pageup long = home, pagedown long = end",
+  "keyd gameMode also turned those off on keyboards: the game layer needs matching opt-outs once they exist",
 ]

@@ -285,6 +285,9 @@ fn layer_scope_id(layer: usize, scope: usize) -> u32 {
     LAYER_SCOPE_BASE + (layer * MAX_SCOPES_PER_LAYER + scope) as u32
 }
 
+/// A device selector with its long-tap and double-tap overrides.
+type DeviceTiming = (BindingSelector, Option<Ms>, Option<Ms>);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GestureTiming {
     pub long_tap_ms: Ms,
@@ -292,6 +295,8 @@ pub struct GestureTiming {
     /// Finger and continuous scrolling: distance that counts as one wheel notch.
     pub scroll_distance: u32,
     per_key: HashMap<u16, (Option<Ms>, Option<Ms>)>,
+    /// `[gestures.device."..."]` overrides, most specific selector first.
+    per_device: Vec<DeviceTiming>,
 }
 
 impl Default for GestureTiming {
@@ -301,18 +306,35 @@ impl Default for GestureTiming {
             double_tap_ms: DEFAULT_DOUBLE_TAP_MS,
             scroll_distance: DEFAULT_SCROLL_DISTANCE,
             per_key: HashMap::new(),
+            per_device: Vec::new(),
         }
     }
 }
 
 impl GestureTiming {
-    pub fn new(long_tap_ms: Ms, double_tap_ms: Ms, scroll_distance: u32, per_key: HashMap<u16, (Option<Ms>, Option<Ms>)>) -> Self {
-        GestureTiming { long_tap_ms, double_tap_ms, scroll_distance, per_key }
+    pub fn new(
+        long_tap_ms: Ms,
+        double_tap_ms: Ms,
+        scroll_distance: u32,
+        per_key: HashMap<u16, (Option<Ms>, Option<Ms>)>,
+        mut per_device: Vec<(String, BindingSelector, Option<Ms>, Option<Ms>)>,
+    ) -> Self {
+        per_device.sort_by(|a, b| a.1.rank().cmp(&b.1.rank()).then_with(|| a.0.cmp(&b.0)));
+        let per_device = per_device.into_iter().map(|(_, s, l, d)| (s, l, d)).collect();
+        GestureTiming { long_tap_ms, double_tap_ms, scroll_distance, per_key, per_device }
     }
 
-    fn for_key(&self, code: u16) -> (Ms, Ms) {
+    /// Per field: the key's own override, else the first matching device
+    /// table that sets it, else the global value.
+    pub(crate) fn for_key(&self, facts: Option<&DeviceFacts>, code: u16) -> (Ms, Ms) {
         let (long, double) = self.per_key.get(&code).copied().unwrap_or_default();
-        (long.unwrap_or(self.long_tap_ms), double.unwrap_or(self.double_tap_ms))
+        let device = |pick: fn(&DeviceTiming) -> Option<Ms>| {
+            facts.and_then(|f| self.per_device.iter().filter(|d| d.0.matches(f)).find_map(pick))
+        };
+        (
+            long.or_else(|| device(|d| d.1)).unwrap_or(self.long_tap_ms),
+            double.or_else(|| device(|d| d.2)).unwrap_or(self.double_tap_ms),
+        )
     }
 }
 
@@ -583,7 +605,7 @@ impl InputBindings {
                 list.iter().take(MAX_BINDINGS_PER_SCOPE).position(|b| b.matches(code, gesture, mods, vmask)).map(|i| pack(*scope, i))
             })
         };
-        let (long_tap_ms, double_tap_ms) = self.timing.for_key(code);
+        let (long_tap_ms, double_tap_ms) = self.timing.for_key(facts, code);
         Some(KeyCfg {
             modifier,
             tap: find(Gesture::Tap),

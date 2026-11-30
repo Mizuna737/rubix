@@ -655,6 +655,7 @@ pub struct RubixState {
     pub device_profiles: crate::device_profile::DeviceProfiles,
     /// Remap bookkeeping for held keys, so releases undo what was pressed.
     pub(crate) held_remaps: crate::remap::HeldKeys,
+    pub(crate) key_fates: crate::key_fates::KeyFates,
     /// The device behind the key/button event currently being processed, for
     /// the later pipeline stages (bindings, gestures). `None` for sources the
     /// registry does not know (winit).
@@ -847,6 +848,7 @@ impl RubixState {
                 profiles
             },
             held_remaps: Default::default(),
+            key_fates: Default::default(),
             input_device: None,
             gestures: Default::default(),
             gesture_epoch: Instant::now(),

@@ -2378,3 +2378,90 @@ fn stacked_style_overrides_only_what_it_names() {
         assert_eq!(bindings_cfg("[keybinds]\n").bindings.timing.scroll_distance, 30);
         assert_eq!(bindings_cfg("[gestures]\nscroll_distance = 45\n[keybinds]\n").bindings.timing.scroll_distance, 45);
     }
+
+    #[test]
+    fn a_layer_when_entry_with_no_fields_is_rejected_but_its_siblings_stay() {
+        let _ = take_config_diagnostics();
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            [layer.a]
+            when = [ { }, { fullscreen = true } ]
+            [layer.b]
+            when = [ { } ]
+        "#,
+        );
+        let problems = take_config_diagnostics();
+        assert_eq!(problems.iter().filter(|p| p.contains("no fields")).count(), 2, "{problems:?}");
+        let by = |n: &str| cfg.bindings.layers().iter().find(|l| l.name == n).unwrap();
+        assert_eq!(by("a").when.len(), 1);
+        assert!(by("b").when.is_empty(), "all entries rejected: manual only, never always-on");
+    }
+
+    #[test]
+    fn emit_key_parses_in_a_binding_and_a_bad_one_drops_the_bind() {
+        let _ = take_config_diagnostics();
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Alt+a" = { EmitKey = "Control+x" }
+            "Alt+b" = { EmitKey = "Control+nosuchkey" }
+            "f19:Tap" = [{ EmitKey = "grave" }, "NoOp"]
+        "#,
+        );
+        let problems = take_config_diagnostics();
+        assert_eq!(problems.iter().filter(|p| p.contains("EmitKey")).count(), 1, "{problems:?}");
+        assert!(matches!(kb_action(&cfg, None, "a"), Some(NavAction::EmitKey(t)) if t == "Control+x"));
+        assert!(kb_action(&cfg, None, "b").is_none());
+        assert_eq!(cfg.bindings.global_gestures.len(), 1);
+    }
+
+    #[test]
+    fn gesture_timing_by_device_sits_between_the_global_value_and_a_per_key_override() {
+        let cfg = bindings_cfg(
+            r#"
+            [gestures]
+            long_tap_ms = 250
+            [gestures.device."1532:0244"]
+            long_tap_ms = 220
+            [gestures.key."f19"]
+            long_tap_ms = 400
+            [keybinds]
+        "#,
+        );
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let mouse = facts(0x1b1c, 0x2b00, "Corsair", None);
+        let t = &cfg.bindings.timing;
+        let code = |n: &str| crate::evdev_keys::key_code(n).unwrap();
+        assert_eq!(t.for_key(Some(&tartarus), code("a")), (220, 200));
+        assert_eq!(t.for_key(Some(&mouse), code("a")), (250, 200));
+        assert_eq!(t.for_key(None, code("a")), (250, 200));
+        assert_eq!(t.for_key(Some(&tartarus), code("f19")).0, 400);
+    }
+
+    /// Set RUBIX_TEST_CONFIG_DIR to a real config directory to check that it
+    /// loads without a single problem; skipped otherwise.
+    #[test]
+    fn a_real_config_directory_loads_clean() {
+        let Ok(dir) = std::env::var("RUBIX_TEST_CONFIG_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = take_config_diagnostics();
+        let files = config_loader::discover_config_files(&dir);
+        assert!(!files.is_empty(), "no *.toml under {dir:?}");
+        let (table, prov) = config_loader::merge_all(&dir, &files).expect("merges");
+        for msg in config_loader::check_unknown_keys(&table, &prov) {
+            note_config_problem(msg);
+        }
+        let raw = config_loader::deserialize_merged(table).expect("deserializes");
+        let cfg = Config::resolve(raw);
+        let problems = take_config_diagnostics();
+        println!(
+            "real config: {} files, {} chords, {} device tables, {} layers: {:?}",
+            files.len(),
+            cfg.keybinds.len(),
+            cfg.bindings.devices.len(),
+            cfg.bindings.layers().len(),
+            cfg.bindings.layers().iter().map(|l| &l.name).collect::<Vec<_>>(),
+        );
+        assert!(problems.is_empty(), "{problems:#?}");
+    }

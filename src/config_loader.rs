@@ -419,7 +419,7 @@ const LAYER_SCHEMA: &[(&str, Schema)] = &[
     ("remap", Schema::Table(REMAP_SCHEMA)),
 ];
 const GESTURES_SCHEMA: &[(&str, Schema)] =
-    &[("long_tap_ms", Schema::Leaf), ("double_tap_ms", Schema::Leaf), ("scroll_distance", Schema::Leaf), ("key", Schema::FreeForm)];
+    &[("long_tap_ms", Schema::Leaf), ("double_tap_ms", Schema::Leaf), ("scroll_distance", Schema::Leaf), ("key", Schema::FreeForm), ("device", Schema::FreeForm)];
 const DIAGNOSTICS_SCHEMA: &[(&str, Schema)] = &[("config_errors", Schema::Leaf), ("watchdog_secs", Schema::Leaf)];
 const THEME_SCHEMA: &[(&str, Schema)] = &[
     ("enable", Schema::Leaf),

@@ -132,6 +132,13 @@ pub enum NavAction {
     ToggleLayer(String),
     EnableLayer(String),
     DisableLayer(String),
+    // Send a key to the focused client as if typed: `{ EmitKey = "grave" }`,
+    // `{ EmitKey = "Control+x" }` (Super/Alt/Ctrl/Shift, then an evdev key
+    // name). Press and release, with the modifiers around it; it never passes
+    // back through the bindings.
+    EmitKey(String),
+    // Does nothing. Binds a gesture key so it is consumed without an effect.
+    NoOp,
 }
 
 /// Per-press adjustment for the IncreaseSdrWhite/DecreaseSdrWhite chords, in
@@ -384,6 +391,103 @@ impl RubixState {
         smithay::input::keyboard::Keycode::new(target as u32 + 8)
     }
 
+    /// The binding filter for one key edge, before fates: see `key_filter_tracked`.
+    fn key_filter(&mut self, key_state: KeyState, mods: &ModifiersState, handle: smithay::input::keyboard::KeysymHandle<'_>) -> FilterResult<KeyAction> {
+        let sym = handle.modified_sym().raw();
+        // Ctrl+Alt+Fn resolves (via xkb) to an XF86Switch_VT_n keysym.
+        // These are contiguous, so the VT number is the offset + 1.
+        if (KEY_XF86Switch_VT_1..=KEY_XF86Switch_VT_12).contains(&sym) {
+            let vt = (sym - KEY_XF86Switch_VT_1 + 1) as i32;
+            return FilterResult::Intercept(KeyAction::SwitchVt(vt));
+        }
+        let pressed = key_state == KeyState::Pressed;
+        // A window drag owns the keyboard: only Escape (which cancels it)
+        // reaches the drag grab; no binding runs half-way through a drag.
+        // Releases still take the normal path so no key sticks.
+        if pressed && self.pointer_drag_active() {
+            return if sym == KEY_Escape { FilterResult::Forward } else { FilterResult::Intercept(KeyAction::Consumed) };
+        }
+        // A gesture key (declared by a gesture binding or as a virtual
+        // modifier) belongs to the engine, press and release.
+        let code = handle.raw_code().raw().saturating_sub(8) as u16;
+        if self.gesture_filter(code, pressed, mods) {
+            return FilterResult::Intercept(KeyAction::Consumed);
+        }
+        let device = self.input_device.as_ref().and_then(|d| d.device);
+        let facts = crate::input_bindings::device_facts(&self.devices, device);
+        let vmask = self.gestures.active_mask();
+        let matched_kb = self.config.bindings.find_keybind(&self.config.keybinds, facts.as_ref(), mods, vmask, sym);
+        // An open bar menu owns plain keys; a chord closes it and runs normally.
+        if self.menu_is_open() {
+            // Ctrl+j/k/n/p/u edit the map's search instead of ending the grab.
+            let map_edit = self.map_is_open()
+                && mods.ctrl
+                && !mods.alt
+                && !mods.logo
+                && matched_kb.is_none()
+                && char::from_u32(sym).is_some_and(crate::bar_map::is_ctrl_map_char);
+            let chord = !map_edit
+                && (matched_kb.is_some()
+                    || ((mods.logo || mods.ctrl || mods.alt) && !is_modifier_keysym(sym)));
+            if key_state != KeyState::Pressed || !chord {
+                return FilterResult::Forward;
+            }
+            // The map's own keybind toggles it from dispatch_nav instead.
+            let toggles_map = self.map_is_open()
+                && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::ToggleMap | NavAction::MapCycle | NavAction::MapCycleBack));
+            if !toggles_map {
+                self.bar_runtime.popup.grabs_stale = true;
+            }
+        }
+
+        // SECURITY: chord-echo is IPC-visible to any process that can
+        // open the socket (see `Request::SubscribeChords`), so it must
+        // never carry ordinary typing. Gate on the *modifier self*,
+        // not on whether a bind matched -- an unbound Super+X is still
+        // a deliberate chord and safe to report; a bare letter or
+        // Shift+letter is prose and must never reach this branch. Only
+        // the press edge is echoed (release is swallowed by the
+        // `key_state == Pressed` check below the filter), and the
+        // string is only built once the gate passes, so ordinary typing
+        // never allocates here.
+        if key_state == KeyState::Pressed
+            && (mods.logo || mods.ctrl || mods.alt)
+            && !is_modifier_keysym(sym)
+        {
+            let chord = format_chord(mods, handle.modified_sym());
+            self.pending_chords.push((chord, matched_kb.map(|kb| kb.action.clone())));
+        }
+
+        if key_state == KeyState::Pressed && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::MapCycle | NavAction::MapCycleBack)) {
+            self.bar_runtime.popup.cycle_mods = Some(crate::bar_map::ModMask { ctrl: mods.ctrl, alt: mods.alt, logo: mods.logo, shift: mods.shift });
+        }
+
+        match matched_kb {
+            Some(kb) => FilterResult::Intercept(KeyAction::Chain(kb.chain.clone())),
+            None => FilterResult::Forward,
+        }
+    }
+
+    /// `key_filter`, with each key's release following what its press did: a key
+    /// the compositor kept stays kept, one the client saw is released to it,
+    /// whatever layers or modifiers have changed since. The filter still runs on
+    /// releases for the gesture engine's bookkeeping.
+    fn key_filter_tracked(&mut self, key_state: KeyState, mods: &ModifiersState, handle: smithay::input::keyboard::KeysymHandle<'_>) -> FilterResult<KeyAction> {
+        let device = self.input_device.as_ref().and_then(|d| d.device).unwrap_or(0);
+        let fate_key = (device, handle.raw_code().raw().saturating_sub(8) as u16);
+        let result = self.key_filter(key_state, mods, handle);
+        let consumed = matches!(result, FilterResult::Intercept(_));
+        if key_state == KeyState::Pressed {
+            self.key_fates.press(fate_key, consumed);
+            return result;
+        }
+        match (self.key_fates.release(fate_key, consumed), result) {
+            (true, FilterResult::Intercept(action)) => FilterResult::Intercept(action),
+            (true, _) => FilterResult::Intercept(KeyAction::Consumed),
+            (false, _) => FilterResult::Forward,
+        }
+    }
+
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         // Single activity signal, computed once, feeding two independent
         // consumers below: phase-1's screen wake, and phase-2's idle timer /
@@ -474,81 +578,7 @@ impl RubixState {
                     key_state,
                     serial,
                     time,
-                    |state, mods, handle| {
-                        let sym = handle.modified_sym().raw();
-                        // Ctrl+Alt+Fn resolves (via xkb) to an XF86Switch_VT_n keysym.
-                        // These are contiguous, so the VT number is the offset + 1.
-                        if (KEY_XF86Switch_VT_1..=KEY_XF86Switch_VT_12).contains(&sym) {
-                            let vt = (sym - KEY_XF86Switch_VT_1 + 1) as i32;
-                            return FilterResult::Intercept(KeyAction::SwitchVt(vt));
-                        }
-                        let pressed = key_state == KeyState::Pressed;
-                        // A window drag owns the keyboard: only Escape (which cancels it)
-                        // reaches the drag grab; no binding runs half-way through a drag.
-                        // Releases still take the normal path so no key sticks.
-                        if pressed && state.pointer_drag_active() {
-                            return if sym == KEY_Escape { FilterResult::Forward } else { FilterResult::Intercept(KeyAction::Consumed) };
-                        }
-                        // A gesture key (declared by a gesture binding or as a virtual
-                        // modifier) belongs to the engine, press and release.
-                        let code = handle.raw_code().raw().saturating_sub(8) as u16;
-                        if state.gesture_filter(code, pressed, mods) {
-                            return FilterResult::Intercept(KeyAction::Consumed);
-                        }
-                        let device = state.input_device.as_ref().and_then(|d| d.device);
-                        let facts = crate::input_bindings::device_facts(&state.devices, device);
-                        let vmask = state.gestures.active_mask();
-                        let matched_kb = state.config.bindings.find_keybind(&state.config.keybinds, facts.as_ref(), mods, vmask, sym);
-                        // An open bar menu owns plain keys; a chord closes it and runs normally.
-                        if state.menu_is_open() {
-                            // Ctrl+j/k/n/p/u edit the map's search instead of ending the grab.
-                            let map_edit = state.map_is_open()
-                                && mods.ctrl
-                                && !mods.alt
-                                && !mods.logo
-                                && matched_kb.is_none()
-                                && char::from_u32(sym).is_some_and(crate::bar_map::is_ctrl_map_char);
-                            let chord = !map_edit
-                                && (matched_kb.is_some()
-                                    || ((mods.logo || mods.ctrl || mods.alt) && !is_modifier_keysym(sym)));
-                            if key_state != KeyState::Pressed || !chord {
-                                return FilterResult::Forward;
-                            }
-                            // The map's own keybind toggles it from dispatch_nav instead.
-                            let toggles_map = state.map_is_open()
-                                && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::ToggleMap | NavAction::MapCycle | NavAction::MapCycleBack));
-                            if !toggles_map {
-                                state.bar_runtime.popup.grabs_stale = true;
-                            }
-                        }
-
-                        // SECURITY: chord-echo is IPC-visible to any process that can
-                        // open the socket (see `Request::SubscribeChords`), so it must
-                        // never carry ordinary typing. Gate on the *modifier state*,
-                        // not on whether a bind matched -- an unbound Super+X is still
-                        // a deliberate chord and safe to report; a bare letter or
-                        // Shift+letter is prose and must never reach this branch. Only
-                        // the press edge is echoed (release is swallowed by the
-                        // `key_state == Pressed` check below the filter), and the
-                        // string is only built once the gate passes, so ordinary typing
-                        // never allocates here.
-                        if key_state == KeyState::Pressed
-                            && (mods.logo || mods.ctrl || mods.alt)
-                            && !is_modifier_keysym(sym)
-                        {
-                            let chord = format_chord(mods, handle.modified_sym());
-                            state.pending_chords.push((chord, matched_kb.map(|kb| kb.action.clone())));
-                        }
-
-                        if key_state == KeyState::Pressed && matched_kb.is_some_and(|kb| matches!(kb.action, NavAction::MapCycle | NavAction::MapCycleBack)) {
-                            state.bar_runtime.popup.cycle_mods = Some(crate::bar_map::ModMask { ctrl: mods.ctrl, alt: mods.alt, logo: mods.logo, shift: mods.shift });
-                        }
-
-                        match matched_kb {
-                            Some(kb) => FilterResult::Intercept(KeyAction::Chain(kb.chain.clone())),
-                            None => FilterResult::Forward,
-                        }
-                    },
+                    |state, mods, handle| state.key_filter_tracked(key_state, mods, handle),
                 );
 
                 self.run_gesture_fires();
@@ -1049,6 +1079,40 @@ impl RubixState {
         }
     }
 
+    /// Inject a key through the seat keyboard with a pass-everything filter, so
+    /// it reaches the focused client (or the active grab) without re-entering
+    /// the binding filter. Called from dispatch, never from inside a filter.
+    fn emit_key(&mut self, text: &str) {
+        let key = match crate::emit_key::EmitKey::parse(text) {
+            Ok(key) => key,
+            Err(e) => {
+                tracing::warn!("{e}; ignoring");
+                return;
+            }
+        };
+        let Some(keyboard) = self.seat.get_keyboard() else { return };
+        let held = keyboard.modifier_state();
+        let is_down = |code: u16| match code {
+            29 => held.ctrl,
+            42 => held.shift,
+            56 => held.alt,
+            125 => held.logo,
+            _ => false,
+        };
+        for (code, pressed) in key.sequence(is_down) {
+            let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+            let time = std::time::Duration::from(smithay::utils::Clock::<smithay::utils::Monotonic>::new().now()).as_millis() as u32;
+            keyboard.input::<(), _>(
+                self,
+                smithay::input::keyboard::Keycode::new(code as u32 + 8),
+                state,
+                SERIAL_COUNTER.next_serial(),
+                time,
+                |_, _, _| FilterResult::Forward,
+            );
+        }
+    }
+
     pub(crate) fn dispatch_nav(&mut self, action: NavAction) {
         self.dispatch_nav_with(action, PointerWarp::Follow);
     }
@@ -1062,6 +1126,13 @@ impl RubixState {
         }
         if matches!(action, NavAction::MapCycle | NavAction::MapCycleBack) {
             self.map_cycle(matches!(action, NavAction::MapCycleBack));
+            return;
+        }
+        if let NavAction::EmitKey(text) = &action {
+            self.emit_key(text);
+            return;
+        }
+        if matches!(action, NavAction::NoOp) {
             return;
         }
         let layer_op = match &action {
@@ -1275,6 +1346,7 @@ impl RubixState {
             NavAction::SwapWindow | NavAction::MoveWindow => {}
             NavAction::ToggleMap | NavAction::MapCycle | NavAction::MapCycleBack => {}
             NavAction::ToggleLayer(_) | NavAction::EnableLayer(_) | NavAction::DisableLayer(_) => {}
+            NavAction::EmitKey(_) | NavAction::NoOp => {}
         }
         self.apply_layout();
         if refocus {

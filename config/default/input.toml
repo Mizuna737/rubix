@@ -138,12 +138,23 @@ mouse_follows_focus = false
 # double_tap_ms = 200
 # [gestures.key."f17"]
 # long_tap_ms = 400
+# [gestures.device."1532:0244"]      # same selectors as [keybinds.device."..."]
+# long_tap_ms = 220                  # per field: key override, then device, then global
 # scroll_distance = 30      # finger/continuous scroll that counts as one notch
 #
 # [keybinds]
 # "F17:Tap" = { action = { Spawn = "rofi -show drun" }, description = "launcher" }
 # "F17:DoubleTap" = "ToggleMap"
 # "M5+Alt+h" = "MoveActiveColumnLeft"
+
+# ---- Emitting keys ---------------------------------------------------------
+# { EmitKey = "grave" } or { EmitKey = "Control+x" } types a key into the focused
+# client: Super/Alt/Ctrl/Shift, then one evdev key name (as in [remap]); press and
+# release, modifiers already held are left alone. It never re-enters the bindings.
+# { EmitKey = "enter" } on "MiddleClick" is how a wheel click becomes Enter.
+# NoOp does nothing: it binds a gesture key (or click) so the key is consumed.
+# Tip: to keep Caps Lock from ever latching, remap it to an unused key (F24) and
+# bind that key's gestures.
 
 # ---- Layers ----------------------------------------------------------------
 # A layer is a named set of bindings and remaps laid over the defaults. Its
@@ -176,8 +187,8 @@ mouse_follows_focus = false
 # focused window; the layer is on while ANY entry matches (an entry's fields must
 # ALL match). The fields are the ones [[decoration.rule]] uses: app_id and title
 # (case-insensitive substrings) and effects_locked, plus fullscreen = true|false.
-# An entry with no fields matches any focused window; a layer with no `when` is
-# manual only; with no focused window, no `when` matches. Re-evaluated when focus,
+# An entry with no fields would match every window, so it is reported at load and
+# dropped; a layer with no `when` is manual only; with no focused window, no `when` matches. Re-evaluated when focus,
 # fullscreen or lock state changes, when the focused window's title or app id
 # changes (only if some layer matches on one), and on config reload.
 #

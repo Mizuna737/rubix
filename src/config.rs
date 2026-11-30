@@ -1088,6 +1088,8 @@ struct RawGestures {
     scroll_distance: u32,
     #[serde(default)]
     key: HashMap<String, RawGestureKey>,
+    #[serde(default)]
+    device: HashMap<String, RawGestureKey>,
 }
 
 impl Default for RawGestures {
@@ -1097,6 +1099,7 @@ impl Default for RawGestures {
             double_tap_ms: default_double_tap_ms(),
             scroll_distance: default_scroll_distance(),
             key: HashMap::new(),
+            device: HashMap::new(),
         }
     }
 }
@@ -1937,10 +1940,7 @@ impl Config {
                 modifiers: own_roles,
                 plain_keys: own.plain_keys,
             });
-            let when = when
-                .into_iter()
-                .map(|m| WindowMatcher { app_id: m.app_id, title: m.title, effects_locked: m.effects_locked, fullscreen: m.fullscreen })
-                .collect();
+            let when = resolve_when(&name, when, &mut problems);
             let remap = crate::remap::RemapConfig::from_raw(layer_remap, &mut problems);
             layers.push(crate::input_bindings::Layer { name, priority, passthrough, when, scopes, remap });
         }
@@ -2191,6 +2191,29 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bin
     })
 }
 
+/// A layer's `when` entries. One with no fields would match every window, so
+/// it is reported and dropped rather than silently switching the layer on.
+fn resolve_when(layer: &str, raw: Vec<RawWindowMatch>, problems: &mut Vec<String>) -> Vec<WindowMatcher> {
+    let mut out = Vec::new();
+    for m in raw {
+        let matcher = WindowMatcher { app_id: m.app_id, title: m.title, effects_locked: m.effects_locked, fullscreen: m.fullscreen };
+        if matcher.is_empty() {
+            problems.push(format!("layer.{layer}: a `when` entry with no fields would match every window; ignoring it"));
+        } else {
+            out.push(matcher);
+        }
+    }
+    out
+}
+
+/// The first `EmitKey` in a chain whose text does not parse.
+fn bad_emit_key(chain: &[NavAction]) -> Option<String> {
+    chain.iter().find_map(|a| match a {
+        NavAction::EmitKey(text) => crate::emit_key::EmitKey::parse(text).err(),
+        _ => None,
+    })
+}
+
 /// One device selector's raw tables, from `[keybinds.device]` and `[modifiers.device]`.
 struct RawScope {
     selector: String,
@@ -2262,6 +2285,10 @@ fn resolve_bind_table(
     let mut table = BindTable { keybinds: Vec::new(), gestures: Vec::new(), pointer: Vec::new(), plain_keys: Vec::new() };
     for (chord, binding) in entries {
         let (chain, description) = binding.into_parts();
+        if let Some(e) = bad_emit_key(&chain) {
+            problems.push(format!("keybinds: '{chord}': {e}; ignoring bind"));
+            continue;
+        }
         if chord.contains(':') {
             let trigger = match crate::input_bindings::parse_gesture_trigger(&chord, vmods) {
                 Ok(t) => t,
@@ -2351,7 +2378,17 @@ fn resolve_gesture_timing(raw: RawGestures, problems: &mut Vec<String>) -> crate
         let d = over.double_tap_ms.map(|v| positive(v, double, format!("key '{name}' double_tap_ms"), problems));
         per_key.insert(code, (l, d));
     }
-    crate::input_bindings::GestureTiming::new(long, double, scroll, per_key)
+    let mut per_device = Vec::new();
+    for (selector, over) in raw.device {
+        let Some(parsed) = crate::input_bindings::BindingSelector::parse(&selector) else {
+            problems.push(format!("gestures.device '{selector}' is not 'vendor:product' (hex), 'name:<text>' or a profile name; ignoring it"));
+            continue;
+        };
+        let l = over.long_tap_ms.map(|v| positive(v, long, format!("device '{selector}' long_tap_ms"), problems));
+        let d = over.double_tap_ms.map(|v| positive(v, double, format!("device '{selector}' double_tap_ms"), problems));
+        per_device.push((selector, parsed, l, d));
+    }
+    crate::input_bindings::GestureTiming::new(long, double, scroll, per_key, per_device)
 }
 
 
@@ -2613,6 +2650,11 @@ impl WindowMatcher {
         matches_app_id_and_title(&self.app_id, &self.title, w.app_id, w.title)
             && self.effects_locked.is_none_or(|locked| locked == w.effects_locked)
             && self.fullscreen.is_none_or(|full| full == w.fullscreen)
+    }
+
+    /// No field set: matches every window.
+    pub fn is_empty(&self) -> bool {
+        self.app_id.is_none() && self.title.is_none() && self.effects_locked.is_none() && self.fullscreen.is_none()
     }
 
     /// Whether a title or app id change can change the answer.
