@@ -671,6 +671,14 @@ pub struct RubixState {
     /// Pointer buttons currently down, so motion while dragging counts as input
     /// for a held virtual modifier.
     pub(crate) pointer_buttons_down: u32,
+    /// Buttons whose press a click binding took, so the release is taken too.
+    pub(crate) pointer_clicks_consumed: HashSet<u32>,
+    /// Scroll left over between events, horizontal then vertical.
+    pub(crate) scroll_accumulators: [crate::pointer_bindings::ScrollAccumulator; 2],
+    /// The window drag a pointer binding started, while its grab runs.
+    pub(crate) pointer_drag: Option<crate::pointer_drag::PointerDrag>,
+    /// Drops waiting to change the grid; see pointer_input.rs.
+    pub(crate) pointer_drag_edits: Vec<crate::pointer_drag::DragEdit>,
     /// Fires when the next slideshow image is due. `None` when the wallpaper is
     /// a single file, so a static desktop arms no timer at all.
     pub(crate) wallpaper_timer: Option<smithay::reexports::calloop::RegistrationToken>,
@@ -841,6 +849,10 @@ impl RubixState {
             gesture_timer: None,
             pending_gesture_fires: Vec::new(),
             pointer_buttons_down: 0,
+            pointer_clicks_consumed: HashSet::new(),
+            scroll_accumulators: Default::default(),
+            pointer_drag: None,
+            pointer_drag_edits: Vec::new(),
             foreign_toplevel: Default::default(),
             reserved_bounds: None,
             animations: HashMap::new(),
@@ -2506,6 +2518,14 @@ impl RubixState {
         let focused = self.focused_window_id()?;
         let view = self.stack_views.iter().find(|v| v.order.contains(&focused))?;
         crate::stack::stack_step(&view.order, focused, forward)
+    }
+
+    /// `stack_neighbor` for the wrapping actions: past either end of the stack it
+    /// continues at the other. `None` outside a stack, or in a one-window one.
+    pub(crate) fn stack_neighbor_wrapping(&self, forward: bool) -> Option<u32> {
+        let focused = self.focused_window_id()?;
+        let view = self.stack_views.iter().find(|v| v.order.contains(&focused))?;
+        crate::stack::stack_step_wrapping(&view.order, focused, forward)
     }
 
     /// Whether the stack top shown by the last layout pass no longer matches

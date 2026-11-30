@@ -192,21 +192,31 @@ impl GestureEngine {
             return consumed;
         }
         let cfg = held.cfg;
-        if now.saturating_sub(held.down_at) >= cfg.long_tap_ms {
+        let long = now.saturating_sub(held.down_at) >= cfg.long_tap_ms;
+        if long {
             if let Some(first) = &held.first_tap {
                 fire_tap(first, out);
             }
             if let Some(binding) = cfg.long_tap {
                 out.push(Fire { key, gesture: Gesture::LongTap, binding });
+                return consumed;
             }
-        } else if let Some(first) = held.first_tap {
-            if let Some(binding) = first.cfg.double_tap {
-                out.push(Fire { key, gesture: Gesture::DoubleTap, binding });
+        }
+        // A press held past the threshold with no LongTap bound counts as a tap.
+        match held.first_tap.filter(|_| !long) {
+            Some(first) => {
+                if let Some(binding) = first.cfg.double_tap {
+                    out.push(Fire { key, gesture: Gesture::DoubleTap, binding });
+                }
             }
-        } else if cfg.double_tap.is_some() {
-            self.pending.push(Pending { key, cfg, deadline: now + cfg.double_tap_ms });
-        } else if let Some(binding) = cfg.tap {
-            out.push(Fire { key, gesture: Gesture::Tap, binding });
+            None if cfg.double_tap.is_some() => {
+                self.pending.push(Pending { key, cfg, deadline: now + cfg.double_tap_ms });
+            }
+            None => {
+                if let Some(binding) = cfg.tap {
+                    out.push(Fire { key, gesture: Gesture::Tap, binding });
+                }
+            }
         }
         consumed
     }

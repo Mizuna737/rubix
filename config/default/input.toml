@@ -75,8 +75,48 @@ mouse_follows_focus = false
 # each other and with real ones; like real modifiers they must match exactly
 # ("Alt+x" does not fire while M5 is held). A name is letters, digits and
 # underscores, and may not be Super/Alt/Ctrl/Shift or their aliases; several keys
-# may share one name. Modifier roles apply to every device; only bindings are
-# per device. Pointer bindings that use these modifiers come in a later batch.
+# may share one name. [modifiers] roles apply to every device; a
+# [modifiers.device."<selector>"] table (same selectors and precedence as the
+# keybind tables) gives one device its own roles, winning over the global table
+# for the keys it lists. A name declared only in a device table is usable in any
+# binding.
+#
+#   [modifiers.device."name:tartarus"]
+#   "f13" = "M5"
+#
+# Pointer bindings use the same tables, values and modifiers (real and virtual):
+# the last token names a pointer trigger instead of a key.
+#   ScrollUp ScrollDown ScrollLeft ScrollRight
+#       One action per wheel notch (high-resolution wheels accumulate to a full
+#       notch; finger and continuous scrolling counts one notch per
+#       [gestures] scroll_distance). A bound direction is consumed; unbound
+#       directions, and scrolling with other modifiers, reach the client as usual.
+#   LeftClick RightClick MiddleClick SideClick ExtraClick (Middle, Side and
+#   Extra also work bare), or a raw evdev button name such as btn_forward
+#       Fires on press, on the window under the pointer (which takes focus
+#       first); the matching release is consumed too. A bare LeftClick would
+#       take every left click, so give it a modifier. Bare "Left" and "Right"
+#       always mean the arrow keys, hence the Click suffix. When a click and a
+#       drag are bound to the same button and modifiers, the drag wins whenever a
+#       window is under the pointer.
+#   LeftDrag RightDrag MiddleDrag SideDrag ExtraDrag
+#       Press over a window to start dragging it; the value must be SwapWindow
+#       or MoveWindow (a list may fall through, but needs one of them). A ghost
+#       outline follows the pointer and the drop target is highlighted. Drop
+#       on another window: SwapWindow trades places with it, MoveWindow joins its
+#       group. Drop on an empty group (a visible column with nothing in it): the
+#       window moves there. Escape, or a drop on nothing or on the window's own
+#       spot, cancels. Only windows in the grid drag (not fullscreen ones), and
+#       moves stay within one monitor (swaps may cross monitors).
+#   "M5+ScrollDown" = "StackNextWrapping"
+#   "Super+Middle"  = "ToggleMaximize"
+#   "M5+LeftDrag"   = "SwapWindow"
+# Over a bar module a pointer binding only applies while a real or virtual
+# modifier is held; plain clicks and scrolls there keep their module behavior.
+# While a menu, the map or another drag owns the pointer, nothing here fires.
+# With none bound, pointer input is untouched. The actions StackNextWrapping and
+# StackPrevWrapping step through a stack like StackNext/StackPrev but wrap around
+# at either end; they do not apply to an unstacked group, so a list falls through.
 #
 # A key only waits for what it is bound to: a tap fires on release with no
 # delay unless the key also has a ":DoubleTap" binding, in which case it waits
@@ -85,7 +125,9 @@ mouse_follows_focus = false
 # role are never delayed or swallowed, and plain press bindings fire on press as
 # before. A gesture key is always consumed (never forwarded to clients), also
 # when no binding applies to what was done with it (say, a long press with only
-# ":Tap" bound): it is Rubix's key. Its plain "F17" binding is never consulted.
+# ":Tap" bound -- except that a press held past long_tap_ms with no ":LongTap"
+# bound counts as a tap): it is Rubix's key. Its plain "F17" binding is never
+# consulted, and a config that binds one is warned about at load.
 # Thresholds, in milliseconds, with per-key overrides; picked up on the key's
 # next press. A config reload drops gestures in flight: held virtual modifiers
 # are released, a tap waiting on a double-tap window does not fire, and a key
@@ -96,6 +138,7 @@ mouse_follows_focus = false
 # double_tap_ms = 200
 # [gestures.key."f17"]
 # long_tap_ms = 400
+# scroll_distance = 30      # finger/continuous scroll that counts as one notch
 #
 # [keybinds]
 # "F17:Tap" = { action = { Spawn = "rofi -show drun" }, description = "launcher" }

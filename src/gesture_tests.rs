@@ -48,10 +48,25 @@ fn long_tap_fires_on_release_after_the_threshold() {
 }
 
 #[test]
-fn a_long_press_with_no_long_tap_binding_does_nothing() {
+fn a_long_press_with_no_long_tap_binding_is_a_tap() {
     let mut e = GestureEngine::default();
     down(&mut e, 0, A, KeyCfg { tap: Some(1), ..cfg() });
+    assert_eq!(up(&mut e, 900, A), vec![fire(A, Gesture::Tap, 1)]);
+}
+
+#[test]
+fn a_long_press_with_a_long_tap_binding_is_not_also_a_tap() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { tap: Some(1), long_tap: Some(2), ..cfg() });
+    assert_eq!(up(&mut e, 900, A), vec![fire(A, Gesture::LongTap, 2)]);
+}
+
+#[test]
+fn a_long_press_with_no_long_tap_still_waits_when_double_tap_is_bound() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { tap: Some(1), double_tap: Some(3), ..cfg() });
     assert!(up(&mut e, 900, A).is_empty());
+    assert_eq!(tick(&mut e, 1100), vec![fire(A, Gesture::Tap, 1)]);
 }
 
 #[test]

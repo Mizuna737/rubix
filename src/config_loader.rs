@@ -405,7 +405,7 @@ const INPUT_SCHEMA: &[(&str, Schema)] =
     &[("focus_follows_mouse", Schema::Leaf), ("mouse_follows_focus", Schema::Leaf)];
 const REMAP_SCHEMA: &[(&str, Schema)] = &[("global", Schema::FreeForm), ("device", Schema::FreeForm)];
 const GESTURES_SCHEMA: &[(&str, Schema)] =
-    &[("long_tap_ms", Schema::Leaf), ("double_tap_ms", Schema::Leaf), ("key", Schema::FreeForm)];
+    &[("long_tap_ms", Schema::Leaf), ("double_tap_ms", Schema::Leaf), ("scroll_distance", Schema::Leaf), ("key", Schema::FreeForm)];
 const DIAGNOSTICS_SCHEMA: &[(&str, Schema)] = &[("config_errors", Schema::Leaf), ("watchdog_secs", Schema::Leaf)];
 const THEME_SCHEMA: &[(&str, Schema)] = &[
     ("enable", Schema::Leaf),

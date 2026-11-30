@@ -2125,3 +2125,121 @@ fn stacked_style_overrides_only_what_it_names() {
         assert_eq!(cfg.keybinds.len(), 1);
         assert!(cfg.bindings.global_gestures.is_empty() && cfg.bindings.devices.is_empty());
     }
+
+    fn pointer_chain_of(cfg: &Config, device: Option<&crate::input_bindings::DeviceFacts>, mods: &ModifiersState, vmask: u64, trigger: crate::pointer_bindings::PointerTrigger) -> Option<NavAction> {
+        cfg.bindings.find_pointer(device, trigger, mods, vmask).map(|b| b.chain[0].clone())
+    }
+
+    #[test]
+    fn pointer_bindings_resolve_with_device_precedence_and_exact_modifiers() {
+        use crate::pointer_bindings::{PointerTrigger, ScrollDirection, BTN_MIDDLE};
+        let cfg = bindings_cfg(
+            r#"
+            [modifiers]
+            "f17" = "M5"
+            [keybinds]
+            "M5+ScrollDown" = "StackNextWrapping"
+            "M5+ScrollUp" = ["StackPrevWrapping", "FocusWindowLeft"]
+            "Super+Middle" = "ToggleMaximize"
+            "M5+LeftDrag" = "SwapWindow"
+            "Alt+Left" = "FocusWindowLeft"
+            [keybinds.device."1532:0244"]
+            "M5+ScrollDown" = "StackNext"
+        "#,
+        );
+        let none = ModifiersState::default();
+        let logo = ModifiersState { logo: true, ..Default::default() };
+        let m5 = 1u64 << cfg.bindings.mods.bit("M5").unwrap();
+        let down = PointerTrigger::Scroll(ScrollDirection::Down);
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let other = facts(0x046d, 0xc52b, "Some Mouse", None);
+        assert!(matches!(pointer_chain_of(&cfg, Some(&other), &none, m5, down), Some(NavAction::StackNextWrapping)));
+        assert!(matches!(pointer_chain_of(&cfg, Some(&tartarus), &none, m5, down), Some(NavAction::StackNext)));
+        assert!(pointer_chain_of(&cfg, None, &none, 0, down).is_none(), "virtual modifier required");
+        assert!(pointer_chain_of(&cfg, None, &logo, m5, down).is_none(), "modifiers match exactly");
+        assert!(matches!(pointer_chain_of(&cfg, None, &logo, 0, PointerTrigger::Click(BTN_MIDDLE)), Some(NavAction::ToggleMaximize)));
+        assert!(matches!(pointer_chain_of(&cfg, None, &none, m5, PointerTrigger::Drag(0x110)), Some(NavAction::SwapWindow)));
+        assert_eq!(cfg.bindings.global_pointer.iter().find(|b| b.chain.len() == 2).map(|b| b.chain.len()), Some(2));
+        let alt = ModifiersState { alt: true, ..Default::default() };
+        assert!(matches!(action_of(&cfg, None, &alt, 0, "Left"), Some(NavAction::FocusWindowLeft)), "Left is still the arrow key");
+        assert!(cfg.bindings.has_pointer());
+        assert!(!bindings_cfg("[keybinds]\n\"Alt+a\" = \"StackNext\"\n").bindings.has_pointer());
+    }
+
+    #[test]
+    fn drag_actions_and_drag_triggers_must_pair_up() {
+        take_config_diagnostics();
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Super+LeftDrag" = "StackNext"
+            "Super+RightDrag" = "MoveWindow"
+            "Super+Middle" = "SwapWindow"
+        "#,
+        );
+        let problems = take_config_diagnostics();
+        assert_eq!(cfg.bindings.global_pointer.len(), 2, "the drag trigger with no drag action is dropped");
+        assert!(problems.iter().any(|p| p.contains("needs SwapWindow or MoveWindow")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("only work on a drag trigger")), "{problems:?}");
+    }
+
+    #[test]
+    fn per_device_modifiers_follow_the_keybind_precedence() {
+        let cfg = bindings_cfg(
+            r#"
+            [modifiers]
+            "f17" = "M5"
+            "f18" = "M6"
+            [modifiers.device."1532:0244"]
+            "f17" = "M7"
+            [modifiers.device."name:tartarus"]
+            "f17" = "M8"
+            "f19" = "M5"
+            [keybinds]
+        "#,
+        );
+        let f = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        let bit = |n: &str| cfg.bindings.mods.bit(n);
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let named = facts(0x1532, 0x9999, "Razer Tartarus Other", None);
+        let other = facts(0x046d, 0xc52b, "Some Keyboard", None);
+        assert_eq!(cfg.bindings.modifier_for(Some(&tartarus), f("f17")), bit("M7"), "id table beats name table and global");
+        assert_eq!(cfg.bindings.modifier_for(Some(&named), f("f17")), bit("M8"), "name table beats global");
+        assert_eq!(cfg.bindings.modifier_for(Some(&other), f("f17")), bit("M5"), "global elsewhere");
+        assert_eq!(cfg.bindings.modifier_for(Some(&tartarus), f("f18")), bit("M6"), "unshadowed global role still applies");
+        assert_eq!(cfg.bindings.modifier_for(Some(&other), f("f19")), None, "a device-only role stays on its device");
+        assert_eq!(cfg.bindings.modifier_for(Some(&named), f("f19")), bit("M5"));
+        assert!(cfg.bindings.is_gesture_key(f("f19")), "the cheap pre-check sees device-only roles");
+        assert!(bit("M7").is_some() && bit("M8").is_some(), "names declared only per device are usable");
+    }
+
+    #[test]
+    fn a_plain_chord_on_a_gesture_key_is_warned_about() {
+        take_config_diagnostics();
+        bindings_cfg(
+            r#"
+            [modifiers]
+            "f17" = "M5"
+            [keybinds]
+            "Alt+F17" = "StackNext"
+            "Alt+F18" = "StackNext"
+            "F19:Tap" = "StackNext"
+            "F19" = "StackPrev"
+            [keybinds.device."1532:0244"]
+            "Alt+F17" = "StackNext"
+            "F20" = "StackNext"
+        "#,
+        );
+        let problems = take_config_diagnostics();
+        let shadowed: Vec<&String> = problems.iter().filter(|p| p.contains("never consulted")).collect();
+        assert_eq!(shadowed.len(), 3, "{problems:?}");
+        assert!(shadowed.iter().any(|p| p.contains("'Alt+F17'") && p.starts_with("keybinds:")));
+        assert!(shadowed.iter().any(|p| p.contains("'F19'")));
+        assert!(shadowed.iter().any(|p| p.contains("'Alt+F17'") && p.contains("1532:0244")));
+    }
+
+    #[test]
+    fn scroll_distance_defaults_and_overrides() {
+        assert_eq!(bindings_cfg("[keybinds]\n").bindings.timing.scroll_distance, 30);
+        assert_eq!(bindings_cfg("[gestures]\nscroll_distance = 45\n[keybinds]\n").bindings.timing.scroll_distance, 45);
+    }

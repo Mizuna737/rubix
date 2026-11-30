@@ -100,3 +100,19 @@ fn only_the_top_member_stays_visible() {
     assert_eq!(hidden_members(&[4, 7, 9], 7).collect::<Vec<_>>(), vec![4, 9]);
     assert_eq!(hidden_members(&[3], 3).count(), 0);
 }
+
+#[test]
+fn wrapping_step_walks_around_the_stack() {
+    let order = [4, 7, 9];
+    assert_eq!(stack_step_wrapping(&order, 4, true), Some(7));
+    assert_eq!(stack_step_wrapping(&order, 9, true), Some(4), "wraps forward");
+    assert_eq!(stack_step_wrapping(&order, 4, false), Some(9), "wraps backward");
+    assert_eq!(stack_step_wrapping(&order, 7, false), Some(4));
+}
+
+#[test]
+fn wrapping_step_is_not_applicable_without_somewhere_else_to_go() {
+    assert_eq!(stack_step_wrapping(&[4], 4, true), None, "a one-window stack stays put");
+    assert_eq!(stack_step_wrapping(&[4, 7], 5, true), None, "not in the stack");
+    assert_eq!(stack_step_wrapping(&[], 4, false), None);
+}

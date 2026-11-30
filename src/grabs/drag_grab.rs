@@ -1,0 +1,136 @@
+use crate::RubixState;
+use smithay::{
+    backend::input::{ButtonState, KeyState},
+    input::{
+        keyboard::{
+            keysyms::KEY_Escape, GrabStartData as KeyboardGrabStartData, KeyboardGrab, KeyboardInnerHandle, Keycode,
+        },
+        pointer::{
+            AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
+            GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent,
+            GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData, MotionEvent, PointerGrab,
+            PointerInnerHandle, RelativeMotionEvent,
+        },
+    },
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{Logical, Point, Serial},
+};
+
+/// Holds the pointer while a window is dragged by a pointer binding: no client
+/// sees it, motion moves the ghost, and releasing the button that started it
+/// drops. Dropping only queues the model change; `run_pointer_drag_edits`
+/// performs it once this grab has returned, because a grab handles events
+/// while the input locks are held.
+pub struct WindowDragGrab {
+    pub start_data: PointerGrabStartData<RubixState>,
+}
+
+impl PointerGrab<RubixState> for WindowDragGrab {
+    fn motion(
+        &mut self,
+        data: &mut RubixState,
+        handle: &mut PointerInnerHandle<'_, RubixState>,
+        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+        data.pointer_drag_motion(event.location);
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut RubixState,
+        handle: &mut PointerInnerHandle<'_, RubixState>,
+        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, None, event);
+    }
+
+    fn button(&mut self, data: &mut RubixState, handle: &mut PointerInnerHandle<'_, RubixState>, event: &ButtonEvent) {
+        // Other buttons belong to nobody while the drag runs.
+        if event.button != self.start_data.button || event.state != ButtonState::Released {
+            return;
+        }
+        data.pointer_drag_release();
+        if let Some(keyboard) = data.seat.get_keyboard() {
+            keyboard.unset_grab(data);
+        }
+        handle.unset_grab(self, data, event.serial, event.time, true);
+    }
+
+    fn axis(&mut self, _data: &mut RubixState, _handle: &mut PointerInnerHandle<'_, RubixState>, _details: AxisFrame) {}
+
+    fn frame(&mut self, data: &mut RubixState, handle: &mut PointerInnerHandle<'_, RubixState>) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(&mut self, _: &mut RubixState, _: &mut PointerInnerHandle<'_, RubixState>, _: &GestureSwipeBeginEvent) {}
+    fn gesture_swipe_update(&mut self, _: &mut RubixState, _: &mut PointerInnerHandle<'_, RubixState>, _: &GestureSwipeUpdateEvent) {}
+    fn gesture_swipe_end(&mut self, _: &mut RubixState, _: &mut PointerInnerHandle<'_, RubixState>, _: &GestureSwipeEndEvent) {}
+    fn gesture_pinch_begin(&mut self, _: &mut RubixState, _: &mut PointerInnerHandle<'_, RubixState>, _: &GesturePinchBeginEvent) {}
+    fn gesture_pinch_update(&mut self, _: &mut RubixState, _: &mut PointerInnerHandle<'_, RubixState>, _: &GesturePinchUpdateEvent) {}
+    fn gesture_pinch_end(&mut self, _: &mut RubixState, _: &mut PointerInnerHandle<'_, RubixState>, _: &GesturePinchEndEvent) {}
+    fn gesture_hold_begin(&mut self, _: &mut RubixState, _: &mut PointerInnerHandle<'_, RubixState>, _: &GestureHoldBeginEvent) {}
+    fn gesture_hold_end(&mut self, _: &mut RubixState, _: &mut PointerInnerHandle<'_, RubixState>, _: &GestureHoldEndEvent) {}
+
+    fn start_data(&self) -> &PointerGrabStartData<RubixState> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, data: &mut RubixState) {
+        data.pointer_drag_abort();
+    }
+}
+
+/// Holds the keyboard for the length of a drag: Escape cancels, other presses
+/// are swallowed, and releases still reach the client so no key sticks down.
+pub struct WindowDragKeyboardGrab {
+    pub start_data: KeyboardGrabStartData<RubixState>,
+}
+
+impl KeyboardGrab<RubixState> for WindowDragKeyboardGrab {
+    #[allow(non_upper_case_globals)]
+    fn input(
+        &mut self,
+        data: &mut RubixState,
+        handle: &mut KeyboardInnerHandle<'_, RubixState>,
+        keycode: Keycode,
+        state: KeyState,
+        modifiers: Option<smithay::input::keyboard::ModifiersState>,
+        serial: Serial,
+        time: u32,
+    ) {
+        if !data.pointer_drag_active() {
+            handle.unset_grab(self, data, serial, false);
+            return;
+        }
+        if state == KeyState::Released {
+            handle.input(data, keycode, state, modifiers, serial, time);
+            return;
+        }
+        if handle.keysym_handle(keycode).modified_sym().raw() == KEY_Escape {
+            data.pointer_drag_abort();
+            if let Some(pointer) = data.seat.get_pointer() {
+                pointer.unset_grab(data, serial, time);
+            }
+            handle.unset_grab(self, data, serial, false);
+        }
+    }
+
+    fn set_focus(
+        &mut self,
+        data: &mut RubixState,
+        handle: &mut KeyboardInnerHandle<'_, RubixState>,
+        focus: Option<<RubixState as smithay::input::SeatHandler>::KeyboardFocus>,
+        serial: Serial,
+    ) {
+        handle.set_focus(data, focus, serial);
+    }
+
+    fn start_data(&self) -> &KeyboardGrabStartData<RubixState> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut RubixState) {}
+}

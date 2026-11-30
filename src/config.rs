@@ -1038,6 +1038,15 @@ impl RawKeybinds {
     }
 }
 
+/// `[modifiers]`: global key -> name roles, plus `[modifiers.device."<selector>"]` tables.
+#[derive(Deserialize, Default)]
+struct RawModifiers {
+    #[serde(default)]
+    device: HashMap<String, HashMap<String, String>>,
+    #[serde(flatten)]
+    global: HashMap<String, String>,
+}
+
 /// `[gestures]`: global thresholds, with per-key overrides in `[gestures.key."<key>"]`.
 #[derive(Deserialize)]
 struct RawGestures {
@@ -1045,13 +1054,20 @@ struct RawGestures {
     long_tap_ms: u64,
     #[serde(default = "default_double_tap_ms")]
     double_tap_ms: u64,
+    #[serde(default = "default_scroll_distance")]
+    scroll_distance: u32,
     #[serde(default)]
     key: HashMap<String, RawGestureKey>,
 }
 
 impl Default for RawGestures {
     fn default() -> Self {
-        RawGestures { long_tap_ms: default_long_tap_ms(), double_tap_ms: default_double_tap_ms(), key: HashMap::new() }
+        RawGestures {
+            long_tap_ms: default_long_tap_ms(),
+            double_tap_ms: default_double_tap_ms(),
+            scroll_distance: default_scroll_distance(),
+            key: HashMap::new(),
+        }
     }
 }
 
@@ -1067,6 +1083,10 @@ fn default_long_tap_ms() -> u64 {
 
 fn default_double_tap_ms() -> u64 {
     crate::input_bindings::DEFAULT_DOUBLE_TAP_MS
+}
+
+fn default_scroll_distance() -> u32 {
+    crate::input_bindings::DEFAULT_SCROLL_DISTANCE
 }
 
 // No serde renames anywhere: config keys mirror the Rust identifiers exactly
@@ -1100,7 +1120,7 @@ struct RawConfig {
     remap: crate::remap::RawRemap,
     // Virtual modifiers: key name -> modifier name; see `input_bindings.rs`.
     #[serde(default)]
-    modifiers: HashMap<String, String>,
+    modifiers: RawModifiers,
     #[serde(default)]
     gestures: RawGestures,
     // Optional: a config omitting `startup` parses fine (empty list = run nothing).
@@ -1830,19 +1850,47 @@ impl Config {
 
     fn resolve(raw: RawConfig) -> Self {
         let mut problems = Vec::new();
-        let vmods = crate::input_bindings::VirtualMods::from_raw(raw.modifiers, &mut problems);
-        let (keybinds, global_gestures) = resolve_bind_table(raw.keybinds.global, &vmods, &mut problems);
-        let mut device_scopes = Vec::new();
+        // One table per distinct device selector text, whether it came from
+        // [keybinds.device] or [modifiers.device].
+        let mut device_binds: std::collections::BTreeMap<String, HashMap<String, RawBinding>> = Default::default();
         for (selector, table) in raw.keybinds.device {
+            device_binds.insert(selector, table);
+        }
+        let mut device_mods: Vec<(String, HashMap<String, String>)> = raw.modifiers.device.into_iter().collect();
+        device_mods.sort_by(|a, b| a.0.cmp(&b.0));
+        for (selector, _) in &device_mods {
+            device_binds.entry(selector.clone()).or_default();
+        }
+        let selectors: Vec<String> = device_binds.keys().cloned().collect();
+        let device_mod_tables: Vec<(String, HashMap<String, String>)> = selectors
+            .iter()
+            .map(|s| (s.clone(), device_mods.iter().find(|(d, _)| d == s).map(|(_, t)| t.clone()).unwrap_or_default()))
+            .collect();
+        let (vmods, device_roles) = crate::input_bindings::VirtualMods::from_scopes(raw.modifiers.global, &device_mod_tables, &mut problems);
+        let global = resolve_bind_table(raw.keybinds.global, &vmods, &mut problems);
+        let keybinds = global.keybinds;
+        let global_tables = crate::input_bindings::GlobalTables { gestures: global.gestures, pointer: global.pointer, plain_keys: global.plain_keys };
+        let mut device_scopes = Vec::new();
+        for ((selector, table), roles) in device_binds.into_iter().zip(device_roles) {
             let Some(parsed) = crate::input_bindings::BindingSelector::parse(&selector) else {
-                problems.push(format!("keybinds.device '{selector}' is not 'vendor:product' (hex), 'name:<text>' or a profile name; ignoring it"));
+                problems.push(format!("device table '{selector}' is not 'vendor:product' (hex), 'name:<text>' or a profile name; ignoring it"));
                 continue;
             };
-            let (keybinds, gestures) = resolve_bind_table(table, &vmods, &mut problems);
-            device_scopes.push((selector, crate::input_bindings::DeviceScope { selector: parsed, keybinds, gestures }));
+            let t = resolve_bind_table(table, &vmods, &mut problems);
+            device_scopes.push((
+                selector,
+                crate::input_bindings::DeviceScope {
+                    selector: parsed,
+                    keybinds: t.keybinds,
+                    gestures: t.gestures,
+                    pointer: t.pointer,
+                    modifiers: roles,
+                    plain_keys: t.plain_keys,
+                },
+            ));
         }
         let timing = resolve_gesture_timing(raw.gestures, &mut problems);
-        let bindings = crate::input_bindings::InputBindings::new(device_scopes, global_gestures, vmods, timing, &mut problems);
+        let bindings = crate::input_bindings::InputBindings::new(device_scopes, global_tables, vmods, timing, &mut problems);
 
         let remap = crate::remap::RemapConfig::from_raw(raw.remap, &mut problems);
         for problem in problems {
@@ -2088,17 +2136,27 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bin
     })
 }
 
-/// Resolve one table of `[keybinds]` entries: plain chords, and gesture
-/// triggers (`"F17:Tap"`) which carry a `:`. Bad entries are reported and dropped.
+struct BindTable {
+    keybinds: Vec<Keybind>,
+    gestures: Vec<crate::input_bindings::GestureBinding>,
+    pointer: Vec<crate::pointer_bindings::PointerBinding>,
+    plain_keys: Vec<(String, u16)>,
+}
+
+/// Resolve one table of `[keybinds]` entries: plain chords, gesture triggers
+/// (`"F17:Tap"`, which carry a `:`) and pointer triggers (`"M5+ScrollDown"`,
+/// whose last token names a wheel direction or a mouse button). Bad entries
+/// are reported and dropped.
 fn resolve_bind_table(
     raw: HashMap<String, RawBinding>,
     vmods: &crate::input_bindings::VirtualMods,
     problems: &mut Vec<String>,
-) -> (Vec<Keybind>, Vec<crate::input_bindings::GestureBinding>) {
+) -> BindTable {
+    use crate::pointer_bindings::{is_drag_action, parse_pointer_trigger, PointerBinding, PointerTrigger};
     let mut entries: Vec<_> = raw.into_iter().collect();
     // Map order is arbitrary; first-match lookup must not depend on it.
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let (mut keybinds, mut gestures) = (Vec::new(), Vec::new());
+    let mut table = BindTable { keybinds: Vec::new(), gestures: Vec::new(), pointer: Vec::new(), plain_keys: Vec::new() };
     for (chord, binding) in entries {
         let (chain, description) = binding.into_parts();
         if chord.contains(':') {
@@ -2113,7 +2171,7 @@ fn resolve_bind_table(
                 problems.push(format!("chord '{chord}' has an empty action list; ignoring bind"));
                 continue;
             }
-            gestures.push(crate::input_bindings::GestureBinding {
+            table.gestures.push(crate::input_bindings::GestureBinding {
                 logo: trigger.logo,
                 alt: trigger.alt,
                 ctrl: trigger.ctrl,
@@ -2124,16 +2182,51 @@ fn resolve_bind_table(
                 chain,
                 description,
             });
+        } else if let Some(parsed) = parse_pointer_trigger(&chord, vmods) {
+            let p = match parsed {
+                Ok(p) => p,
+                Err(e) => {
+                    problems.push(format!("keybinds: {e}; ignoring bind"));
+                    continue;
+                }
+            };
+            if chain.is_empty() {
+                problems.push(format!("chord '{chord}' has an empty action list; ignoring bind"));
+                continue;
+            }
+            let drag = matches!(p.trigger, PointerTrigger::Drag(_));
+            if drag && !chain.iter().any(is_drag_action) {
+                problems.push(format!("keybinds: '{chord}' is a drag trigger and needs SwapWindow or MoveWindow; ignoring bind"));
+                continue;
+            }
+            if !drag && chain.iter().any(is_drag_action) {
+                problems.push(format!("keybinds: SwapWindow and MoveWindow only work on a drag trigger ('{chord}'); they do nothing here"));
+            }
+            table.pointer.push(PointerBinding {
+                logo: p.logo,
+                alt: p.alt,
+                ctrl: p.ctrl,
+                shift: p.shift,
+                vmods: p.vmods,
+                trigger: p.trigger,
+                chain,
+                description,
+            });
         } else if let Some(mut kb) = parse_chord(&chord, chain, vmods) {
             kb.description = description;
-            keybinds.push(kb);
+            // Evdev names and xkb keysym names agree for letters, digits and F-keys,
+            // which is where gesture roles live; others simply go unchecked.
+            if let Some(code) = chord.rsplit('+').next().and_then(crate::evdev_keys::key_code) {
+                table.plain_keys.push((chord.clone(), code));
+            }
+            table.keybinds.push(kb);
         }
     }
-    (keybinds, gestures)
+    table
 }
 
 fn resolve_gesture_timing(raw: RawGestures, problems: &mut Vec<String>) -> crate::input_bindings::GestureTiming {
-    use crate::input_bindings::{DEFAULT_DOUBLE_TAP_MS, DEFAULT_LONG_TAP_MS};
+    use crate::input_bindings::{DEFAULT_DOUBLE_TAP_MS, DEFAULT_LONG_TAP_MS, DEFAULT_SCROLL_DISTANCE};
     fn positive(value: u64, default: u64, what: String, problems: &mut Vec<String>) -> u64 {
         if value == 0 {
             problems.push(format!("gestures: {what} must be above 0; using {default}"));
@@ -2144,6 +2237,7 @@ fn resolve_gesture_timing(raw: RawGestures, problems: &mut Vec<String>) -> crate
     }
     let long = positive(raw.long_tap_ms, DEFAULT_LONG_TAP_MS, "long_tap_ms".into(), problems);
     let double = positive(raw.double_tap_ms, DEFAULT_DOUBLE_TAP_MS, "double_tap_ms".into(), problems);
+    let scroll = positive(raw.scroll_distance as u64, DEFAULT_SCROLL_DISTANCE as u64, "scroll_distance".into(), problems) as u32;
     let mut per_key = HashMap::new();
     for (name, over) in raw.key {
         let Some(code) = crate::evdev_keys::key_code(&name) else {
@@ -2154,7 +2248,7 @@ fn resolve_gesture_timing(raw: RawGestures, problems: &mut Vec<String>) -> crate
         let d = over.double_tap_ms.map(|v| positive(v, double, format!("key '{name}' double_tap_ms"), problems));
         per_key.insert(code, (l, d));
     }
-    crate::input_bindings::GestureTiming::new(long, double, per_key)
+    crate::input_bindings::GestureTiming::new(long, double, scroll, per_key)
 }
 
 

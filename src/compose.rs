@@ -382,6 +382,17 @@ where
         WrapMode::Sdr { .. } => stack_elements,
     };
 
+    // A window drag's ghost and drop highlight: above every window and menu,
+    // below the cursor. Compositor chrome, so the same `Decode(Sdr)` wrap.
+    let drag_elements = drag_ghost_elements::<R>(state, output, &opts);
+    let drag_elements: Vec<RubixRenderElement<R>> = match opts.wrap {
+        WrapMode::HdrComposite { round, .. } => drag_elements
+            .into_iter()
+            .map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, state.sdr_white_nits))
+            .collect(),
+        WrapMode::Sdr { .. } => drag_elements,
+    };
+
     // Cursor prepended -- front of the Vec is topmost, and it must draw above
     // everything else, including overlay layers. The DnD icon goes directly
     // after it (under the cursor, above everything else) and is never merged
@@ -389,6 +400,7 @@ where
     let mut elements: Vec<RubixRenderElement<R>> = Vec::new();
     elements.extend(cursor_elements);
     elements.extend(dnd_icon_elements);
+    elements.extend(drag_elements);
     elements.extend(popups);
     elements.extend(pulse_elements);
     elements.extend(overlay);
@@ -593,6 +605,71 @@ where
         }
     }
     buffers.retain(|(n, i), _| *n != name || *i < index);
+    out
+}
+
+/// The ghost of a window being dragged by a pointer binding and the highlight
+/// on the drop target: translucent fills with solid outlines, in the stack
+/// indicator's active color. Empty unless a drag is running.
+fn drag_ghost_elements<R>(
+    state: &RubixState,
+    output: &smithay::output::Output,
+    opts: &ComposeOptions<'_>,
+) -> Vec<RubixRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem + GlesAccess,
+    R::TextureId: Texture + Clone + Send + 'static,
+{
+    use crate::pointer_drag::DropTarget;
+    use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+    use smithay::backend::renderer::element::{Id, Kind};
+    use smithay::backend::renderer::utils::CommitCounter;
+    use smithay::backend::renderer::Color32F;
+    use smithay::utils::{Logical, Physical, Point, Rectangle, Size};
+
+    let Some(drag) = state.pointer_drag.as_ref() else { return Vec::new() };
+    if opts.suppress_chrome {
+        return Vec::new();
+    }
+    let Some(geo) = state.space.output_geometry(output) else { return Vec::new() };
+    let palette = crate::bar_runtime::bar_palette(
+        state.theme(),
+        &state.config.bar.for_output(&output.name()).style,
+        state.config.theme.sdr_white_nits,
+    );
+    let base = crate::bar_minimap::palette_color(state.config.stack_indicator.active_color, &palette);
+    let tint = |alpha: f32| Color32F::new(base[0] * alpha, base[1] * alpha, base[2] * alpha, alpha);
+    let to_physical = |r: Rectangle<i32, Logical>| -> Rectangle<i32, Physical> {
+        let x0 = ((r.loc.x - geo.loc.x) as f64 * opts.scale).round() as i32;
+        let y0 = ((r.loc.y - geo.loc.y) as f64 * opts.scale).round() as i32;
+        let x1 = ((r.loc.x + r.size.w - geo.loc.x) as f64 * opts.scale).round() as i32;
+        let y1 = ((r.loc.y + r.size.h - geo.loc.y) as f64 * opts.scale).round() as i32;
+        Rectangle::new(Point::from((x0, y0)), Size::from(((x1 - x0).max(1), (y1 - y0).max(1))))
+    };
+    let solid = |rect: Rectangle<i32, Physical>, color: Color32F| {
+        RubixRenderElement::Solid(SolidColorRenderElement::new(Id::new(), rect, CommitCounter::default(), color, Kind::Unspecified))
+    };
+    let thickness = ((2.0 * opts.scale).round() as i32).max(1);
+    // Front of the Vec is topmost: outlines first, fills behind them.
+    let mut out = Vec::new();
+    let mut boxed = |rect: Rectangle<i32, Logical>, line: f32, fill: f32, width: i32| {
+        let r = to_physical(rect);
+        let (x, y, w, h) = (r.loc.x, r.loc.y, r.size.w, r.size.h);
+        let t = width.min(w / 2).min(h / 2).max(1);
+        for (bx, by, bw, bh) in [(x, y, w, t), (x, y + h - t, w, t), (x, y + t, t, h - 2 * t), (x + w - t, y + t, t, h - 2 * t)] {
+            if bw > 0 && bh > 0 {
+                out.push(solid(Rectangle::new(Point::from((bx, by)), Size::from((bw, bh))), tint(line)));
+            }
+        }
+        out.push(solid(r, tint(fill)));
+    };
+    boxed(drag.ghost(), 0.9, 0.12, thickness);
+    if let Some(target) = drag.target {
+        let rect = match target {
+            DropTarget::Window { rect, .. } | DropTarget::EmptyGroup { rect, .. } => rect,
+        };
+        boxed(rect, 0.9, 0.2, thickness * 2);
+    }
     out
 }
 

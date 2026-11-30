@@ -1976,7 +1976,7 @@ impl RubixState {
 
     /// The model side of a map move: `move_window_to_group`, then the reveal, focus and layout
     /// the keyboard move (`move_focused_window_by_direction`) runs after it.
-    fn move_window_in_model(&mut self, output: &str, id: u32, (col, row): (usize, usize)) -> bool {
+    pub(crate) fn move_window_in_model(&mut self, output: &str, id: u32, (col, row): (usize, usize)) -> bool {
         use crate::model::{geometry::Rect, grid::RevealKind, tiling::SplitDirection};
         use crate::state::Transition;
         let Some(monitor_id) = self

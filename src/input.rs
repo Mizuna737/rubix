@@ -94,6 +94,18 @@ pub enum NavAction {
     // list falls through to its next action.
     StackNext,
     StackPrev,
+    // As StackNext/StackPrev, but past either end of the stack they wrap to the
+    // other. Still not applicable on an unstacked group (or a one-window stack),
+    // so a binding list falls through.
+    StackNextWrapping,
+    StackPrevWrapping,
+    // Drag actions, valid only as the value of a drag trigger ("M5+LeftDrag"):
+    // the window under the pointer follows it as a ghost; dropped on another
+    // window it trades places with it (SwapWindow) or joins its group
+    // (MoveWindow), dropped on an empty group it moves there. Escape or a drop
+    // on nothing cancels. Bound to anything else they do nothing.
+    SwapWindow,
+    MoveWindow,
     FocusFullscreen,   // return to a fullscreen window (they sit outside the grid)
     ToggleFullscreen,  // put the focused window into fullscreen, or take it out; works whether or not the client asked
     RemoveWindow,      // close (politely) then unconditionally detach the focused window
@@ -269,6 +281,7 @@ impl RubixState {
     /// Config reload: forget every in-flight gesture without firing it.
     pub(crate) fn gesture_reset(&mut self) {
         self.gestures.reset();
+        self.scroll_accumulators = Default::default();
         self.pending_gesture_fires.clear();
         self.rearm_gesture_timer();
     }
@@ -331,6 +344,13 @@ impl RubixState {
             }
             d.id
         });
+        self.input_device = Some(crate::devices::EventDevice { node, device });
+    }
+
+    /// Tag a scroll event's device, so per-device pointer bindings can match it.
+    /// Not a key: nothing is recorded as seen.
+    fn tag_axis_device(&mut self, node: String) {
+        let device = self.devices.for_node_mut(&node).map(|d| d.id);
         self.input_device = Some(crate::devices::EventDevice { node, device });
     }
 
@@ -723,6 +743,16 @@ impl RubixState {
                 let node = smithay::backend::input::Device::id(&Event::device(&event));
                 self.tag_button_device(node, button as u16, button_state == ButtonState::Pressed);
 
+                // Pointer bindings: a bound press (and its release) is the binding's,
+                // never the client's. A drag's own release goes on to its grab below.
+                if button_state == ButtonState::Released {
+                    if self.pointer_release_consumed(button) {
+                        return;
+                    }
+                } else if !pointer.is_grabbed() && self.pointer_press(button) {
+                    return;
+                }
+
                 if !pointer.is_grabbed() {
                     let pos = pointer.current_location();
                     let on_bar = self
@@ -793,6 +823,7 @@ impl RubixState {
                 );
                 pointer.frame(self);
                 self.run_map_commit();
+                self.run_pointer_drag_edits();
 
                 if let Some((pos, button)) = self.bar_runtime.popup.press_pass.take() {
                     use crate::bar_modules::{ClickButton, ModuleEvent};
@@ -809,38 +840,25 @@ impl RubixState {
             }
             InputEvent::PointerAxis { event, .. } => {
                 let source = event.source();
+                let node = smithay::backend::input::Device::id(&Event::device(&event));
+                self.tag_axis_device(node);
 
-                let horizontal_amount = event
+                let mut horizontal_amount = event
                     .amount(Axis::Horizontal)
                     .unwrap_or_else(|| event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.);
-                let vertical_amount = event
+                let mut vertical_amount = event
                     .amount(Axis::Vertical)
                     .unwrap_or_else(|| event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.);
-                let horizontal_amount_discrete = event.amount_v120(Axis::Horizontal);
-                let vertical_amount_discrete = event.amount_v120(Axis::Vertical);
-
-                let mut frame = AxisFrame::new(event.time_msec()).source(source);
-                if horizontal_amount != 0.0 {
-                    frame = frame.value(Axis::Horizontal, horizontal_amount);
-                    if let Some(discrete) = horizontal_amount_discrete {
-                        frame = frame.v120(Axis::Horizontal, discrete as i32);
-                    }
-                }
-                if vertical_amount != 0.0 {
-                    frame = frame.value(Axis::Vertical, vertical_amount);
-                    if let Some(discrete) = vertical_amount_discrete {
-                        frame = frame.v120(Axis::Vertical, discrete as i32);
-                    }
-                }
-
-                if source == AxisSource::Finger {
-                    if event.amount(Axis::Horizontal) == Some(0.0) {
-                        frame = frame.stop(Axis::Horizontal);
-                    }
-                    if event.amount(Axis::Vertical) == Some(0.0) {
-                        frame = frame.stop(Axis::Vertical);
-                    }
-                }
+                let mut horizontal_amount_discrete = event.amount_v120(Axis::Horizontal);
+                let mut vertical_amount_discrete = event.amount_v120(Axis::Vertical);
+                let readings = (
+                    crate::pointer_input::AxisReading { v120: horizontal_amount_discrete, amount: event.amount(Axis::Horizontal) },
+                    crate::pointer_input::AxisReading { v120: vertical_amount_discrete, amount: event.amount(Axis::Vertical) },
+                );
+                let mut finger_stop = (
+                    source == AxisSource::Finger && event.amount(Axis::Horizontal) == Some(0.0),
+                    source == AxisSource::Finger && event.amount(Axis::Vertical) == Some(0.0),
+                );
 
                 let pointer = self.seat.get_pointer().expect("pointer added to seat at startup");
                 let pos = pointer.current_location();
@@ -866,6 +884,21 @@ impl RubixState {
                         }
                     }
                 }
+                // Pointer bindings: a bound direction is the binding's, never the
+                // client's. Over a bar module only with a modifier held, so plain
+                // scrolling there keeps its module behavior.
+                if self.config.bindings.has_pointer() && !pointer.is_grabbed() && (!on_bar || self.pointer_modifier_held()) {
+                    let (eat_h, eat_v) = self.pointer_scroll(source == AxisSource::Wheel, readings.0, readings.1);
+                    if eat_h {
+                        (horizontal_amount, horizontal_amount_discrete, finger_stop.0) = (0.0, None, false);
+                    }
+                    if eat_v {
+                        (vertical_amount, vertical_amount_discrete, finger_stop.1) = (0.0, None, false);
+                    }
+                    if (eat_h || eat_v) && horizontal_amount == 0.0 && vertical_amount == 0.0 && !finger_stop.0 && !finger_stop.1 {
+                        return;
+                    }
+                }
                 if on_bar {
                     // One step is 15 units (a wheel notch, see the fallback above).
                     self.bar_scroll += vertical_amount;
@@ -877,6 +910,25 @@ impl RubixState {
                     return;
                 }
                 self.bar_scroll = 0.0;
+                let mut frame = AxisFrame::new(event.time_msec()).source(source);
+                if horizontal_amount != 0.0 {
+                    frame = frame.value(Axis::Horizontal, horizontal_amount);
+                    if let Some(discrete) = horizontal_amount_discrete {
+                        frame = frame.v120(Axis::Horizontal, discrete as i32);
+                    }
+                }
+                if vertical_amount != 0.0 {
+                    frame = frame.value(Axis::Vertical, vertical_amount);
+                    if let Some(discrete) = vertical_amount_discrete {
+                        frame = frame.v120(Axis::Vertical, discrete as i32);
+                    }
+                }
+                if finger_stop.0 {
+                    frame = frame.stop(Axis::Horizontal);
+                }
+                if finger_stop.1 {
+                    frame = frame.stop(Axis::Vertical);
+                }
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
@@ -968,13 +1020,20 @@ impl RubixState {
     /// either end of a stack, which is what lets a binding fall through to
     /// directional focus.
     pub(crate) fn dispatch_chain(&mut self, chain: Vec<NavAction>) {
+        self.dispatch_chain_with(chain, PointerWarp::Follow);
+    }
+
+    /// `dispatch_chain`, with the caller deciding whether mouse-follows-focus applies.
+    pub(crate) fn dispatch_chain_with(&mut self, chain: Vec<NavAction>, warp: PointerWarp) {
         let applies = |action: &NavAction| match action {
             NavAction::StackNext => self.stack_neighbor(true).is_some(),
             NavAction::StackPrev => self.stack_neighbor(false).is_some(),
+            NavAction::StackNextWrapping => self.stack_neighbor_wrapping(true).is_some(),
+            NavAction::StackPrevWrapping => self.stack_neighbor_wrapping(false).is_some(),
             _ => true,
         };
         if let Some(action) = crate::stack::first_applicable(&chain, applies).cloned() {
-            self.dispatch_nav(action);
+            self.dispatch_nav_with(action, warp);
         }
     }
 
@@ -1112,6 +1171,16 @@ impl RubixState {
                     self.focus_window_by_id(id);
                 }
             }
+            NavAction::StackNextWrapping => {
+                if let Some(id) = self.stack_neighbor_wrapping(true) {
+                    self.focus_window_by_id(id);
+                }
+            }
+            NavAction::StackPrevWrapping => {
+                if let Some(id) = self.stack_neighbor_wrapping(false) {
+                    self.focus_window_by_id(id);
+                }
+            }
             NavAction::FocusFullscreen => self.focus_next_fullscreen(),
             NavAction::ToggleFullscreen => {
                 if let Some(id) = self.focused_window_id() {
@@ -1180,6 +1249,8 @@ impl RubixState {
                     self.toggle_window_effects_lock(id);
                 }
             },
+            // Drag actions act through a drag trigger's grab, never as a plain dispatch.
+            NavAction::SwapWindow | NavAction::MoveWindow => {}
             NavAction::ToggleMap | NavAction::MapCycle | NavAction::MapCycleBack => {}
         }
         self.apply_layout();

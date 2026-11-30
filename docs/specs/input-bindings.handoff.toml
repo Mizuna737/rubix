@@ -1,5 +1,5 @@
-# Handoff through batch 2. Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures. Next: batch 3 (pointer bindings, drags).
-batch = 2
+# Handoff through batch 3. Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures, batch 3 = pointer bindings + drags. Next: batch 4 (automatic layers).
+batch = 3
 branch = "feat/input-bindings"
 
 [files]
@@ -108,4 +108,58 @@ items = [
   "pointer arms get EventDevice via tag_button_device; axes are not tagged yet (axis arm has no node tag call)",
   "a matched pointer binding must consume the event; gesture_other_input already counted it as hold input regardless of whether a binding matches",
   "dispatch with dispatch_chain (fallback chains); do not dispatch inside smithay filter closures, queue like pending_gesture_fires",
+]
+
+# ---------------------------------------------------------------- batch 3
+[batch3.files]
+new = [
+  "src/pointer_bindings.rs   # PointerTrigger/PointerBinding, parse_pointer_trigger, ScrollAccumulator, scroll_measure (pure)",
+  "src/pointer_drag.rs       # PointerDrag, DropTarget, DragEdit, edit_for_drop, band_slot_at/slot_rect, swap_within_group/swap_across_groups (pure)",
+  "src/pointer_input.rs      # RubixState glue: pointer_press/release_consumed/pointer_scroll, start_pointer_drag, drag motion/release/abort, run_pointer_drag_edits, swap_windows_in_model",
+  "src/grabs/drag_grab.rs    # WindowDragGrab (pointer) + WindowDragKeyboardGrab (Escape cancels)",
+  "src/pointer_bindings_tests.rs, src/pointer_drag_tests.rs",
+]
+changed = [
+  "src/input.rs        # NavAction +StackNextWrapping/StackPrevWrapping/SwapWindow/MoveWindow; dispatch_chain_with(chain, warp); tag_axis_device; button arm consumes bound press/release; axis arm consumes bound directions and rebuilds the frame after",
+  "src/input_bindings.rs # DeviceScope +pointer/modifiers/plain_keys; GlobalTables; modifier_for; find_pointer; has_pointer; shadowed_chord_warnings; VirtualMods::from_scopes; GestureTiming.scroll_distance",
+  "src/config.rs       # RawModifiers{device, flatten global}; [gestures] scroll_distance; resolve_bind_table -> BindTable (keybinds/gestures/pointer/plain_keys); device tables merged by selector text across keybinds+modifiers",
+  "src/gesture.rs      # a press past long_tap_ms with no LongTap bound is a tap (double-tap binding still waits)",
+  "src/stack.rs, state.rs # stack_step_wrapping, stack_neighbor_wrapping",
+  "src/compose.rs      # drag_ghost_elements (solid outlines+fills in stack_indicator.active_color), above popups, below cursor",
+  "src/bar_map.rs      # move_window_in_model now pub(crate), reused for drag moves",
+  "src/state.rs        # pointer_clicks_consumed, scroll_accumulators, pointer_drag, pointer_drag_edits",
+]
+
+[batch3.config]
+triggers = 'last chord token: ScrollUp|Down|Left|Right; LeftClick..ExtraClick (Middle/Side/Extra bare ok; bare Left/Right stay arrow keys); LeftDrag..ExtraDrag; raw btn_* name = click'
+scroll = "wheel: one action per 120 v120 (accumulated); finger/continuous: one per [gestures] scroll_distance (default 30); direction reversal drops the remainder; max 8 actions per event"
+modifiers_device = '[modifiers.device."<selector>"] same selectors/precedence as keybinds; names are global, roles per device; modifier_for(facts, code)'
+consumption = "matched scroll axis / click press+release consumed; drag press consumed only if a grid window is under the pointer; over a bar module only with a real or virtual modifier held; skipped while any pointer grab is active"
+precedence = "drag beats click on the same button+mods when a window is under the pointer"
+
+[batch3.drag]
+flow = "press -> window_id_at + grid slot -> focus window -> set WindowDragGrab + WindowDragKeyboardGrab -> motion updates PointerDrag{pos,target} + nudge_render -> release queues DragEdit (pointer_drag_edits) and unsets both grabs -> run_pointer_drag_edits after pointer.button returns"
+targets = "Window under pointer (not itself) or EmptyGroup (visible column whose active group has no layout); Swap: window drop swaps (cross-monitor ok), empty = move; Move: window drop joins group (same monitor, not same group), empty = move"
+swap_impl = "no model swap API: each group is mem::replace'd out via set_active_slot+active_group_mut, leaves renamed (find_window_mut), put back; same group uses a placeholder id"
+cancel = "Escape (keyboard grab), drop on nothing/self/other-monitor move; pointer_drag_abort is idempotent and also run from grab.unset"
+
+[batch3.known_gaps]
+items = [
+  "bare Left/Right clicks need the Click suffix (LeftClick/RightClick): Left/Right are arrow keysyms",
+  "raw btn_* names are clicks only (no raw drags)",
+  "drag moves are same-monitor only; swaps may cross monitors",
+  "a hidden stack member cannot be a drop target (only the visible one is under the pointer)",
+  "a chord pressed during a drag still runs (no cancel on chords); other keys are swallowed, releases forwarded",
+  "Escape release reaches the client without its press",
+  "plain-chord-on-gesture-key warning matches evdev names against the chord's last token, so only names both vocabularies share (letters, digits, F-keys) are checked",
+  "ghost is an outline of the window rect, not a texture; colors come from [stack_indicator] active_color",
+  "touch/tablet pointer events never trigger bindings; winit backend: no logical device, global tables only",
+]
+
+[batch3.notes_for_batch_4]
+items = [
+  "layers should extend DeviceScope-like tables: a layer = keybinds + gestures + pointer + modifiers + remap overlay; find_keybind/find_pointer/modifier_for iterate scopes_for(facts), insert layer scopes before device scopes",
+  "InputBindings::has_pointer / gesture_keys are precomputed in new(): recompute when layers toggle",
+  "pointer_chain() in pointer_input.rs is the single pointer lookup; gesture_filter/key_cfg the keyboard one",
+  "game mode = layer that makes is_gesture_key false and passes raw keys; the gesture filter pre-check (is_idle + is_gesture_key) is the hook",
 ]
