@@ -132,6 +132,8 @@ enum KeyAction {
     /// A binding's actions in order; the first that applies runs.
     Chain(Vec<NavAction>),
     SwitchVt(i32),
+    /// The key belongs to the gesture engine: not forwarded, nothing to run here.
+    Consumed,
 }
 
 /// Render a chord the same way `config::parse_chord` reads one, so a
@@ -177,8 +179,8 @@ fn format_chord(mods: &ModifiersState, keysym: Keysym) -> String {
 }
 
 impl RubixState {
-    /// A libinput node appeared. Logs once per node with the logical device it
-    /// joined, so a multi-node device shows its node count growing.
+    /// A libinput node appeared. Logs once per logical device, when its first
+    /// node arrives; later nodes of the same device are debug-level.
     pub fn device_added(&mut self, info: crate::devices::NodeInfo) {
         let node = info.node.clone();
         let added = self.devices.add_node(info);
@@ -187,27 +189,125 @@ impl RubixState {
         });
         let Some(device) = self.devices.get_mut(added.device) else { return };
         device.profile = profile;
-        tracing::info!(
-            "input device #{} '{}' {:04x}:{:04x} profile={} nodes={} ({}{})",
-            device.id,
-            device.name,
-            device.vendor,
-            device.product,
-            device.profile.as_deref().unwrap_or("none"),
-            device.nodes.len(),
-            node,
-            if added.new_device { ", new" } else { "" },
-        );
+        if added.new_device {
+            tracing::info!(
+                "input device #{} '{}' {:04x}:{:04x} profile={} (first node {})",
+                device.id,
+                device.name,
+                device.vendor,
+                device.product,
+                device.profile.as_deref().unwrap_or("none"),
+                node,
+            );
+        } else {
+            tracing::debug!("input device #{} gained node {} (nodes={})", device.id, node, device.nodes.len());
+        }
+    }
+
+    fn gesture_now(&self) -> u64 {
+        self.gesture_epoch.elapsed().as_millis() as u64
+    }
+
+    fn queue_gesture_fires(&mut self, fires: Vec<crate::gesture::Fire>) {
+        for fire in fires {
+            if let Some(chain) = self.config.bindings.gesture_chain(fire.binding) {
+                self.pending_gesture_fires.push(chain.to_vec());
+            }
+        }
+    }
+
+    /// Run the gestures recognized so far, in order.
+    fn run_gesture_fires(&mut self) {
+        for chain in std::mem::take(&mut self.pending_gesture_fires) {
+            self.dispatch_chain(chain);
+        }
+    }
+
+    /// Feed the gesture engine one key edge; true when the engine owns the key.
+    /// A press first counts as other input for held gesture keys (so a held
+    /// virtual modifier is active for this very key), then, if the key is itself
+    /// a gesture key for this device, starts its own gesture.
+    fn gesture_filter(&mut self, code: u16, pressed: bool, mods: &smithay::input::keyboard::ModifiersState) -> bool {
+        if self.gestures.is_idle() && (!pressed || !self.config.bindings.is_gesture_key(code)) {
+            return false;
+        }
+        let device = self.input_device.as_ref().and_then(|d| d.device);
+        let key = crate::gesture::KeyId { device: device.unwrap_or(0), code };
+        let now = self.gesture_now();
+        let mut fires = Vec::new();
+        let consumed = if pressed {
+            self.gestures.other_input(now, Some(key), &mut fires);
+            let facts = crate::input_bindings::device_facts(&self.devices, device);
+            let cfg = self.config.bindings.key_cfg(facts.as_ref(), code, mods, self.gestures.active_mask());
+            match cfg {
+                Some(cfg) => {
+                    self.gestures.key_down(now, key, cfg, &mut fires);
+                    true
+                }
+                None => false,
+            }
+        } else {
+            self.gestures.key_up(now, key, &mut fires)
+        };
+        self.queue_gesture_fires(fires);
+        self.rearm_gesture_timer();
+        consumed
+    }
+
+    /// Pointer input arrived: held gesture keys become holds.
+    fn gesture_other_input(&mut self) {
+        if self.gestures.is_idle() {
+            return;
+        }
+        let mut fires = Vec::new();
+        self.gestures.other_input(self.gesture_now(), None, &mut fires);
+        self.queue_gesture_fires(fires);
+        self.rearm_gesture_timer();
+        self.run_gesture_fires();
+    }
+
+    /// Config reload: forget every in-flight gesture without firing it.
+    pub(crate) fn gesture_reset(&mut self) {
+        self.gestures.reset();
+        self.pending_gesture_fires.clear();
+        self.rearm_gesture_timer();
+    }
+
+    /// Keep one calloop timer aimed at the engine's earliest double-tap deadline.
+    fn rearm_gesture_timer(&mut self) {
+        let want = self.gestures.next_deadline();
+        if self.gesture_timer.map(|(_, at)| at) == want {
+            return;
+        }
+        if let Some((token, _)) = self.gesture_timer.take() {
+            self.loop_handle.remove(token);
+        }
+        let Some(at) = want else { return };
+        let delay = std::time::Duration::from_millis(at.saturating_sub(self.gesture_now()));
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
+        if let Ok(token) = self.loop_handle.insert_source(timer, |_, _, data| {
+            data.gesture_timer = None;
+            let mut fires = Vec::new();
+            data.gestures.tick(data.gesture_now(), &mut fires);
+            data.queue_gesture_fires(fires);
+            data.rearm_gesture_timer();
+            data.run_gesture_fires();
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        }) {
+            self.gesture_timer = Some((token, at));
+        }
     }
 
     pub fn device_removed(&mut self, node: &str) {
         self.held_remaps.forget_source(node);
         if let Some(removed) = self.devices.remove_node(node) {
-            tracing::info!(
-                "input node {node} removed from device #{}{}",
-                removed.device,
-                if removed.device_gone { " (device gone)" } else { "" },
-            );
+            if removed.device_gone {
+                self.gestures.forget_device(removed.device);
+                self.rearm_gesture_timer();
+                tracing::info!("input device #{} removed", removed.device);
+            } else {
+                tracing::debug!("input node {node} removed from device #{}", removed.device);
+            }
         }
     }
 
@@ -305,6 +405,32 @@ impl RubixState {
             }
         }
 
+        // Pointer input is "other input" for a held gesture key, so a virtual
+        // modifier can qualify clicks and scrolls (batch 3's pointer bindings).
+        // Plain motion is not; motion while a button is down is.
+        match &event {
+            InputEvent::PointerButton { event, .. } => {
+                if event.state() == ButtonState::Pressed {
+                    self.pointer_buttons_down += 1;
+                    self.gesture_other_input();
+                } else {
+                    self.pointer_buttons_down = self.pointer_buttons_down.saturating_sub(1);
+                }
+            }
+            InputEvent::PointerAxis { event, .. } => {
+                let moved = [Axis::Horizontal, Axis::Vertical]
+                    .into_iter()
+                    .any(|a| event.amount(a).is_some_and(|v| v != 0.0) || event.amount_v120(a).is_some_and(|v| v != 0.0));
+                if moved {
+                    self.gesture_other_input();
+                }
+            }
+            InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. } if self.pointer_buttons_down > 0 => {
+                self.gesture_other_input();
+            }
+            _ => {}
+        }
+
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
@@ -330,7 +456,17 @@ impl RubixState {
                             let vt = (sym - KEY_XF86Switch_VT_1 + 1) as i32;
                             return FilterResult::Intercept(KeyAction::SwitchVt(vt));
                         }
-                        let matched_kb = state.config.keybinds.iter().find(|kb| kb.matches(mods, sym));
+                        // A gesture key (declared by a gesture binding or as a virtual
+                        // modifier) belongs to the engine, press and release.
+                        let pressed = key_state == KeyState::Pressed;
+                        let code = handle.raw_code().raw().saturating_sub(8) as u16;
+                        if state.gesture_filter(code, pressed, mods) {
+                            return FilterResult::Intercept(KeyAction::Consumed);
+                        }
+                        let device = state.input_device.as_ref().and_then(|d| d.device);
+                        let facts = crate::input_bindings::device_facts(&state.devices, device);
+                        let vmask = state.gestures.active_mask();
+                        let matched_kb = state.config.bindings.find_keybind(&state.config.keybinds, facts.as_ref(), mods, vmask, sym);
                         // An open bar menu owns plain keys; a chord closes it and runs normally.
                         if state.menu_is_open() {
                             // Ctrl+j/k/n/p/u edit the map's search instead of ending the grab.
@@ -383,6 +519,8 @@ impl RubixState {
                     },
                 );
 
+                self.run_gesture_fires();
+
                 if std::mem::take(&mut self.bar_runtime.popup.grabs_stale) {
                     self.menu_close();
                     self.menu_release_grabs();
@@ -398,7 +536,7 @@ impl RubixState {
                         // up after the event and calls `session.change_vt`. winit has
                         // no session, so it simply never reads the field.
                         Some(KeyAction::SwitchVt(vt)) => self.pending_vt = Some(vt),
-                        None => {}
+                        Some(KeyAction::Consumed) | None => {}
                     }
                 }
             }

@@ -31,7 +31,7 @@ impl DeviceSelector {
         Some(DeviceSelector::Id { vendor, product })
     }
 
-    fn matches(&self, device: &DeviceIdent) -> bool {
+    pub(crate) fn matches(&self, device: &DeviceIdent) -> bool {
         match self {
             DeviceSelector::Id { vendor, product } => device.vendor == *vendor && device.product == *product,
             DeviceSelector::Name(sub) => device.name.to_ascii_lowercase().contains(sub.as_str()),

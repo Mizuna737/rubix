@@ -404,6 +404,8 @@ const ANIMATION_SCHEMA: &[(&str, Schema)] = &[("duration_ms", Schema::Leaf)];
 const INPUT_SCHEMA: &[(&str, Schema)] =
     &[("focus_follows_mouse", Schema::Leaf), ("mouse_follows_focus", Schema::Leaf)];
 const REMAP_SCHEMA: &[(&str, Schema)] = &[("global", Schema::FreeForm), ("device", Schema::FreeForm)];
+const GESTURES_SCHEMA: &[(&str, Schema)] =
+    &[("long_tap_ms", Schema::Leaf), ("double_tap_ms", Schema::Leaf), ("key", Schema::FreeForm)];
 const DIAGNOSTICS_SCHEMA: &[(&str, Schema)] = &[("config_errors", Schema::Leaf), ("watchdog_secs", Schema::Leaf)];
 const THEME_SCHEMA: &[(&str, Schema)] = &[
     ("enable", Schema::Leaf),
@@ -618,6 +620,8 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("animation", Schema::Table(ANIMATION_SCHEMA)),
     ("input", Schema::Table(INPUT_SCHEMA)),
     ("remap", Schema::Table(REMAP_SCHEMA)),
+    ("modifiers", Schema::FreeForm),
+    ("gestures", Schema::Table(GESTURES_SCHEMA)),
     ("diagnostics", Schema::Table(DIAGNOSTICS_SCHEMA)),
     ("decoration", Schema::Table(DECORATION_SCHEMA)),
     ("sdr_white_nits", Schema::Leaf),

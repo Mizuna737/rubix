@@ -659,6 +659,18 @@ pub struct RubixState {
     /// the later pipeline stages (bindings, gestures). `None` for sources the
     /// registry does not know (winit).
     pub(crate) input_device: Option<crate::devices::EventDevice>,
+    /// Per-key gesture recognition (tap, long tap, double tap, hold); see gesture.rs.
+    pub(crate) gestures: crate::gesture::GestureEngine,
+    /// Zero of the gesture clock, a monotonic millisecond count.
+    pub(crate) gesture_epoch: Instant,
+    /// Armed for the engine's next double-tap deadline, with the deadline it was armed for.
+    pub(crate) gesture_timer: Option<(smithay::reexports::calloop::RegistrationToken, u64)>,
+    /// Recognized gestures waiting to run: filled inside the keyboard filter,
+    /// which cannot dispatch, and drained right after it.
+    pub(crate) pending_gesture_fires: Vec<Vec<crate::input::NavAction>>,
+    /// Pointer buttons currently down, so motion while dragging counts as input
+    /// for a held virtual modifier.
+    pub(crate) pointer_buttons_down: u32,
     /// Fires when the next slideshow image is due. `None` when the wallpaper is
     /// a single file, so a static desktop arms no timer at all.
     pub(crate) wallpaper_timer: Option<smithay::reexports::calloop::RegistrationToken>,
@@ -824,6 +836,11 @@ impl RubixState {
             },
             held_remaps: Default::default(),
             input_device: None,
+            gestures: Default::default(),
+            gesture_epoch: Instant::now(),
+            gesture_timer: None,
+            pending_gesture_fires: Vec::new(),
+            pointer_buttons_down: 0,
             foreign_toplevel: Default::default(),
             reserved_bounds: None,
             animations: HashMap::new(),
@@ -1649,6 +1666,10 @@ impl RubixState {
         }
         let count = new.keybinds.len();
         self.config.keybinds = new.keybinds;
+        // In-flight gestures describe bindings that are about to be replaced:
+        // drop them (held virtual modifiers let go, nothing fires) before the swap.
+        self.gesture_reset();
+        self.config.bindings = new.bindings;
         // Held keys keep the target recorded at press time, so swapping the
         // table mid-press cannot strand a key.
         self.config.remap = new.remap;

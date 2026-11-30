@@ -1,0 +1,73 @@
+use super::*;
+
+fn vmods() -> VirtualMods {
+    let mut problems = Vec::new();
+    let mods = VirtualMods::from_raw(
+        HashMap::from([("f17".to_string(), "M5".to_string()), ("f18".to_string(), "M6".to_string())]),
+        &mut problems,
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    mods
+}
+
+fn device(vendor: u16, product: u16, name: &'static str, profile: Option<&'static str>) -> DeviceFacts<'static> {
+    DeviceFacts { ident: DeviceIdent { vendor, product, name }, profile }
+}
+
+#[test]
+fn selectors_parse_ids_names_and_profile_names() {
+    assert_eq!(
+        BindingSelector::parse("1532:0244"),
+        Some(BindingSelector::Device(DeviceSelector::Id { vendor: 0x1532, product: 0x0244 }))
+    );
+    assert!(matches!(BindingSelector::parse("name:Tartarus"), Some(BindingSelector::Device(DeviceSelector::Name(_)))));
+    assert_eq!(BindingSelector::parse("Razer Tartarus V2"), Some(BindingSelector::Profile("razer tartarus v2".into())));
+    assert_eq!(BindingSelector::parse("name:"), None);
+    assert_eq!(BindingSelector::parse("zz:yy"), None);
+    assert_eq!(BindingSelector::parse(" "), None);
+}
+
+#[test]
+fn selectors_match_their_own_device_only() {
+    let d = device(0x1532, 0x0244, "Razer Tartarus V2", Some("Razer Tartarus V2"));
+    assert!(BindingSelector::parse("1532:0244").unwrap().matches(&d));
+    assert!(BindingSelector::parse("name:tartarus").unwrap().matches(&d));
+    assert!(BindingSelector::parse("razer tartarus v2").unwrap().matches(&d));
+    assert!(!BindingSelector::parse("1532:0245").unwrap().matches(&d));
+    assert!(!BindingSelector::parse("Corsair Grid").unwrap().matches(&d));
+    let bare = device(0x1532, 0x0244, "Razer Tartarus V2", None);
+    assert!(!BindingSelector::parse("razer tartarus v2").unwrap().matches(&bare));
+}
+
+#[test]
+fn virtual_modifier_names_are_checked() {
+    let mut problems = Vec::new();
+    let mods = VirtualMods::from_raw(
+        HashMap::from([
+            ("f17".to_string(), "Shift".to_string()),
+            ("nosuchkey".to_string(), "M1".to_string()),
+            ("f18".to_string(), "M5".to_string()),
+            ("f19".to_string(), "m5".to_string()),
+        ]),
+        &mut problems,
+    );
+    assert_eq!(problems.len(), 2);
+    assert_eq!(mods.for_key(key_code("f18").unwrap()), mods.for_key(key_code("f19").unwrap()), "one name, two keys");
+    assert!(mods.for_key(key_code("f17").unwrap()).is_none());
+    assert!(mods.bit("M5").is_some());
+}
+
+#[test]
+fn gesture_triggers_parse_keys_modifiers_and_gestures() {
+    let mods = vmods();
+    let t = parse_gesture_trigger("M5+Super+f19:DoubleTap", &mods).unwrap();
+    assert_eq!((t.logo, t.alt, t.gesture, t.code), (true, false, Gesture::DoubleTap, key_code("f19").unwrap()));
+    assert_eq!(t.vmods, 1u64 << mods.bit("m5").unwrap());
+    assert_eq!(parse_gesture_trigger("f17:Tap", &mods).unwrap().gesture, Gesture::Tap);
+    assert_eq!(parse_gesture_trigger("f17:LongTap", &mods).unwrap().gesture, Gesture::LongTap);
+    assert!(parse_gesture_trigger("f17:Hold", &mods).is_err());
+    assert!(parse_gesture_trigger("f17:tap", &mods).is_err());
+    assert!(parse_gesture_trigger("Super:Tap", &mods).is_err());
+    assert!(parse_gesture_trigger("f17+f18:Tap", &mods).is_err_and(|e| e.contains("more than one key")));
+    assert!(parse_gesture_trigger("nosuch:Tap", &mods).is_err());
+}

@@ -30,6 +30,8 @@ mod device_profile;
 mod devices;
 mod evdev_keys;
 mod remap;
+mod gesture;
+mod input_bindings;
 mod edid;
 mod wallpaper;
 mod focus;

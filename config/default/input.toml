@@ -44,6 +44,64 @@ mouse_follows_focus = false
 # [remap.device."1532:0244"]
 # leftalt = "leftshift"
 
+# Per-device keybinds: a [keybinds.device."<selector>"] table binds keys from
+# one device only, using exactly the chord syntax and values of [keybinds]
+# below. Selectors: "vendor:product" (hex), "name:<substring>" (case-insensitive),
+# or a device profile's display name (see devices/). For one trigger the most
+# specific matching table wins (vendor:product, then name:, then profile name),
+# and any device table beats the global [keybinds]. Chords are matched on the
+# key after [remap], so these bind the key a client would see.
+#
+# [keybinds.device."1532:0244"]
+# "Alt+h" = "FocusWindowRight"
+#
+# A binding may also be a table carrying a description (for a later cheat sheet
+# and learn UI): { action = "StackNext", description = "next in stack" }; action
+# takes the same value forms as a bare binding (name, { Spawn = "cmd" }, list).
+#
+# Gestures (opt in, per key): a key becomes a gesture key by being bound with a
+# ":Gesture" suffix, or by being declared a virtual modifier. Gesture keys are
+# named by evdev key name, as in [remap] (f17, capslock, leftmeta), not by keysym.
+#   "F17:Tap"        released within long_tap_ms, nothing else pressed meanwhile
+#   "F17:LongTap"    released after long_tap_ms, nothing else pressed meanwhile
+#   "F17:DoubleTap"  two taps, the second pressed within double_tap_ms of the first
+# Hold is a virtual modifier: declare which keys act as which named modifier,
+#   [modifiers]
+#   "F17" = "M5"
+# and use the name like Super/Alt in any chord or gesture trigger, e.g.
+# "M5+Super+x" or "M5+F18:Tap". Any other input while the key is down (a key, a
+# click, a scroll, a drag) makes it a hold: that input sees M5 active, and the
+# key's own tap/long-tap/double-tap do not fire. Virtual modifiers combine with
+# each other and with real ones; like real modifiers they must match exactly
+# ("Alt+x" does not fire while M5 is held). A name is letters, digits and
+# underscores, and may not be Super/Alt/Ctrl/Shift or their aliases; several keys
+# may share one name. Modifier roles apply to every device; only bindings are
+# per device. Pointer bindings that use these modifiers come in a later batch.
+#
+# A key only waits for what it is bound to: a tap fires on release with no
+# delay unless the key also has a ":DoubleTap" binding, in which case it waits
+# out double_tap_ms (another input arriving first settles it as a tap at once).
+# Long tap is decided at release. Keys with no gesture binding and no modifier
+# role are never delayed or swallowed, and plain press bindings fire on press as
+# before. A gesture key is always consumed (never forwarded to clients), also
+# when no binding applies to what was done with it (say, a long press with only
+# ":Tap" bound): it is Rubix's key. Its plain "F17" binding is never consulted.
+# Thresholds, in milliseconds, with per-key overrides; picked up on the key's
+# next press. A config reload drops gestures in flight: held virtual modifiers
+# are released, a tap waiting on a double-tap window does not fire, and a key
+# still physically down stays consumed until released.
+#
+# [gestures]
+# long_tap_ms = 250
+# double_tap_ms = 200
+# [gestures.key."f17"]
+# long_tap_ms = 400
+#
+# [keybinds]
+# "F17:Tap" = { action = { Spawn = "rofi -show drun" }, description = "launcher" }
+# "F17:DoubleTap" = "ToggleMap"
+# "M5+Alt+h" = "MoveActiveColumnLeft"
+
 # Keybinds map a chord to a NavAction variant. The value is the *exact* Rust
 # variant name -- serde deserializes it straight into the enum, so there is no
 # translation table in code. Chord syntax: modifier tokens (Super/Alt/Ctrl/Shift,

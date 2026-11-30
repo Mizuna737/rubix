@@ -1,5 +1,5 @@
-# Batch 1 handoff (device registry, remap, profiles). Next: batch 2 (per-device bindings, gestures).
-batch = 1
+# Handoff through batch 2. Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures. Next: batch 3 (pointer bindings, drags).
+batch = 2
 branch = "feat/input-bindings"
 
 [files]
@@ -55,4 +55,57 @@ items = [
   "key matching happens on the remapped key; raw physical key is available as the pre-remap evdev code in remap_key",
   "HeldKeys is the pattern for per-key state that must survive config reload",
   "device selectors: reuse remap::DeviceSelector for [keybinds.device.\"...\"]; profile name matching is not wired to selectors yet",
+]
+
+# ---------------------------------------------------------------- batch 2
+[batch2.files]
+new = [
+  "src/gesture.rs            # GestureEngine: pure state machine; KeyId, KeyCfg, Fire, Gesture; tests in gesture_tests.rs",
+  "src/input_bindings.rs     # BindingSelector, DeviceFacts, VirtualMods, GestureBinding, parse_gesture_trigger, InputBindings (find_keybind, key_cfg, gesture_chain)",
+]
+changed = [
+  "src/config.rs        # Keybind +vmods/description, matches(mods, vmask, sym); RawBinding::Described; RawKeybinds{device, flatten global}; RawGestures; [modifiers]; resolve_bind_table; Config.bindings",
+  "src/config_loader.rs # schema: modifiers, gestures",
+  "src/input.rs         # gesture_filter in keyboard filter; pointer other-input pre-step; timer; KeyAction::Consumed; one info log per logical device",
+  "src/state.rs         # gestures, gesture_epoch, gesture_timer, pending_gesture_fires, pointer_buttons_down; reload resets gestures then swaps bindings",
+  "src/remap.rs         # DeviceSelector::matches now pub(crate)",
+  "config/default/input.toml # syntax docs (commented)",
+]
+
+[batch2.config]
+device_table = '[keybinds.device."1532:0244"] | "name:<substr>" | "<profile display name>"; same chord syntax/values as [keybinds]'
+precedence = "device tables (vid:pid, then name:, then profile, ties by selector text) beat global; per trigger"
+gesture_trigger = '"[mods+]<evdev key name>:Tap|LongTap|DoubleTap" (evdev names as in [remap], NOT keysyms); mods = Super/Alt/Ctrl/Shift or declared virtual names'
+virtual_modifiers = '[modifiers] "f17" = "M5" (global, all devices); used as "M5+Super+x" in chords and gesture triggers; exact match like real mods'
+timing = "[gestures] long_tap_ms=250 double_tap_ms=200; [gestures.key.\"f17\"] per-key overrides; read at key press"
+description = '{ action = <name | { Spawn = ".." } | [list]>, description = "..." }; Keybind.description / GestureBinding.description (unused until UI)'
+
+[batch2.engine]
+api = "other_input(now, except, out) / key_down / key_up -> bool consumed / tick / reset / forget_device / active_mask() -> u64 / next_deadline()"
+glue = "input.rs gesture_filter (keyboard filter, before chord match), gesture_other_input (pointer), rearm_gesture_timer (calloop, one timer at next_deadline), run_gesture_fires (drained after keyboard.input and on timer)"
+clock = "RubixState.gesture_epoch.elapsed() in ms"
+consumption = "gesture key (declared by any applicable gesture binding or [modifiers]) is always consumed press+release; release consumed iff its press was (survives reload); plain chord binding on that key is never consulted"
+timers = "only the double-tap deadline needs one; long tap is decided at release"
+reload = "gesture_reset(): holds released, waiting taps dropped (not fired), consumed set kept, timer cancelled; then bindings swapped"
+pointer_input = "button press, nonzero axis, motion while pointer_buttons_down>0 call gesture_other_input() in a pre-step before the event match in process_input_event"
+
+[batch2.known_gaps]
+items = [
+  "[modifiers] is global; per-device modifier roles not supported (bindings are per device)",
+  "plain 'F17' chord bound on a gesture key is silently ignored (no config warning)",
+  "gesture triggers use evdev names, chords use keysyms: two vocabularies in one table",
+  "tap needs release before long_tap_ms even with no LongTap bound (a long press does nothing)",
+  "per-device selector 'profile name' match is exact, case-insensitive, no colon allowed in names",
+  "device_added info line fires on the first node only; its name may be refined when a later node with a shorter name joins",
+  "touch/tablet input does not count as other input",
+  "winit backend: no logical device, so only global bindings/gestures",
+]
+
+[batch2.notes_for_batch_3]
+items = [
+  "InputBindings::find_keybind / key_cfg show the pattern: scopes from device_facts(registry, input_device.device), device first then global, exact real+virtual modifier match",
+  "active virtual mods: state.gestures.active_mask() (u64 bits; name -> bit via config.bindings.mods.bit(name)); pointer button/axis already trigger other_input BEFORE the arm runs, so the mask is current when the arm reads it",
+  "pointer arms get EventDevice via tag_button_device; axes are not tagged yet (axis arm has no node tag call)",
+  "a matched pointer binding must consume the event; gesture_other_input already counted it as hold input regardless of whether a binding matches",
+  "dispatch with dispatch_chain (fallback chains); do not dispatch inside smithay filter closures, queue like pending_gesture_fires",
 ]

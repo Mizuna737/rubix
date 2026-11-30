@@ -297,14 +297,14 @@
 
     #[test]
     fn chord_parses_modifiers_and_keysym() {
-        let kb = parse_chord("Alt+Return", vec![NavAction::MoveToNewColumnRight]).unwrap();
+        let kb = parse_chord("Alt+Return", vec![NavAction::MoveToNewColumnRight], &Default::default()).unwrap();
         assert!(kb.alt && !kb.logo && !kb.ctrl && !kb.shift);
         assert_eq!(kb.keysym, keysym_from_name("Return", KEYSYM_NO_FLAGS).raw());
     }
 
     #[test]
     fn unknown_key_drops_the_bind() {
-        assert!(parse_chord("Alt+Nonsense", vec![NavAction::MoveToNewColumnRight]).is_none());
+        assert!(parse_chord("Alt+Nonsense", vec![NavAction::MoveToNewColumnRight], &Default::default()).is_none());
     }
 
     #[test]
@@ -1198,7 +1198,7 @@
     #[test]
     fn a_dropped_bind_is_collected_as_a_diagnostic() {
         let _ = take_config_diagnostics();
-        assert!(parse_chord("Alt+nosuchkey", vec![NavAction::RotateColumnsLeft]).is_none());
+        assert!(parse_chord("Alt+nosuchkey", vec![NavAction::RotateColumnsLeft], &Default::default()).is_none());
         let problems = take_config_diagnostics();
         assert_eq!(problems.len(), 1, "the dropped bind must be reported");
         assert!(
@@ -1972,3 +1972,156 @@ fn stacked_style_overrides_only_what_it_names() {
     let focused = deco.style_for_stacked(None, None, true, false, None, true);
     assert_eq!(focused, deco.style_for(None, None, true, false));
 }
+
+// ---- per-device bindings and gestures ----
+
+    fn bindings_cfg(extra: &str) -> Config {
+        let text = format!("[layout]\nvisible_columns = 3\n{extra}");
+        Config::resolve(toml::from_str(&text).expect("parses"))
+    }
+
+    fn facts(vendor: u16, product: u16, name: &'static str, profile: Option<&'static str>) -> crate::input_bindings::DeviceFacts<'static> {
+        crate::input_bindings::DeviceFacts { ident: crate::remap::DeviceIdent { vendor, product, name }, profile }
+    }
+
+    fn action_of(cfg: &Config, device: Option<&crate::input_bindings::DeviceFacts>, mods: &ModifiersState, vmask: u64, key: &str) -> Option<NavAction> {
+        let sym = keysym_from_name(key, KEYSYM_NO_FLAGS).raw();
+        cfg.bindings.find_keybind(&cfg.keybinds, device, mods, vmask, sym).map(|kb| kb.action.clone())
+    }
+
+    #[test]
+    fn a_device_binding_beats_the_global_one_and_other_devices_see_global() {
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Alt+a" = "StackNext"
+            "Alt+b" = "StackPrev"
+            [keybinds.device."1532:0244"]
+            "Alt+a" = "FocusWindowLeft"
+        "#,
+        );
+        let alt = ModifiersState { alt: true, ..Default::default() };
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let other = facts(0x046d, 0xc52b, "Some Keyboard", None);
+        assert!(matches!(action_of(&cfg, Some(&tartarus), &alt, 0, "a"), Some(NavAction::FocusWindowLeft)));
+        assert!(matches!(action_of(&cfg, Some(&other), &alt, 0, "a"), Some(NavAction::StackNext)));
+        assert!(matches!(action_of(&cfg, None, &alt, 0, "a"), Some(NavAction::StackNext)));
+        assert!(matches!(action_of(&cfg, Some(&tartarus), &alt, 0, "b"), Some(NavAction::StackPrev)), "unshadowed global still applies");
+    }
+
+    #[test]
+    fn device_selectors_rank_id_then_name_then_profile() {
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            [keybinds.device."Razer Tartarus V2"]
+            "Alt+a" = "StackNext"
+            "Alt+b" = "StackNext"
+            "Alt+c" = "StackNext"
+            [keybinds.device."name:tartarus"]
+            "Alt+a" = "StackPrev"
+            "Alt+b" = "StackPrev"
+            [keybinds.device."1532:0244"]
+            "Alt+a" = "FocusWindowLeft"
+        "#,
+        );
+        let alt = ModifiersState { alt: true, ..Default::default() };
+        let d = facts(0x1532, 0x0244, "Razer Tartarus V2", Some("Razer Tartarus V2"));
+        assert!(matches!(action_of(&cfg, Some(&d), &alt, 0, "a"), Some(NavAction::FocusWindowLeft)));
+        assert!(matches!(action_of(&cfg, Some(&d), &alt, 0, "b"), Some(NavAction::StackPrev)));
+        assert!(matches!(action_of(&cfg, Some(&d), &alt, 0, "c"), Some(NavAction::StackNext)));
+    }
+
+    #[test]
+    fn virtual_modifiers_must_match_exactly_in_chords() {
+        let cfg = bindings_cfg(
+            r#"
+            [modifiers]
+            "f17" = "M5"
+            [keybinds]
+            "M5+Alt+x" = "StackNext"
+            "Alt+x" = "StackPrev"
+        "#,
+        );
+        let alt = ModifiersState { alt: true, ..Default::default() };
+        let m5 = 1u64 << cfg.bindings.mods.bit("M5").unwrap();
+        assert!(matches!(action_of(&cfg, None, &alt, m5, "x"), Some(NavAction::StackNext)));
+        assert!(matches!(action_of(&cfg, None, &alt, 0, "x"), Some(NavAction::StackPrev)));
+    }
+
+    #[test]
+    fn bindings_take_a_description_without_disturbing_the_other_forms() {
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Alt+a" = { action = "StackNext", description = "next in stack" }
+            "Alt+b" = { action = ["StackNext", "FocusWindowRight"], description = "chain" }
+            "Alt+c" = { action = { Spawn = "kitty" } }
+            "Alt+d" = { Spawn = "kitty" }
+            "Alt+e" = ["StackNext", "FocusWindowRight"]
+            "Alt+f" = "StackNext"
+        "#,
+        );
+        assert_eq!(cfg.keybinds.len(), 6);
+        let by = |k: &str| {
+            let sym = keysym_from_name(k, KEYSYM_NO_FLAGS).raw();
+            cfg.keybinds.iter().find(|kb| kb.keysym == sym).unwrap()
+        };
+        assert_eq!(by("a").description.as_deref(), Some("next in stack"));
+        assert_eq!((by("b").chain.len(), by("c").chain.len(), by("e").chain.len()), (2, 1, 2));
+        assert!(by("d").description.is_none() && by("f").description.is_none());
+    }
+
+    #[test]
+    fn gesture_bindings_resolve_with_device_precedence_and_per_key_timing() {
+        let cfg = bindings_cfg(
+            r#"
+            [gestures]
+            long_tap_ms = 300
+            [gestures.key."f19"]
+            double_tap_ms = 120
+            [modifiers]
+            "f17" = "M5"
+            [keybinds]
+            "f19:Tap" = "StackNext"
+            "f19:LongTap" = "StackPrev"
+            "M5+f19:Tap" = "FocusWindowLeft"
+            [keybinds.device."1532:0244"]
+            "f19:Tap" = "FocusWindowRight"
+            "f19:DoubleTap" = "Quit"
+        "#,
+        );
+        let none = ModifiersState::default();
+        let code = crate::evdev_keys::key_code("f19").unwrap();
+        let chain = |id: Option<u32>| id.and_then(|i| cfg.bindings.gesture_chain(i)).map(|c| c[0].clone());
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let on_device = cfg.bindings.key_cfg(Some(&tartarus), code, &none, 0).unwrap();
+        assert!(matches!(chain(on_device.tap), Some(NavAction::FocusWindowRight)));
+        assert!(matches!(chain(on_device.long_tap), Some(NavAction::StackPrev)), "falls through to global");
+        assert!(matches!(chain(on_device.double_tap), Some(NavAction::Quit)));
+        assert_eq!((on_device.long_tap_ms, on_device.double_tap_ms), (300, 120));
+        let elsewhere = cfg.bindings.key_cfg(None, code, &none, 0).unwrap();
+        assert!(matches!(chain(elsewhere.tap), Some(NavAction::StackNext)));
+        assert!(elsewhere.double_tap.is_none(), "another device's gesture does not apply");
+        let m5 = 1u64 << cfg.bindings.mods.bit("M5").unwrap();
+        let held = cfg.bindings.key_cfg(None, code, &none, m5).unwrap();
+        assert!(matches!(chain(held.tap), Some(NavAction::FocusWindowLeft)));
+        let f17 = cfg.bindings.key_cfg(None, crate::evdev_keys::key_code("f17").unwrap(), &none, 0).unwrap();
+        assert_eq!(f17.modifier, cfg.bindings.mods.bit("M5"));
+        assert!(cfg.bindings.key_cfg(None, crate::evdev_keys::key_code("a").unwrap(), &none, 0).is_none(), "plain keys are never gesture keys");
+    }
+
+    #[test]
+    fn a_bad_gesture_trigger_or_selector_drops_only_itself() {
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Alt+a" = "StackNext"
+            "f19:Hold" = "StackNext"
+            [keybinds.device."zz:yy"]
+            "Alt+b" = "StackNext"
+        "#,
+        );
+        assert_eq!(cfg.keybinds.len(), 1);
+        assert!(cfg.bindings.global_gestures.is_empty() && cfg.bindings.devices.is_empty());
+    }

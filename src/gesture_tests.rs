@@ -1,0 +1,228 @@
+use super::*;
+
+const A: KeyId = KeyId { device: 1, code: 100 };
+const B: KeyId = KeyId { device: 1, code: 101 };
+
+fn cfg() -> KeyCfg {
+    KeyCfg { modifier: None, tap: None, long_tap: None, double_tap: None, long_tap_ms: 250, double_tap_ms: 200 }
+}
+
+fn down(e: &mut GestureEngine, now: Ms, key: KeyId, c: KeyCfg) -> Vec<Fire> {
+    let mut out = Vec::new();
+    e.other_input(now, Some(key), &mut out);
+    e.key_down(now, key, c, &mut out);
+    out
+}
+
+fn up(e: &mut GestureEngine, now: Ms, key: KeyId) -> Vec<Fire> {
+    let mut out = Vec::new();
+    e.key_up(now, key, &mut out);
+    out
+}
+
+fn fire(key: KeyId, gesture: Gesture, binding: u32) -> Fire {
+    Fire { key, gesture, binding }
+}
+
+fn tick(e: &mut GestureEngine, now: Ms) -> Vec<Fire> {
+    let mut out = Vec::new();
+    e.tick(now, &mut out);
+    out
+}
+
+#[test]
+fn tap_fires_on_release_with_no_delay() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { tap: Some(1), long_tap: Some(2), ..cfg() };
+    assert!(down(&mut e, 0, A, c).is_empty());
+    assert_eq!(up(&mut e, 100, A), vec![fire(A, Gesture::Tap, 1)]);
+    assert_eq!(e.next_deadline(), None);
+}
+
+#[test]
+fn long_tap_fires_on_release_after_the_threshold() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { tap: Some(1), long_tap: Some(2), ..cfg() };
+    down(&mut e, 0, A, c);
+    assert_eq!(up(&mut e, 250, A), vec![fire(A, Gesture::LongTap, 2)]);
+}
+
+#[test]
+fn a_long_press_with_no_long_tap_binding_does_nothing() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { tap: Some(1), ..cfg() });
+    assert!(up(&mut e, 900, A).is_empty());
+}
+
+#[test]
+fn tap_waits_out_the_window_only_when_double_tap_is_bound() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { tap: Some(1), double_tap: Some(3), ..cfg() };
+    down(&mut e, 0, A, c);
+    assert!(up(&mut e, 50, A).is_empty());
+    assert_eq!(e.next_deadline(), Some(250));
+    assert!(tick(&mut e, 249).is_empty());
+    assert_eq!(tick(&mut e, 250), vec![fire(A, Gesture::Tap, 1)]);
+    assert_eq!(e.next_deadline(), None);
+}
+
+#[test]
+fn two_taps_inside_the_window_are_a_double_tap_and_no_tap() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { tap: Some(1), double_tap: Some(3), ..cfg() };
+    down(&mut e, 0, A, c);
+    up(&mut e, 50, A);
+    assert!(down(&mut e, 150, A, c).is_empty());
+    assert_eq!(up(&mut e, 200, A), vec![fire(A, Gesture::DoubleTap, 3)]);
+    assert!(tick(&mut e, 1000).is_empty());
+}
+
+#[test]
+fn second_tap_after_the_window_is_a_fresh_tap() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { tap: Some(1), double_tap: Some(3), ..cfg() };
+    down(&mut e, 0, A, c);
+    up(&mut e, 50, A);
+    let late = down(&mut e, 400, A, c);
+    assert_eq!(late, vec![fire(A, Gesture::Tap, 1)]);
+    assert!(up(&mut e, 450, A).is_empty());
+    assert_eq!(tick(&mut e, 650), vec![fire(A, Gesture::Tap, 1)]);
+}
+
+#[test]
+fn second_press_held_past_the_window_flushes_the_first_tap() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { tap: Some(1), long_tap: Some(2), double_tap: Some(3), ..cfg() };
+    down(&mut e, 0, A, c);
+    up(&mut e, 50, A);
+    down(&mut e, 100, A, c);
+    assert_eq!(e.next_deadline(), Some(250));
+    assert_eq!(tick(&mut e, 250), vec![fire(A, Gesture::Tap, 1)]);
+    assert_eq!(up(&mut e, 400, A), vec![fire(A, Gesture::LongTap, 2)]);
+}
+
+#[test]
+fn other_input_settles_a_waiting_tap_before_it_proceeds() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { tap: Some(1), double_tap: Some(3), ..cfg() };
+    down(&mut e, 0, A, c);
+    up(&mut e, 50, A);
+    assert_eq!(down(&mut e, 100, B, cfg()), vec![fire(A, Gesture::Tap, 1)]);
+    assert_eq!(e.next_deadline(), None);
+}
+
+#[test]
+fn other_input_makes_a_modifier_key_a_hold() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { modifier: Some(2), tap: Some(1), ..cfg() };
+    down(&mut e, 0, A, c);
+    assert_eq!(e.active_mask(), 0);
+    let mut out = Vec::new();
+    e.other_input(40, None, &mut out);
+    assert!(out.is_empty());
+    assert_eq!(e.active_mask(), 1 << 2);
+    assert!(up(&mut e, 80, A).is_empty(), "a hold is not also a tap");
+    assert_eq!(e.active_mask(), 0);
+}
+
+#[test]
+fn a_key_press_activates_the_hold_before_its_own_lookup() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { modifier: Some(0), ..cfg() });
+    let mut out = Vec::new();
+    e.other_input(10, Some(B), &mut out);
+    assert_eq!(e.active_mask(), 1);
+}
+
+#[test]
+fn holds_combine() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { modifier: Some(0), ..cfg() });
+    down(&mut e, 10, B, KeyCfg { modifier: Some(1), ..cfg() });
+    assert_eq!(e.active_mask(), 1);
+    let mut out = Vec::new();
+    e.other_input(20, None, &mut out);
+    assert_eq!(e.active_mask(), 0b11);
+    up(&mut e, 30, A);
+    assert_eq!(e.active_mask(), 0b10);
+}
+
+#[test]
+fn other_input_spends_a_key_without_a_modifier_role() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { tap: Some(1), ..cfg() });
+    let mut out = Vec::new();
+    e.other_input(10, None, &mut out);
+    assert!(up(&mut e, 20, A).is_empty());
+    assert_eq!(e.active_mask(), 0);
+}
+
+#[test]
+fn a_hold_flushes_the_first_tap_of_a_double_tap_attempt() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { modifier: Some(0), tap: Some(1), double_tap: Some(3), ..cfg() };
+    down(&mut e, 0, A, c);
+    up(&mut e, 50, A);
+    down(&mut e, 100, A, c);
+    let mut out = Vec::new();
+    e.other_input(120, None, &mut out);
+    assert_eq!(out, vec![fire(A, Gesture::Tap, 1)]);
+    assert_eq!(e.active_mask(), 1);
+}
+
+#[test]
+fn reset_mid_gesture_fires_nothing_and_releases_holds() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { modifier: Some(0), tap: Some(1), double_tap: Some(3), ..cfg() };
+    down(&mut e, 0, A, c);
+    up(&mut e, 50, A);
+    down(&mut e, 60, B, c);
+    let mut out = Vec::new();
+    e.other_input(70, None, &mut out);
+    assert_eq!(e.active_mask(), 1);
+    out.clear();
+    e.reset();
+    assert_eq!(e.active_mask(), 0);
+    assert_eq!(e.next_deadline(), None);
+    assert!(tick(&mut e, 10_000).is_empty());
+    assert!(out.is_empty());
+}
+
+#[test]
+fn a_key_held_across_reset_is_still_consumed_on_release_but_fires_nothing() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { tap: Some(1), ..cfg() });
+    e.reset();
+    let mut out = Vec::new();
+    assert!(e.key_up(50, A, &mut out));
+    assert!(out.is_empty());
+    assert!(e.is_idle());
+}
+
+#[test]
+fn releasing_an_unknown_key_is_not_consumed() {
+    let mut e = GestureEngine::default();
+    let mut out = Vec::new();
+    assert!(!e.key_up(0, A, &mut out));
+}
+
+#[test]
+fn another_keys_tap_settles_a_waiting_tap_first() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { tap: Some(1), double_tap: Some(3), ..cfg() };
+    down(&mut e, 0, A, c);
+    up(&mut e, 50, A);
+    down(&mut e, 100, B, KeyCfg { tap: Some(9), ..cfg() });
+    assert_eq!(up(&mut e, 120, B), vec![fire(B, Gesture::Tap, 9)]);
+}
+
+#[test]
+fn forgetting_a_device_drops_its_holds() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { modifier: Some(0), ..cfg() });
+    let mut out = Vec::new();
+    e.other_input(5, None, &mut out);
+    e.forget_device(1);
+    assert_eq!(e.active_mask(), 0);
+    assert!(e.is_idle());
+}

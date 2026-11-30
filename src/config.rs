@@ -160,7 +160,11 @@ pub struct Config {
     pub diagnostics: DiagnosticsConfig,
     pub outer_gap: u32,
     pub inner_gap: u32,
+    /// The global plain chords; per-device tables, virtual modifiers and gesture
+    /// bindings are in `bindings`.
     pub keybinds: Vec<Keybind>,
+    /// Per-device bindings, `[modifiers]` and gesture bindings; see `input_bindings.rs`.
+    pub bindings: crate::input_bindings::InputBindings,
     /// Key remaps applied before XKB; see `remap.rs`. Live/hot-reloadable.
     pub remap: crate::remap::RemapConfig,
     pub animation_duration: Duration,
@@ -950,12 +954,18 @@ pub struct OutputConfig {
 }
 
 /// A resolved chord: the exact modifier set and keysym to match, plus its action.
+#[derive(Clone, Debug)]
 pub struct Keybind {
     logo: bool,
     alt: bool,
     ctrl: bool,
     shift: bool,
+    /// Virtual modifiers that must be held, as a bit mask over `[modifiers]` names.
+    vmods: u64,
     keysym: u32,
+    /// For the cheat sheet and learn UI in a later batch.
+    #[allow(dead_code)]
+    pub description: Option<String>,
     /// The first action of the chain: what chord echo and the map-cycle checks see.
     pub action: NavAction,
     /// Every action in binding order (the first is `action`). Run in order,
@@ -965,8 +975,9 @@ pub struct Keybind {
 
 impl Keybind {
     /// True when the live modifier state and resolved keysym match this bind.
-    /// Modifiers must match *exactly*, so `Alt+h` is not fired by `Super+Alt+h`.
-    pub fn matches(&self, mods: &ModifiersState, sym: u32) -> bool {
+    /// Modifiers must match *exactly*, so `Alt+h` is not fired by `Super+Alt+h`,
+    /// and virtual modifiers likewise (`vmask` is the held set).
+    pub fn matches(&self, mods: &ModifiersState, vmask: u64, sym: u32) -> bool {
         use smithay::input::keyboard::keysyms::{KEY_ISO_Left_Tab, KEY_Tab};
         // Shift+Tab resolves to ISO_Left_Tab; a "Shift+Tab" chord is written with Tab.
         let sym = if self.keysym == KEY_Tab && self.shift && sym == KEY_ISO_Left_Tab { KEY_Tab } else { sym };
@@ -974,6 +985,7 @@ impl Keybind {
             && self.alt == mods.alt
             && self.ctrl == mods.ctrl
             && self.shift == mods.shift
+            && self.vmods == vmask
             && self.keysym == sym
     }
 }
@@ -988,15 +1000,73 @@ impl Keybind {
 enum RawBinding {
     One(NavAction),
     Chain(Vec<NavAction>),
+    /// Table form carrying a description: `{ action = <either form above>, description = "..." }`.
+    Described { action: RawActions, description: Option<String> },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawActions {
+    One(NavAction),
+    Chain(Vec<NavAction>),
 }
 
 impl RawBinding {
-    fn into_chain(self) -> Vec<NavAction> {
+    fn into_parts(self) -> (Vec<NavAction>, Option<String>) {
         match self {
-            RawBinding::One(action) => vec![action],
-            RawBinding::Chain(actions) => actions,
+            RawBinding::One(action) => (vec![action], None),
+            RawBinding::Chain(actions) => (actions, None),
+            RawBinding::Described { action: RawActions::One(action), description } => (vec![action], description),
+            RawBinding::Described { action: RawActions::Chain(actions), description } => (actions, description),
         }
     }
+}
+
+/// `[keybinds]`: global chords, plus `[keybinds.device."<selector>"]` tables.
+#[derive(Deserialize, Default)]
+struct RawKeybinds {
+    #[serde(default)]
+    device: HashMap<String, HashMap<String, RawBinding>>,
+    #[serde(flatten)]
+    global: HashMap<String, RawBinding>,
+}
+
+impl RawKeybinds {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.global.len()
+    }
+}
+
+/// `[gestures]`: global thresholds, with per-key overrides in `[gestures.key."<key>"]`.
+#[derive(Deserialize)]
+struct RawGestures {
+    #[serde(default = "default_long_tap_ms")]
+    long_tap_ms: u64,
+    #[serde(default = "default_double_tap_ms")]
+    double_tap_ms: u64,
+    #[serde(default)]
+    key: HashMap<String, RawGestureKey>,
+}
+
+impl Default for RawGestures {
+    fn default() -> Self {
+        RawGestures { long_tap_ms: default_long_tap_ms(), double_tap_ms: default_double_tap_ms(), key: HashMap::new() }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawGestureKey {
+    long_tap_ms: Option<u64>,
+    double_tap_ms: Option<u64>,
+}
+
+fn default_long_tap_ms() -> u64 {
+    crate::input_bindings::DEFAULT_LONG_TAP_MS
+}
+
+fn default_double_tap_ms() -> u64 {
+    crate::input_bindings::DEFAULT_DOUBLE_TAP_MS
 }
 
 // No serde renames anywhere: config keys mirror the Rust identifiers exactly
@@ -1025,9 +1095,14 @@ struct RawConfig {
     // value is clamped to [80, 300] in `Config::resolve`.
     #[serde(default = "default_sdr_white_nits")]
     sdr_white_nits: f32,
-    keybinds: HashMap<String, RawBinding>,
+    keybinds: RawKeybinds,
     #[serde(default)]
     remap: crate::remap::RawRemap,
+    // Virtual modifiers: key name -> modifier name; see `input_bindings.rs`.
+    #[serde(default)]
+    modifiers: HashMap<String, String>,
+    #[serde(default)]
+    gestures: RawGestures,
     // Optional: a config omitting `startup` parses fine (empty list = run nothing).
     #[serde(default)]
     startup: Vec<String>,
@@ -1754,15 +1829,23 @@ impl Config {
     }
 
     fn resolve(raw: RawConfig) -> Self {
-        let keybinds = raw
-            .keybinds
-            .into_iter()
-            .filter_map(|(chord, binding)| parse_chord(&chord, binding.into_chain()))
-            .collect();
+        let mut problems = Vec::new();
+        let vmods = crate::input_bindings::VirtualMods::from_raw(raw.modifiers, &mut problems);
+        let (keybinds, global_gestures) = resolve_bind_table(raw.keybinds.global, &vmods, &mut problems);
+        let mut device_scopes = Vec::new();
+        for (selector, table) in raw.keybinds.device {
+            let Some(parsed) = crate::input_bindings::BindingSelector::parse(&selector) else {
+                problems.push(format!("keybinds.device '{selector}' is not 'vendor:product' (hex), 'name:<text>' or a profile name; ignoring it"));
+                continue;
+            };
+            let (keybinds, gestures) = resolve_bind_table(table, &vmods, &mut problems);
+            device_scopes.push((selector, crate::input_bindings::DeviceScope { selector: parsed, keybinds, gestures }));
+        }
+        let timing = resolve_gesture_timing(raw.gestures, &mut problems);
+        let bindings = crate::input_bindings::InputBindings::new(device_scopes, global_gestures, vmods, timing, &mut problems);
 
-        let mut remap_problems = Vec::new();
-        let remap = crate::remap::RemapConfig::from_raw(raw.remap, &mut remap_problems);
-        for problem in remap_problems {
+        let remap = crate::remap::RemapConfig::from_raw(raw.remap, &mut problems);
+        for problem in problems {
             note_config_problem(problem);
         }
 
@@ -1792,6 +1875,7 @@ impl Config {
             outer_gap: raw.layout.outer_gap,
             inner_gap: raw.layout.inner_gap,
             keybinds,
+            bindings,
             remap,
             animation_duration: Duration::from_millis(raw.animation.duration_ms),
             startup: raw.startup,
@@ -1961,12 +2045,13 @@ fn parse_transform(transform: &str) -> Option<Transform> {
 /// Parse a chord like `"Alt+Return"` into a resolved [`Keybind`]. Modifier tokens
 /// are case-insensitive; the final token is an xkb keysym name. An unknown key
 /// name drops the bind (with a warning) rather than aborting startup.
-fn parse_chord(chord: &str, chain: Vec<NavAction>) -> Option<Keybind> {
+fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bindings::VirtualMods) -> Option<Keybind> {
     let Some(action) = chain.first().cloned() else {
         note_config_problem(format!("chord '{chord}' has an empty action list; ignoring bind"));
         return None;
     };
     let (mut logo, mut alt, mut ctrl, mut shift) = (false, false, false, false);
+    let mut vmods = 0u64;
     let mut keysym = None;
 
     for token in chord.split('+').map(str::trim) {
@@ -1976,6 +2061,10 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>) -> Option<Keybind> {
             "ctrl" | "control" => ctrl = true,
             "shift" => shift = true,
             _ => {
+                if let Some(bit) = vmod_names.bit(token) {
+                    vmods |= 1u64 << bit;
+                    continue;
+                }
                 let sym = keysym_from_name(token, KEYSYM_NO_FLAGS).raw();
                 if sym == 0 {
                     note_config_problem(format!("unknown key '{token}' in chord '{chord}'; ignoring bind"));
@@ -1991,10 +2080,81 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>) -> Option<Keybind> {
         alt,
         ctrl,
         shift,
+        vmods,
         keysym: keysym?,
+        description: None,
         action,
         chain,
     })
+}
+
+/// Resolve one table of `[keybinds]` entries: plain chords, and gesture
+/// triggers (`"F17:Tap"`) which carry a `:`. Bad entries are reported and dropped.
+fn resolve_bind_table(
+    raw: HashMap<String, RawBinding>,
+    vmods: &crate::input_bindings::VirtualMods,
+    problems: &mut Vec<String>,
+) -> (Vec<Keybind>, Vec<crate::input_bindings::GestureBinding>) {
+    let mut entries: Vec<_> = raw.into_iter().collect();
+    // Map order is arbitrary; first-match lookup must not depend on it.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let (mut keybinds, mut gestures) = (Vec::new(), Vec::new());
+    for (chord, binding) in entries {
+        let (chain, description) = binding.into_parts();
+        if chord.contains(':') {
+            let trigger = match crate::input_bindings::parse_gesture_trigger(&chord, vmods) {
+                Ok(t) => t,
+                Err(e) => {
+                    problems.push(format!("keybinds: {e}; ignoring bind"));
+                    continue;
+                }
+            };
+            if chain.is_empty() {
+                problems.push(format!("chord '{chord}' has an empty action list; ignoring bind"));
+                continue;
+            }
+            gestures.push(crate::input_bindings::GestureBinding {
+                logo: trigger.logo,
+                alt: trigger.alt,
+                ctrl: trigger.ctrl,
+                shift: trigger.shift,
+                vmods: trigger.vmods,
+                code: trigger.code,
+                gesture: trigger.gesture,
+                chain,
+                description,
+            });
+        } else if let Some(mut kb) = parse_chord(&chord, chain, vmods) {
+            kb.description = description;
+            keybinds.push(kb);
+        }
+    }
+    (keybinds, gestures)
+}
+
+fn resolve_gesture_timing(raw: RawGestures, problems: &mut Vec<String>) -> crate::input_bindings::GestureTiming {
+    use crate::input_bindings::{DEFAULT_DOUBLE_TAP_MS, DEFAULT_LONG_TAP_MS};
+    fn positive(value: u64, default: u64, what: String, problems: &mut Vec<String>) -> u64 {
+        if value == 0 {
+            problems.push(format!("gestures: {what} must be above 0; using {default}"));
+            default
+        } else {
+            value
+        }
+    }
+    let long = positive(raw.long_tap_ms, DEFAULT_LONG_TAP_MS, "long_tap_ms".into(), problems);
+    let double = positive(raw.double_tap_ms, DEFAULT_DOUBLE_TAP_MS, "double_tap_ms".into(), problems);
+    let mut per_key = HashMap::new();
+    for (name, over) in raw.key {
+        let Some(code) = crate::evdev_keys::key_code(&name) else {
+            problems.push(format!("gestures.key: unknown key '{name}'; ignoring it"));
+            continue;
+        };
+        let l = over.long_tap_ms.map(|v| positive(v, long, format!("key '{name}' long_tap_ms"), problems));
+        let d = over.double_tap_ms.map(|v| positive(v, double, format!("key '{name}' double_tap_ms"), problems));
+        per_key.insert(code, (l, d));
+    }
+    crate::input_bindings::GestureTiming::new(long, double, per_key)
 }
 
 

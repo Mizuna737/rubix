@@ -1,0 +1,232 @@
+//! Per-key gesture recognition: tap, long tap, double tap, and hold as a
+//! virtual modifier. Pure logic -- events and timestamps in, decisions out --
+//! so it runs without a compositor. `input.rs` feeds it and executes what it
+//! decides.
+//!
+//! The engine never sees bindings, only a [`KeyCfg`] snapshot taken when a key
+//! goes down: which gestures that key is bound to (as opaque ids handed back
+//! in [`Fire`]), whether it is a virtual modifier, and its thresholds. A key
+//! only waits for what it is bound to: a tap fires on release unless the key
+//! also has a double-tap binding, in which case it waits out the window.
+//!
+//! Time is milliseconds on any monotonic clock the caller picks. Every entry
+//! point first expires elapsed deadlines, so a late timer never reorders
+//! anything. Long tap needs no timer: it is decided at release.
+
+use std::collections::HashSet;
+
+pub type Ms = u64;
+
+/// A physical key: the logical device it came from (0 when unidentified) and
+/// its evdev code after remapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeyId {
+    pub device: u32,
+    pub code: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    Tap,
+    LongTap,
+    DoubleTap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyCfg {
+    /// Bit index of the virtual modifier this key acts as while held.
+    pub modifier: Option<u8>,
+    pub tap: Option<u32>,
+    pub long_tap: Option<u32>,
+    pub double_tap: Option<u32>,
+    pub long_tap_ms: Ms,
+    pub double_tap_ms: Ms,
+}
+
+/// A recognized gesture; `binding` is the id the key's [`KeyCfg`] carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fire {
+    pub key: KeyId,
+    pub gesture: Gesture,
+    pub binding: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Down, nothing else has happened yet.
+    Pending,
+    /// Other input arrived: the key is its virtual modifier until released.
+    Modifier,
+    /// Other input arrived and the key has no modifier role: it does nothing.
+    Spent,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    key: KeyId,
+    cfg: KeyCfg,
+    deadline: Ms,
+}
+
+#[derive(Debug)]
+struct Held {
+    key: KeyId,
+    down_at: Ms,
+    cfg: KeyCfg,
+    phase: Phase,
+    /// A tap of this same key still inside its double-tap window when this
+    /// press began. Resolved to a double tap, or flushed as a plain tap.
+    first_tap: Option<Pending>,
+}
+
+#[derive(Default)]
+pub struct GestureEngine {
+    held: Vec<Held>,
+    pending: Vec<Pending>,
+    /// Keys whose press the engine consumed, so their release is consumed too
+    /// whatever the config says by then. Survives `reset`.
+    consumed: HashSet<KeyId>,
+}
+
+fn fire_tap(p: &Pending, out: &mut Vec<Fire>) {
+    if let Some(binding) = p.cfg.tap {
+        out.push(Fire { key: p.key, gesture: Gesture::Tap, binding });
+    }
+}
+
+impl GestureEngine {
+    /// Nothing tracked at all: lets the caller skip the engine on plain typing.
+    pub fn is_idle(&self) -> bool {
+        self.held.is_empty() && self.pending.is_empty() && self.consumed.is_empty()
+    }
+
+    /// Bit mask of the virtual modifiers currently held.
+    pub fn active_mask(&self) -> u64 {
+        self.held
+            .iter()
+            .filter(|h| h.phase == Phase::Modifier)
+            .filter_map(|h| h.cfg.modifier)
+            .fold(0, |mask, bit| mask | 1u64 << bit)
+    }
+
+    /// The earliest moment `tick` has something to do.
+    pub fn next_deadline(&self) -> Option<Ms> {
+        self.pending
+            .iter()
+            .map(|p| p.deadline)
+            .chain(self.held.iter().filter_map(|h| h.first_tap.map(|p| p.deadline)))
+            .min()
+    }
+
+    pub fn tick(&mut self, now: Ms, out: &mut Vec<Fire>) {
+        self.expire(now, out);
+    }
+
+    fn expire(&mut self, now: Ms, out: &mut Vec<Fire>) {
+        let mut due: Vec<Pending> = Vec::new();
+        self.pending.retain(|p| {
+            if p.deadline <= now {
+                due.push(*p);
+                false
+            } else {
+                true
+            }
+        });
+        for h in &mut self.held {
+            if h.first_tap.is_some_and(|p| p.deadline <= now) {
+                due.extend(h.first_tap.take());
+            }
+        }
+        due.sort_by_key(|p| (p.deadline, p.key.device, p.key.code));
+        for p in &due {
+            fire_tap(p, out);
+        }
+    }
+
+    pub fn key_down(&mut self, now: Ms, key: KeyId, cfg: KeyCfg, out: &mut Vec<Fire>) {
+        self.expire(now, out);
+        self.consumed.insert(key);
+        if self.held.iter().any(|h| h.key == key) {
+            return;
+        }
+        let first_tap = self.pending.iter().position(|p| p.key == key).map(|i| self.pending.remove(i));
+        let cfg = first_tap.map_or(cfg, |p| p.cfg);
+        self.held.push(Held { key, down_at: now, cfg, phase: Phase::Pending, first_tap });
+    }
+
+    /// Input other than `except`'s own press arrived (another key, a click, a
+    /// scroll, a drag). Every undecided held key becomes a hold, and taps
+    /// waiting out a double-tap window are settled as plain taps first, so
+    /// their action lands before whatever the input does.
+    pub fn other_input(&mut self, now: Ms, except: Option<KeyId>, out: &mut Vec<Fire>) {
+        self.expire(now, out);
+        let mut flushed = Vec::new();
+        self.pending.retain(|p| {
+            if Some(p.key) == except {
+                true
+            } else {
+                flushed.push(*p);
+                false
+            }
+        });
+        for h in &mut self.held {
+            if Some(h.key) == except || h.phase != Phase::Pending {
+                continue;
+            }
+            flushed.extend(h.first_tap.take());
+            h.phase = if h.cfg.modifier.is_some() { Phase::Modifier } else { Phase::Spent };
+        }
+        flushed.sort_by_key(|p| (p.deadline, p.key.device, p.key.code));
+        for p in &flushed {
+            fire_tap(p, out);
+        }
+    }
+
+    /// Returns true when the release belongs to a press the engine consumed.
+    pub fn key_up(&mut self, now: Ms, key: KeyId, out: &mut Vec<Fire>) -> bool {
+        self.expire(now, out);
+        let consumed = self.consumed.remove(&key);
+        let Some(i) = self.held.iter().position(|h| h.key == key) else { return consumed };
+        let held = self.held.remove(i);
+        if held.phase != Phase::Pending {
+            return consumed;
+        }
+        let cfg = held.cfg;
+        if now.saturating_sub(held.down_at) >= cfg.long_tap_ms {
+            if let Some(first) = &held.first_tap {
+                fire_tap(first, out);
+            }
+            if let Some(binding) = cfg.long_tap {
+                out.push(Fire { key, gesture: Gesture::LongTap, binding });
+            }
+        } else if let Some(first) = held.first_tap {
+            if let Some(binding) = first.cfg.double_tap {
+                out.push(Fire { key, gesture: Gesture::DoubleTap, binding });
+            }
+        } else if cfg.double_tap.is_some() {
+            self.pending.push(Pending { key, cfg, deadline: now + cfg.double_tap_ms });
+        } else if let Some(binding) = cfg.tap {
+            out.push(Fire { key, gesture: Gesture::Tap, binding });
+        }
+        consumed
+    }
+
+    /// Drop all in-flight gesture state without firing anything: held virtual
+    /// modifiers let go, taps waiting on a window are forgotten. Used on config
+    /// reload, where the snapshots in flight describe bindings that are gone.
+    /// Keys already consumed stay consumed until released.
+    pub fn reset(&mut self) {
+        self.held.clear();
+        self.pending.clear();
+    }
+
+    pub fn forget_device(&mut self, device: u32) {
+        self.held.retain(|h| h.key.device != device);
+        self.pending.retain(|p| p.key.device != device);
+        self.consumed.retain(|k| k.device != device);
+    }
+}
+
+#[cfg(test)]
+#[path = "gesture_tests.rs"]
+mod tests;
