@@ -180,6 +180,25 @@ pub(crate) struct LineDraw {
     pub ghost: bool,
 }
 
+/// One stack switch in flight, with where its windows sit.
+#[derive(Clone, Debug)]
+pub(crate) struct StackAnimEntry {
+    pub(crate) anim: crate::stack_anim::StackAnim,
+    pub(crate) rect: Rect,
+}
+
+/// A window drawn mid stack switch this frame, built by `step_animations`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlipDraw {
+    pub(crate) id: u32,
+    pub(crate) rect: Rect,
+    pub(crate) theta: f32,
+    /// Hinge position as a fraction of half the window width from its centre.
+    pub(crate) pivot: f32,
+    pub(crate) perspective: f32,
+    pub(crate) dim: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tween {
     kind: TweenKind,
@@ -424,6 +443,14 @@ pub struct RubixState {
     // scaling window has to be unmapped and drawn by hand, the same way
     // rotation ghosts are.
     pub(crate) active_scales: Vec<(u32, Pos, f32)>,
+    // Stack switches in flight (at most one per stack) and the windows they
+    // draw this frame. The incoming top stays mapped in the Space so it keeps
+    // taking input; the renderer skips it there and draws it from `active_flips`.
+    pub(crate) stack_anims: Vec<StackAnimEntry>,
+    pub(crate) active_flips: Vec<FlipDraw>,
+    // Bumped every frame a switch is drawn, so the damage tracker sees the
+    // turning windows as changed.
+    pub(crate) flip_serial: usize,
 
     // Windows currently in fullscreen state (bypass normal tiling).
     pub(crate) fullscreen_windows: HashSet<u32>,
@@ -870,6 +897,9 @@ impl RubixState {
             bar_scroll: 0.0,
             active_ghosts: Vec::new(),
             active_scales: Vec::new(),
+            stack_anims: Vec::new(),
+            active_flips: Vec::new(),
+            flip_serial: 0,
             fullscreen_windows: HashSet::new(),
             fullscreen_outputs: HashMap::new(),
             fullscreen_stamp: 0,
@@ -1702,6 +1732,11 @@ impl RubixState {
         self.device_profiles = profiles;
         self.rematch_device_profiles();
         self.config.animation_duration = new.animation_duration;
+        if new.stack_animation.stack_switch == crate::config::StackSwitch::None {
+            self.stack_anims.clear();
+            self.active_flips.clear();
+        }
+        self.config.stack_animation = new.stack_animation;
         // Gaps are per-frame layout inputs, not structural like visible_columns --
         // safe to swap live. Swapping them is not enough to SEE them, though:
         // the geometry pass only runs when something asks for it, and a repaint
@@ -2073,7 +2108,7 @@ impl RubixState {
         self.active_ghosts.clear();
         self.active_scales.clear();
         let pulse_live = self.step_feedback_pulse(Instant::now());
-        let lines_live = self.step_line_tweens() | self.step_bar();
+        let lines_live = self.step_line_tweens() | self.step_bar() | self.step_stack_anims();
         if self.animations.is_empty() { return pulse_live || lines_live; }
         let duration_secs = self.config.animation_duration.as_secs_f32();
         let now = Instant::now();
@@ -2116,6 +2151,125 @@ impl RubixState {
             }
         }
         !self.animations.is_empty() || pulse_live || lines_live
+    }
+
+    /// Advance every stack switch and rebuild `active_flips`. True while any
+    /// is still turning. Runs on the same per-output frame clock as the other
+    /// tweens: while it returns true the backends keep rendering.
+    fn step_stack_anims(&mut self) -> bool {
+        self.active_flips.clear();
+        if self.stack_anims.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let cfg = self.config.stack_animation.clone();
+        self.flip_serial = self.flip_serial.wrapping_add(1);
+        self.stack_anims.retain(|e| !e.anim.finished(now));
+        for entry in &self.stack_anims {
+            let x = entry.anim.x_at(now, cfg.easing);
+            for face in entry.anim.faces(x) {
+                let id = match face.face {
+                    crate::stack_anim::Face::A => entry.anim.a,
+                    crate::stack_anim::Face::B => entry.anim.b,
+                };
+                self.active_flips.push(FlipDraw {
+                    id,
+                    rect: entry.rect,
+                    theta: face.theta,
+                    pivot: face.pivot,
+                    perspective: cfg.perspective,
+                    dim: cfg.dim,
+                });
+            }
+        }
+        !self.stack_anims.is_empty()
+    }
+
+    /// Whether `id` is one of the two windows of a running stack switch.
+    pub(crate) fn stack_anim_owns(&self, id: u32) -> bool {
+        self.stack_anims.iter().any(|e| e.anim.a == id || e.anim.b == id)
+    }
+
+    /// Start, retarget or drop stack-switch animations after `apply_layout`
+    /// rebuilt `stack_views`. `old` is the previous pass's views. A stack whose
+    /// switch is already running is retargeted rather than given a second
+    /// animation. Skipped (so the swap stays instant) when the switch is not a
+    /// plain top change: a maximize toggle, a moved rect, a layout transition,
+    /// a fullscreen member, or a window whose surface is gone.
+    fn plan_stack_switches(&mut self, old: &[crate::stack::StackView]) {
+        let cfg = self.config.stack_animation.clone();
+        if cfg.stack_switch == crate::config::StackSwitch::None {
+            self.stack_anims.clear();
+            return;
+        }
+        let now = Instant::now();
+        let views = &self.stack_views;
+        self.stack_anims
+            .retain(|e| views.iter().any(|v| v.order.contains(&e.anim.a) && v.order.contains(&e.anim.b)));
+        let animate_path = self.pending_transition.is_some();
+        for view in &self.stack_views {
+            if let Some(entry) = self.stack_anims.iter_mut().find(|e| view.order.contains(&e.anim.a)) {
+                entry.rect = view.rect;
+                if entry.anim.target() != view.top {
+                    entry.anim.retarget(view.top, now, cfg.easing, cfg.duration);
+                }
+                continue;
+            }
+            if animate_path || view.maximized || view.order.len() < 2 {
+                continue;
+            }
+            let Some(prev) = old.iter().find(|o| {
+                o.monitor == view.monitor
+                    && o.rect == view.rect
+                    && !o.maximized
+                    && o.top != view.top
+                    && view.order.contains(&o.top)
+            }) else {
+                continue;
+            };
+            let shown = |id: u32| {
+                self.windows.get(&id).is_some_and(|w| self.space.element_location(w).is_some())
+                    && !self.fullscreen_windows.contains(&id)
+            };
+            if !shown(prev.top) || !self.windows.contains_key(&view.top) || self.fullscreen_windows.contains(&view.top) {
+                continue;
+            }
+            let dir = crate::stack_anim::switch_direction(&view.order, prev.top, view.top);
+            self.stack_anims.push(StackAnimEntry {
+                anim: crate::stack_anim::StackAnim::new(cfg.stack_switch, prev.top, view.top, dir, now, cfg.duration),
+                rect: view.rect,
+            });
+        }
+    }
+
+    /// Give a hidden stack member the stack's rect so a buffer of the right
+    /// size is waiting when it is revealed. Same configure as the snap path, and
+    /// recorded in `last_configured` so the reveal does not resend it.
+    fn configure_hidden_member(&mut self, id: u32, rect: Rect) {
+        let Some(window) = self.windows.get(&id).cloned() else { return };
+        if self.last_configured.get(&id).is_some_and(|(last, fs)| *last == rect && !*fs) {
+            return;
+        }
+        match window.underlying_surface() {
+            WindowSurface::Wayland(toplevel) => {
+                toplevel.with_pending_state(|state| {
+                    state.size = Some((rect.width as i32, rect.height as i32).into());
+                    state.states.set(xdg_toplevel::State::TiledLeft);
+                    state.states.set(xdg_toplevel::State::TiledRight);
+                    state.states.set(xdg_toplevel::State::TiledTop);
+                    state.states.set(xdg_toplevel::State::TiledBottom);
+                    state.states.unset(xdg_toplevel::State::Fullscreen);
+                });
+                toplevel.send_pending_configure();
+            }
+            WindowSurface::X11(x11) => {
+                let _ = x11.configure(Some(Rectangle::new(
+                    (rect.x as i32, rect.y as i32).into(),
+                    (rect.width as i32, rect.height as i32).into(),
+                )));
+            }
+        }
+        self.last_configured.insert(id, (rect, false));
     }
 
     /// Tick due bar modules and advance their tweens. True while any runs.
@@ -2953,6 +3107,7 @@ impl RubixState {
         let maximized = self.maximized.window();
         let mut stack_views = Vec::new();
         let mut hidden_by_stack: HashSet<u32> = HashSet::new();
+        let mut hidden_rects: Vec<(u32, Rect)> = Vec::new();
         for (monitor_id, ids) in &groups {
             if !self.stacked.iter().any(|set| set.contains(&ids[0])) {
                 continue;
@@ -2978,6 +3133,7 @@ impl RubixState {
             }
             let top = crate::stack::stack_top(ids, self.focus_history.recent().map(|e| e.id)).unwrap_or(ids[0]);
             hidden_by_stack.extend(crate::stack::hidden_members(ids, top));
+            hidden_rects.extend(crate::stack::hidden_members(ids, top).map(|id| (id, rect)));
             stack_views.push(crate::stack::StackView {
                 monitor: *monitor_id,
                 rect,
@@ -2986,7 +3142,8 @@ impl RubixState {
                 maximized: is_maximized,
             });
         }
-        self.stack_views = stack_views;
+        let old_stack_views = std::mem::replace(&mut self.stack_views, stack_views);
+        self.plan_stack_switches(&old_stack_views);
 
         // Fullscreen windows are OUT of the grid (`set_window_fullscreen`), so
         // `compute_layout` never emits them and their rect comes from here --
@@ -3023,6 +3180,13 @@ impl RubixState {
         // the Space (no surface, backdrop, border or shadow is drawn, no pointer
         // hit, no frame callbacks) and iconifies X11 clients below.
         targets.retain(|(id, _)| !hidden_by_stack.contains(id));
+        // With a switch animation on, hidden members are kept at the stack's
+        // size so the one that comes up next has a buffer that already fits.
+        if self.config.stack_animation.stack_switch != crate::config::StackSwitch::None {
+            for (id, rect) in hidden_rects {
+                self.configure_hidden_member(id, rect);
+            }
+        }
 
         // Whatever `targets` holds now is exactly what the grid intends to show,
         // on both the snap and the animate path, so this is the one place that

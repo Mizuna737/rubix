@@ -68,6 +68,32 @@ interval_seconds = 300
 # section entirely is fine -- it defaults to 250.
 duration_ms = 250
 
+# Stack switch: how a stacked group changes its visible window (StackNext /
+# StackPrev, focus landing on another member). Hot-reloadable.
+#
+#   stack_switch      Flip  - the old window turns edge-on around its vertical
+#                             centre line, then the new one turns in from the
+#                             other side (default).
+#                     Swing - the old window swings open around one vertical
+#                             edge like a door, revealing the new one behind it.
+#                     None  - instant swap.
+# StackNext and StackPrev turn opposite ways; a focus-driven switch picks by
+# which member is later in the stack's order.
+#
+# While a window turns it is drawn without its border, and a translucent
+# window shows no blurred/refracted backdrop; both return when it lands.
+#
+# stack_switch = "Flip"
+# Full duration of one switch, in milliseconds.
+# stack_duration_ms = 320
+# Progress curve: Linear, EaseOut or EaseInOut.
+# stack_easing = "EaseInOut"
+# Camera distance as a multiple of the window's larger side (1.5 to 20). Lower
+# is more dramatic, higher flattens toward a plain squash.
+# stack_perspective = 2.5
+# How dark a window gets as it turns edge-on, 0.0 (none) to 1.0 (black).
+# stack_dim = 0.35
+
 # Window borders. Drawn OUTSIDE the client rect, over the surrounding gap, so a
 # window's tile keeps its full size -- the trade is that borders eat into
 # `inner_gap`/`outer_gap`. At `inner_gap = 0` adjacent borders overlap; at

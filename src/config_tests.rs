@@ -296,6 +296,29 @@
     }
 
     #[test]
+    fn stack_switch_defaults_to_flip_and_clamps_its_knobs() {
+        let cfg = Config::resolve(default_raw_config());
+        assert_eq!(cfg.stack_animation.stack_switch, StackSwitch::Flip);
+        let text = r#"
+            [layout]
+            visible_columns = 3
+
+            [animation]
+            stack_switch = "None"
+            stack_easing = "Linear"
+            stack_perspective = 0.1
+            stack_dim = 4.0
+
+            [keybinds]
+            "Alt+h" = "RotateColumnsLeft"
+        "#;
+        let raw: RawConfig = toml::from_str(text).expect("stack knobs parse");
+        let cfg = Config::resolve(raw).stack_animation;
+        assert_eq!((cfg.stack_switch, cfg.easing), (StackSwitch::None, Easing::Linear));
+        assert_eq!((cfg.perspective, cfg.dim), (1.5, 1.0));
+    }
+
+    #[test]
     fn chord_parses_modifiers_and_keysym() {
         let kb = parse_chord("Alt+Return", vec![NavAction::MoveToNewColumnRight], &Default::default()).unwrap();
         assert!(kb.alt && !kb.logo && !kb.ctrl && !kb.shift);
