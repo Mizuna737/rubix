@@ -135,12 +135,18 @@ enum Request {
     // evdev nodes); what `printf '{"type":"list_devices"}\n' | socat - ...`
     // answers with `Reply::Devices`. See src/devices.rs.
     ListDevices,
+    // Defined binding layers and their state; answers with `Reply::Layers`.
+    // The set currently on is also in every state snapshot (`active_layers`),
+    // which `subscribe` pushes whenever it changes. Toggle one with
+    //   {"type":"action","action":{"ToggleLayer":"game"}}   (or EnableLayer/DisableLayer)
+    ListLayers,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Reply {
     Devices { devices: Vec<crate::devices::DeviceView> },
+    Layers { layers: Vec<LayerView> },
     State(StateSnapshot),
     // Struct variant (not a newtype-wrapping-a-Vec): internally-tagged
     // enums (`#[serde(tag = "type")]`) can only merge the tag into a
@@ -205,6 +211,20 @@ struct StateSnapshot {
     /// Who stamped that clock last: `"input"` (keyboard/pointer) or `"ipc"`
     /// (a `notify_activity` request).
     activity_source: ActivitySource,
+    /// Names of the binding layers currently on, highest precedence first.
+    active_layers: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct LayerView {
+    pub(crate) name: String,
+    pub(crate) priority: i32,
+    pub(crate) passthrough: bool,
+    pub(crate) active: bool,
+    /// Whether the layer's `when` matches right now (always false with no `when`).
+    pub(crate) automatic: bool,
+    /// A manual choice overriding `automatic`, until the condition next changes.
+    pub(crate) manual: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -266,6 +286,7 @@ fn build_snapshot(state: &RubixState) -> StateSnapshot {
             fullscreen_active: !state.fullscreen_windows.is_empty(),
             activity_idle_ms: state.last_activity.elapsed().as_millis() as u64,
             activity_source: state.last_activity_source,
+            active_layers: state.active_layer_names(),
         };
     };
     let columns = monitor
@@ -298,6 +319,7 @@ fn build_snapshot(state: &RubixState) -> StateSnapshot {
         fullscreen_active: !state.fullscreen_windows.is_empty(),
         activity_idle_ms: state.last_activity.elapsed().as_millis() as u64,
         activity_source: state.last_activity_source,
+        active_layers: state.active_layer_names(),
     }
 }
 
@@ -366,6 +388,7 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
             Ok(Request::ListDevices) => Reply::Devices {
                 devices: data.devices.all().iter().map(crate::devices::DeviceView::from).collect(),
             },
+            Ok(Request::ListLayers) => Reply::Layers { layers: data.layer_views() },
             Ok(Request::SubscribeChords) => {
                 client.chords_subscribed.set(true);
                 Reply::Ok

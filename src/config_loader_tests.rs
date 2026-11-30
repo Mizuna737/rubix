@@ -293,6 +293,8 @@ fn the_schema_matches_the_raw_structs() {
         ("RawBarTray", BAR_TRAY_SCHEMA),
         ("RawBarMap", BAR_MAP_SCHEMA),
         ("RawBarCustom", BAR_CUSTOM_SCHEMA),
+        ("RawLayer", LAYER_SCHEMA),
+        ("RawWindowMatch", LAYER_WHEN_SCHEMA),
     ];
 
     let mut problems = Vec::new();

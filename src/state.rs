@@ -679,6 +679,10 @@ pub struct RubixState {
     pub(crate) pointer_drag: Option<crate::pointer_drag::PointerDrag>,
     /// Drops waiting to change the grid; see pointer_input.rs.
     pub(crate) pointer_drag_edits: Vec<crate::pointer_drag::DragEdit>,
+    /// Which binding layers are on; see `layers.rs` and `layer_runtime.rs`.
+    pub(crate) layer_state: crate::layers::LayerState,
+    /// Set when something layers depend on may have changed; drained by the run loop.
+    pub(crate) layers_dirty: bool,
     /// Fires when the next slideshow image is due. `None` when the wallpaper is
     /// a single file, so a static desktop arms no timer at all.
     pub(crate) wallpaper_timer: Option<smithay::reexports::calloop::RegistrationToken>,
@@ -853,6 +857,8 @@ impl RubixState {
             scroll_accumulators: Default::default(),
             pointer_drag: None,
             pointer_drag_edits: Vec::new(),
+            layer_state: Default::default(),
+            layers_dirty: true,
             foreign_toplevel: Default::default(),
             reserved_bounds: None,
             animations: HashMap::new(),
@@ -1682,6 +1688,10 @@ impl RubixState {
         // drop them (held virtual modifiers let go, nothing fires) before the swap.
         self.gesture_reset();
         self.config.bindings = new.bindings;
+        // The new bindings start with no layer active: bring them in line with
+        // the surviving manual/automatic state and re-evaluate the matchers.
+        self.layers_dirty = true;
+        self.layers_sync(true);
         // Held keys keep the target recorded at press time, so swapping the
         // table mid-press cannot strand a key.
         self.config.remap = new.remap;

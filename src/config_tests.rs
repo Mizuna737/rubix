@@ -2126,6 +2126,141 @@ fn stacked_style_overrides_only_what_it_names() {
         assert!(cfg.bindings.global_gestures.is_empty() && cfg.bindings.devices.is_empty());
     }
 
+    fn kb_action(cfg: &Config, facts: Option<&crate::input_bindings::DeviceFacts>, key: &str) -> Option<NavAction> {
+        let sym = keysym_from_name(key, KEYSYM_NO_FLAGS).raw();
+        let alt = ModifiersState { alt: true, ..Default::default() };
+        cfg.bindings.find_keybind(&cfg.keybinds, facts, &alt, 0, sym).map(|kb| kb.chain[0].clone())
+    }
+
+    fn activate(cfg: &mut Config, names: &[&str]) {
+        let idx = names.iter().map(|n| cfg.bindings.layers().iter().position(|l| l.name == *n).unwrap()).collect();
+        cfg.bindings.set_active_layers(idx);
+    }
+
+    #[test]
+    fn layers_parse_and_beat_the_defaults_only_while_active() {
+        let mut cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Alt+a" = "StackNext"
+            "Alt+b" = "StackPrev"
+            "Alt+z" = { ToggleLayer = "edit" }
+            "Alt+y" = [{ EnableLayer = "edit" }, { DisableLayer = "game" }]
+            [layer.game]
+            passthrough = true
+            when = [ { fullscreen = true, app_id = "steam" }, { title = "Doom" } ]
+            [layer.game.keybinds]
+            "Alt+a" = "Quit"
+            [layer.edit]
+            priority = 5
+            [layer.edit.keybinds]
+            "Alt+a" = "StackPrev"
+            "Alt+c" = "Quit"
+            [layer.edit.keybinds.device."1532:0244"]
+            "Alt+a" = "FocusWindowLeft"
+        "#,
+        );
+        let sorted: Vec<&str> = cfg.bindings.layers().iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(sorted, ["edit", "game"]);
+        let game = &cfg.bindings.layers()[1];
+        assert!(game.passthrough && game.when.len() == 2);
+        assert!(matches!(kb_action(&cfg, None, "a"), Some(NavAction::StackNext)), "no layer active: defaults");
+        assert!(matches!(kb_action(&cfg, None, "z"), Some(NavAction::ToggleLayer(n)) if n == "edit"));
+        assert!(matches!(kb_action(&cfg, None, "y"), Some(NavAction::EnableLayer(n)) if n == "edit"));
+
+        activate(&mut cfg, &["edit"]);
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        assert!(matches!(kb_action(&cfg, None, "a"), Some(NavAction::StackPrev)));
+        assert!(matches!(kb_action(&cfg, Some(&tartarus), "a"), Some(NavAction::FocusWindowLeft)), "a layer's device table beats its own table");
+        assert!(matches!(kb_action(&cfg, None, "b"), Some(NavAction::StackPrev)), "unbound in the layer: the defaults still apply");
+        assert!(matches!(kb_action(&cfg, None, "c"), Some(NavAction::Quit)));
+
+        activate(&mut cfg, &["game", "edit"]);
+        assert!(matches!(kb_action(&cfg, None, "a"), Some(NavAction::Quit)), "earlier in the active list wins");
+        assert!(kb_action(&cfg, None, "b").is_none(), "passthrough: unbound keys reach the client, not the defaults");
+        assert!(kb_action(&cfg, None, "c").is_none(), "layers below a passthrough layer are skipped too");
+
+        activate(&mut cfg, &["edit", "game"]);
+        assert!(matches!(kb_action(&cfg, None, "c"), Some(NavAction::Quit)), "a higher layer is consulted before the barrier");
+        assert!(kb_action(&cfg, None, "b").is_none());
+
+        activate(&mut cfg, &[]);
+        assert!(matches!(kb_action(&cfg, None, "a"), Some(NavAction::StackNext)));
+    }
+
+    #[test]
+    fn a_passthrough_layer_drops_gesture_roles_and_pointer_bindings_it_does_not_declare() {
+        let mut cfg = bindings_cfg(
+            r#"
+            [modifiers]
+            "f17" = "M5"
+            [keybinds]
+            "f19:Tap" = "StackNext"
+            "M5+ScrollUp" = "StackNext"
+            [layer.raw]
+            passthrough = true
+            [layer.raw.keybinds]
+            "f20:Tap" = "Quit"
+            [layer.plain]
+            [layer.plain.modifiers]
+            "f18" = "M6"
+        "#,
+        );
+        let code = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        let none = ModifiersState::default();
+        assert!(cfg.bindings.is_gesture_key(code("f17")) && cfg.bindings.has_pointer());
+        activate(&mut cfg, &["raw"]);
+        assert!(!cfg.bindings.is_gesture_key(code("f17")) && !cfg.bindings.is_gesture_key(code("f19")));
+        assert!(cfg.bindings.is_gesture_key(code("f20")), "the layer's own gesture key stays");
+        assert!(!cfg.bindings.has_pointer());
+        assert!(cfg.bindings.key_cfg(None, code("f17"), &none, 0).is_none());
+        assert!(cfg.bindings.key_cfg(None, code("f19"), &none, 0).is_none());
+        assert!(cfg.bindings.key_cfg(None, code("f20"), &none, 0).is_some_and(|c| c.tap.is_some()));
+        let tap = cfg.bindings.key_cfg(None, code("f20"), &none, 0).unwrap().tap.unwrap();
+        assert!(matches!(cfg.bindings.gesture_chain(tap), Some([NavAction::Quit])));
+
+        activate(&mut cfg, &["plain"]);
+        assert!(cfg.bindings.is_gesture_key(code("f17")) && cfg.bindings.is_gesture_key(code("f18")), "a non-passthrough layer adds roles");
+        assert_eq!(cfg.bindings.modifier_for(None, code("f18")), cfg.bindings.mods.bit("M6"));
+        assert!(cfg.bindings.has_pointer());
+    }
+
+    #[test]
+    fn layer_remaps_stack_over_the_global_one_even_under_passthrough() {
+        let mut cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            [remap.global]
+            "capslock" = "esc"
+            [layer.swap]
+            passthrough = true
+            [layer.swap.remap.global]
+            "a" = "b"
+        "#,
+        );
+        let code = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        assert!(!cfg.bindings.layer_remap_active());
+        activate(&mut cfg, &["swap"]);
+        assert!(cfg.bindings.layer_remap_active());
+        let resolve = |k: &str| cfg.bindings.resolve_remap(&cfg.remap, None, code(k));
+        assert_eq!(resolve("a"), code("b"));
+        assert_eq!(resolve("capslock"), code("esc"), "the base remap still applies");
+        assert_eq!(resolve("z"), code("z"));
+    }
+
+    #[test]
+    fn window_matchers_share_the_decoration_rule_semantics_and_add_fullscreen() {
+        use crate::config::{WindowFacts, WindowMatcher};
+        let facts = |app: Option<&'static str>, title: Option<&'static str>, locked, fullscreen| WindowFacts { app_id: app, title, effects_locked: locked, fullscreen };
+        let m = WindowMatcher { app_id: Some("STEAM".into()), fullscreen: Some(true), ..Default::default() };
+        assert!(m.matches(&facts(Some("steam_app_123"), None, false, true)), "substring, case-insensitive");
+        assert!(!m.matches(&facts(Some("steam_app_123"), None, false, false)));
+        assert!(!m.matches(&facts(None, None, false, true)), "a set app_id needs an app id");
+        assert!(WindowMatcher::default().matches(&facts(None, None, false, false)), "no fields: every window");
+        let locked = WindowMatcher { effects_locked: Some(true), ..Default::default() };
+        assert!(locked.matches(&facts(None, None, true, false)) && !locked.matches(&facts(None, None, false, false)));
+    }
+
     fn pointer_chain_of(cfg: &Config, device: Option<&crate::input_bindings::DeviceFacts>, mods: &ModifiersState, vmask: u64, trigger: crate::pointer_bindings::PointerTrigger) -> Option<NavAction> {
         cfg.bindings.find_pointer(device, trigger, mods, vmask).map(|b| b.chain[0].clone())
     }

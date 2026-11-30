@@ -109,14 +109,20 @@ impl RemapConfig {
     /// The evdev code a key from `device` should become. `device` is `None`
     /// for an event from an unidentified source (only the global table applies).
     pub fn resolve(&self, device: Option<&DeviceIdent>, code: u16) -> u16 {
+        self.lookup(device, code).unwrap_or(code)
+    }
+
+    /// `resolve`, but None when no table lists the key (so a layer can tell
+    /// "remapped to itself" from "not mentioned").
+    pub fn lookup(&self, device: Option<&DeviceIdent>, code: u16) -> Option<u16> {
         if let Some(device) = device {
             for (selector, table) in &self.devices {
                 if selector.matches(device) && let Some(to) = table.get(&code) {
-                    return *to;
+                    return Some(*to);
                 }
             }
         }
-        self.global.get(&code).copied().unwrap_or(code)
+        self.global.get(&code).copied()
     }
 }
 

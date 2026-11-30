@@ -8,7 +8,7 @@ use smithay::{
         keyboard::{
             keysyms::{
                 KEY_Hyper_R, KEY_ISO_Level3_Shift, KEY_ISO_Level5_Shift, KEY_Shift_L,
-                KEY_XF86Switch_VT_1, KEY_XF86Switch_VT_12,
+                KEY_Escape, KEY_XF86Switch_VT_1, KEY_XF86Switch_VT_12,
             },
             xkb::{self, Keysym},
             FilterResult, ModifiersState,
@@ -126,6 +126,12 @@ pub enum NavAction {
     // chord's modifiers commits. MapCycleBack steps the other way.
     MapCycle,
     MapCycleBack,
+    // Layer control, by the layer's name (`{ ToggleLayer = "game" }`). A manual
+    // choice overrides the layer's automatic condition until that condition
+    // next changes; see `layers.rs`. An unknown name is reported and ignored.
+    ToggleLayer(String),
+    EnableLayer(String),
+    DisableLayer(String),
 }
 
 /// Per-press adjustment for the IncreaseSdrWhite/DecreaseSdrWhite chords, in
@@ -369,12 +375,12 @@ impl RubixState {
             None => (None, None),
         };
         self.input_device = Some(crate::devices::EventDevice { node: node.clone(), device: device_id });
-        if self.config.remap.is_empty() && self.held_remaps.is_empty() {
+        if self.config.remap.is_empty() && self.held_remaps.is_empty() && !self.config.bindings.layer_remap_active() {
             return code;
         }
         let ident = ident.as_ref().map(|(vendor, product, name)| crate::remap::DeviceIdent { vendor: *vendor, product: *product, name });
-        let remap = &self.config.remap;
-        let target = self.held_remaps.translate(&node, evdev, pressed, |c| remap.resolve(ident.as_ref(), c));
+        let (remap, bindings) = (&self.config.remap, &self.config.bindings);
+        let target = self.held_remaps.translate(&node, evdev, pressed, |c| bindings.resolve_remap(remap, ident.as_ref(), c));
         smithay::input::keyboard::Keycode::new(target as u32 + 8)
     }
 
@@ -476,9 +482,15 @@ impl RubixState {
                             let vt = (sym - KEY_XF86Switch_VT_1 + 1) as i32;
                             return FilterResult::Intercept(KeyAction::SwitchVt(vt));
                         }
+                        let pressed = key_state == KeyState::Pressed;
+                        // A window drag owns the keyboard: only Escape (which cancels it)
+                        // reaches the drag grab; no binding runs half-way through a drag.
+                        // Releases still take the normal path so no key sticks.
+                        if pressed && state.pointer_drag_active() {
+                            return if sym == KEY_Escape { FilterResult::Forward } else { FilterResult::Intercept(KeyAction::Consumed) };
+                        }
                         // A gesture key (declared by a gesture binding or as a virtual
                         // modifier) belongs to the engine, press and release.
-                        let pressed = key_state == KeyState::Pressed;
                         let code = handle.raw_code().raw().saturating_sub(8) as u16;
                         if state.gesture_filter(code, pressed, mods) {
                             return FilterResult::Intercept(KeyAction::Consumed);
@@ -1052,6 +1064,16 @@ impl RubixState {
             self.map_cycle(matches!(action, NavAction::MapCycleBack));
             return;
         }
+        let layer_op = match &action {
+            NavAction::ToggleLayer(name) => Some((crate::layers::LayerOp::Toggle, name)),
+            NavAction::EnableLayer(name) => Some((crate::layers::LayerOp::Enable, name)),
+            NavAction::DisableLayer(name) => Some((crate::layers::LayerOp::Disable, name)),
+            _ => None,
+        };
+        if let Some((op, name)) = layer_op {
+            self.layer_manual(op, name);
+            return;
+        }
         // Captured before dispatch so the tail can tell whether this action
         // actually moved focus -- a Spawn or an SDR-white nudge must not warp
         // the pointer just because dispatch_nav ran.
@@ -1252,6 +1274,7 @@ impl RubixState {
             // Drag actions act through a drag trigger's grab, never as a plain dispatch.
             NavAction::SwapWindow | NavAction::MoveWindow => {}
             NavAction::ToggleMap | NavAction::MapCycle | NavAction::MapCycleBack => {}
+            NavAction::ToggleLayer(_) | NavAction::EnableLayer(_) | NavAction::DisableLayer(_) => {}
         }
         self.apply_layout();
         if refocus {

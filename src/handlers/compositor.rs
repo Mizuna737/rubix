@@ -41,6 +41,14 @@ impl CompositorHandler for RubixState {
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
 
+        // A title or app id change arrives with a commit of the window's surface;
+        // only worth a layer re-check when some layer matches on one of them.
+        if self.config.bindings.layers_watch_identity()
+            && self.seat.get_keyboard().and_then(|k| k.current_focus()).and_then(|t| t.surface()).as_ref() == Some(surface)
+        {
+            self.layers_dirty = true;
+        }
+
         // The DnD icon surface re-attaches its buffer like any other surface
         // as the drag progresses, each time reporting where the new buffer
         // sits relative to the old one (`buffer_delta`). Accumulate it into

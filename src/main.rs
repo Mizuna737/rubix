@@ -32,6 +32,8 @@ mod evdev_keys;
 mod remap;
 mod gesture;
 mod input_bindings;
+mod layers;
+mod layer_runtime;
 mod pointer_bindings;
 mod pointer_drag;
 mod pointer_input;
@@ -993,6 +995,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         data.space.refresh();
         data.popups.cleanup();
         let _ = data.display_handle.flush_clients();
+        // Before the snapshot below, so a layer change it causes is in it.
+        if data.layers_dirty || data.ipc_dirty {
+            data.layers_dirty = false;
+            data.layers_sync(false);
+        }
         if std::mem::take(&mut data.ipc_dirty) {
             if let Some(clients) = &ipc_clients {
                 crate::ipc::broadcast_snapshot(data, clients);

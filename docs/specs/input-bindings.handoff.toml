@@ -1,5 +1,5 @@
-# Handoff through batch 3. Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures, batch 3 = pointer bindings + drags. Next: batch 4 (automatic layers).
-batch = 3
+# Handoff through batch 4. Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures, batch 3 = pointer bindings + drags, batch 4 = layers. Next: batch 5 (port keyd + tartarus.toml).
+batch = 4
 branch = "feat/input-bindings"
 
 [files]
@@ -162,4 +162,55 @@ items = [
   "InputBindings::has_pointer / gesture_keys are precomputed in new(): recompute when layers toggle",
   "pointer_chain() in pointer_input.rs is the single pointer lookup; gesture_filter/key_cfg the keyboard one",
   "game mode = layer that makes is_gesture_key false and passes raw keys; the gesture filter pre-check (is_idle + is_gesture_key) is the hook",
+]
+
+# ---------------------------------------------------------------- batch 4
+[batch4.files]
+new = [
+  "src/layers.rs           # LayerState (auto/manual/since stamps), LayerInfo, LayerOp: pure; tests in layers_tests.rs",
+  "src/layer_runtime.rs    # RubixState glue: layers_sync(force), layers_apply, layer_manual, layer_views, active_layer_names",
+]
+changed = [
+  "src/input_bindings.rs  # Layer; BindingSelector::Any (a layer's own table); InputBindings.layers/active; find_in_scopes (layers -> device -> global, passthrough barrier); key_cfg/gesture_chain scope ids (layer ids >= 0x4000); recompute_derived (gesture_keys, has_pointer); resolve_remap",
+  "src/config.rs          # WindowMatcher/WindowFacts (shares matches_app_id_and_title with decoration rules, + fullscreen); RawLayer/RawWindowMatch; split_scopes/make_scope; resolve builds layers",
+  "src/remap.rs           # RemapConfig::lookup (Option) under resolve",
+  "src/input.rs           # NavAction +ToggleLayer/EnableLayer/DisableLayer(String); handled before the big match; remap_key uses resolve_remap; keyboard filter swallows non-Escape presses during a window drag",
+  "src/ipc.rs             # snapshot.active_layers; request list_layers -> reply layers",
+  "src/state.rs, main.rs, handlers/{mod,compositor}.rs # layer_state, layers_dirty; run loop syncs when layers_dirty||ipc_dirty (before the snapshot); focus_changed and focused-surface commit (only if a matcher uses app_id/title) set layers_dirty; reload swaps bindings then layers_sync(true)",
+  "src/config_loader.rs   # LAYER_SCHEMA, LAYER_WHEN_SCHEMA",
+  "config/default/input.toml # Layers docs + commented game layer",
+]
+
+[batch4.config]
+layer = "[layer.<name>] priority(i32, 0) passthrough(bool) when=[{app_id,title,effects_locked,fullscreen}] ; sub-tables [layer.<n>.keybinds(+.device.\"sel\")], [layer.<n>.modifiers(+.device)], [layer.<n>.remap(.global/.device)]"
+when = "any entry matches the focused window; fields in an entry all must match; no `when` = manual only; no focused window = no match"
+precedence = "priority desc, then most recently activated, then name. Per lookup: active layers in that order (inside a layer: device tables by selector rank, then its own table), then default device tables, then global. Hit wins."
+passthrough = "walk ends at the first passthrough layer: lower layers + defaults skipped for bindings, pointer bindings, gesture keys, modifier roles. Remaps are NOT blocked."
+manual = "Toggle/Enable/Disable set a manual override; cleared when the layer's automatic result next changes. Layers with no when keep manual state until toggled. Manual state survives reload for layers that still exist."
+side_effects = "any change of the active set calls gesture_reset (as reload), sets ipc_dirty, logs 'active layers: [...]'"
+
+[batch4.ids]
+gesture_binding_ids = "scope<<16|index; default device i -> i; global -> 0xFFFF; layer l scope s -> 0x4000 + l*64 + s (max 64 layers, 64 tables per layer)"
+
+[batch4.map_keymap]
+decision = "not made a layer: map/menu keys run in MenuKeyboardGrab (bar_map.rs map_key / bar_popup.rs menu_key), bypassing the binding filter; making it a layer means replacing that grab with filter-driven dispatch and re-deriving Ctrl+j/k edit chords and cycle-mod release. Risky, no user-visible gain."
+
+[batch4.known_gaps]
+items = [
+  "no bar indicator module (skipped); use IPC active_layers",
+  "no discrete layers-changed event, only the snapshot field (snapshot is pushed to subscribers on change)",
+  "no `output` or `floating` matcher (Rubix has no floating; output exists only on placement rules as a destination)",
+  "X11 title changes that arrive without a surface commit are noticed at the next focus/ipc_dirty/commit",
+  "matchers look at the keyboard-focused window only",
+  "a key pressed under one layer and released under another may deliver an orphan release to the client",
+  "layer change drops in-flight gestures even for automatic changes (focus switch while holding a virtual modifier releases it)",
+  "a bound key dropped during a window drag (non-Escape presses) is not queued or replayed",
+]
+
+[batch4.notes_for_batch_5]
+items = [
+  "keyd gameMode toggles -> [layer.game] with passthrough + when fullscreen, plus a manual ToggleLayer on the mouse's f13..f23 key",
+  "keyd layers/overloads map to [modifiers]/gestures; per-layer remap tables exist for remap-only layers",
+  "a layer's [modifiers] names join the global name space (from_scopes labels: layer.<n>.modifiers)",
+  "tartarus.toml bindings are global/device tables; check shadowed-chord warnings on load",
 ]

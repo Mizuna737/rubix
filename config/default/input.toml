@@ -145,6 +145,76 @@ mouse_follows_focus = false
 # "F17:DoubleTap" = "ToggleMap"
 # "M5+Alt+h" = "MoveActiveColumnLeft"
 
+# ---- Layers ----------------------------------------------------------------
+# A layer is a named set of bindings and remaps laid over the defaults. Its
+# tables have the same shapes as their top-level namesakes, so there is no second
+# syntax to learn:
+#
+#   [layer.<name>]                        priority = 0, passthrough = false, when = [ ... ]
+#   [layer.<name>.keybinds]               chords, "key:Tap" gestures, pointer triggers
+#   [layer.<name>.keybinds.device."<selector>"]
+#   [layer.<name>.modifiers]              virtual-modifier roles (and .device."<selector>")
+#   [layer.<name>.remap.global]           remaps (and .remap.device."<selector>")
+#
+# While a layer is on, its bindings are consulted before the defaults, for every
+# trigger kind: chords, gestures, pointer bindings and modifier roles. Inside one
+# layer a device table beats the layer's own table (same selector rules as
+# [keybinds.device]). Anything the layer does not bind falls through to the next
+# layer, then the defaults, unless the layer is `passthrough`.
+#
+# Several layers can be on at once. Precedence, highest first: `priority` (bigger
+# wins; default 0), then the layer switched on most recently, then name. Layer
+# remaps stack the same way and then the global [remap].
+#
+# passthrough = true: a key the layer does not bind goes straight to the client.
+# Lower layers and the default bindings, gestures and modifier roles are skipped
+# entirely (a pointer binding too), so nothing steals a key from, say, a game.
+# Only what the layer itself declares stays live: an escape hatch. Remaps are not
+# bindings and keep applying.
+#
+# Automatic activation: `when` lists window conditions, evaluated against the
+# focused window; the layer is on while ANY entry matches (an entry's fields must
+# ALL match). The fields are the ones [[decoration.rule]] uses: app_id and title
+# (case-insensitive substrings) and effects_locked, plus fullscreen = true|false.
+# An entry with no fields matches any focused window; a layer with no `when` is
+# manual only; with no focused window, no `when` matches. Re-evaluated when focus,
+# fullscreen or lock state changes, when the focused window's title or app id
+# changes (only if some layer matches on one), and on config reload.
+#
+# Manual control: the actions ToggleLayer, EnableLayer and DisableLayer take the
+# layer's name, e.g. "Super+F9" = { ToggleLayer = "game" } (also over IPC:
+# {"type":"action","action":{"ToggleLayer":"game"}}). A manual choice overrides the
+# layer's automatic result until that result next changes, then automatic takes
+# over again; a layer with no `when` simply stays as last set. Switching a layer
+# on or off drops gestures in flight, exactly like a config reload: held virtual
+# modifiers are released and nothing half-finished fires.
+#
+# IPC: `list_layers` answers with every layer's state, and each state snapshot
+# carries `active_layers` (highest precedence first), pushed to subscribers
+# whenever it changes.
+#
+# Game mode: while a fullscreen window has focus, hand the keyboard and mouse to
+# it untouched. Keys the layer binds still work, so keep an escape hatch; the
+# layer's own chords are the only thing Rubix still looks at. Pair a manual
+# toggle with it if a windowed game needs the same treatment.
+#
+# [layer.game]
+# passthrough = true
+# priority = 100
+# when = [ { fullscreen = true } ]
+# [layer.game.keybinds]
+# "Super+F9" = { action = { DisableLayer = "game" }, description = "leave game mode until focus changes" }
+# "Super+Escape" = "RemoveWindow"
+#
+# Manual-only layer that rebinds a few keys while on:
+#
+# [layer.edit]
+# [layer.edit.keybinds]
+# "Alt+h" = "MoveFocusedWindowLeft"
+# "Alt+l" = "MoveFocusedWindowRight"
+# [keybinds]
+# "Super+F8" = { ToggleLayer = "edit" }
+
 # Keybinds map a chord to a NavAction variant. The value is the *exact* Rust
 # variant name -- serde deserializes it straight into the enum, so there is no
 # translation table in code. Chord syntax: modifier tokens (Super/Alt/Ctrl/Shift,

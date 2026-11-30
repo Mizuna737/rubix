@@ -404,6 +404,20 @@ const ANIMATION_SCHEMA: &[(&str, Schema)] = &[("duration_ms", Schema::Leaf)];
 const INPUT_SCHEMA: &[(&str, Schema)] =
     &[("focus_follows_mouse", Schema::Leaf), ("mouse_follows_focus", Schema::Leaf)];
 const REMAP_SCHEMA: &[(&str, Schema)] = &[("global", Schema::FreeForm), ("device", Schema::FreeForm)];
+const LAYER_WHEN_SCHEMA: &[(&str, Schema)] = &[
+    ("app_id", Schema::Leaf),
+    ("title", Schema::Leaf),
+    ("effects_locked", Schema::Leaf),
+    ("fullscreen", Schema::Leaf),
+];
+const LAYER_SCHEMA: &[(&str, Schema)] = &[
+    ("priority", Schema::Leaf),
+    ("passthrough", Schema::Leaf),
+    ("when", Schema::ArrayOfTables(LAYER_WHEN_SCHEMA)),
+    ("keybinds", Schema::FreeForm),
+    ("modifiers", Schema::FreeForm),
+    ("remap", Schema::Table(REMAP_SCHEMA)),
+];
 const GESTURES_SCHEMA: &[(&str, Schema)] =
     &[("long_tap_ms", Schema::Leaf), ("double_tap_ms", Schema::Leaf), ("scroll_distance", Schema::Leaf), ("key", Schema::FreeForm)];
 const DIAGNOSTICS_SCHEMA: &[(&str, Schema)] = &[("config_errors", Schema::Leaf), ("watchdog_secs", Schema::Leaf)];
@@ -622,6 +636,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("remap", Schema::Table(REMAP_SCHEMA)),
     ("modifiers", Schema::FreeForm),
     ("gestures", Schema::Table(GESTURES_SCHEMA)),
+    ("layer", Schema::Keyed(LAYER_SCHEMA)),
     ("diagnostics", Schema::Table(DIAGNOSTICS_SCHEMA)),
     ("decoration", Schema::Table(DECORATION_SCHEMA)),
     ("sdr_white_nits", Schema::Leaf),

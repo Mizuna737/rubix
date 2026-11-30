@@ -34,6 +34,9 @@ pub enum BindingSelector {
     Device(DeviceSelector),
     /// A device profile's display name, case-insensitive and exact.
     Profile(String),
+    /// Every device, and events with no identified device. Only a layer's own
+    /// (non-device) table uses it; config text never parses to it.
+    Any,
 }
 
 impl BindingSelector {
@@ -46,11 +49,20 @@ impl BindingSelector {
         (!text.is_empty() && !text.contains(':')).then(|| BindingSelector::Profile(text.to_ascii_lowercase()))
     }
 
-    fn rank(&self) -> u8 {
+    pub(crate) fn rank(&self) -> u8 {
         match self {
             BindingSelector::Device(DeviceSelector::Id { .. }) => 0,
             BindingSelector::Device(DeviceSelector::Name(_)) => 1,
             BindingSelector::Profile(_) => 2,
+            BindingSelector::Any => 3,
+        }
+    }
+
+    /// `matches` for an event that may have no known device.
+    fn applies_to(&self, facts: Option<&DeviceFacts>) -> bool {
+        match self {
+            BindingSelector::Any => true,
+            _ => facts.is_some_and(|f| self.matches(f)),
         }
     }
 
@@ -58,6 +70,7 @@ impl BindingSelector {
         match self {
             BindingSelector::Device(selector) => selector.matches(&device.ident),
             BindingSelector::Profile(name) => device.profile.is_some_and(|p| p.eq_ignore_ascii_case(name)),
+            BindingSelector::Any => true,
         }
     }
 }
@@ -109,10 +122,11 @@ impl VirtualMods {
         VirtualMods::from_scopes(raw, &[], problems).0
     }
 
-    /// The global table plus per-device tables (in the given order). Names are
+    /// The global table plus further tables, each with the label problems name
+    /// it by (device tables, layer tables), in the given order. Names are
     /// shared by every table, so a name declared only for one device is still
-    /// usable in any trigger; the returned maps (key code -> bit) are the
-    /// device tables' roles, in input order.
+    /// usable in any trigger; the returned maps (key code -> bit) are those
+    /// tables' roles, in input order.
     pub fn from_scopes(
         global: HashMap<String, String>,
         devices: &[(String, HashMap<String, String>)],
@@ -121,7 +135,7 @@ impl VirtualMods {
         let global = parse_modifier_table(global, "modifiers", problems);
         let devices: Vec<Vec<(u16, String)>> = devices
             .iter()
-            .map(|(selector, raw)| parse_modifier_table(raw.clone(), &format!("modifiers.device.\"{selector}\""), problems))
+            .map(|(label, raw)| parse_modifier_table(raw.clone(), label, problems))
             .collect();
         let mut names: Vec<String> =
             global.iter().chain(devices.iter().flatten()).map(|(_, n)| n.clone()).collect();
@@ -244,6 +258,33 @@ pub struct GlobalTables {
     pub plain_keys: Vec<(String, u16)>,
 }
 
+/// A named set of bindings and remaps laid over the defaults; see `layers.rs`
+/// for activation and precedence.
+#[derive(Clone, Debug)]
+pub struct Layer {
+    pub name: String,
+    pub priority: i32,
+    /// Keys this layer does not bind go straight to the client: lower layers,
+    /// the default bindings, and their gesture and modifier roles are skipped.
+    pub passthrough: bool,
+    /// Automatic activation: any entry matching the focused window turns the
+    /// layer on. Empty means manual only.
+    pub when: Vec<crate::config::WindowMatcher>,
+    /// Device tables most specific first, then the layer's own table (`Any`).
+    pub scopes: Vec<DeviceScope>,
+    /// Remaps stack over the defaults even under `passthrough`: a remap is
+    /// part of the key, not a binding.
+    pub remap: crate::remap::RemapConfig,
+}
+
+const MAX_LAYERS: usize = 64;
+const MAX_SCOPES_PER_LAYER: usize = 64;
+const LAYER_SCOPE_BASE: u32 = 0x4000;
+
+fn layer_scope_id(layer: usize, scope: usize) -> u32 {
+    LAYER_SCOPE_BASE + (layer * MAX_SCOPES_PER_LAYER + scope) as u32
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GestureTiming {
     pub long_tap_ms: Ms,
@@ -284,6 +325,10 @@ pub struct InputBindings {
     pub global_pointer: Vec<PointerBinding>,
     pub mods: VirtualMods,
     pub timing: GestureTiming,
+    /// Defined layers, sorted by name; the index is a layer's identity.
+    layers: Vec<Layer>,
+    /// Indices into `layers`, highest precedence first.
+    active: Vec<usize>,
     gesture_keys: HashSet<u16>,
     has_pointer: bool,
 }
@@ -310,6 +355,7 @@ impl InputBindings {
         global: GlobalTables,
         mods: VirtualMods,
         timing: GestureTiming,
+        mut layers: Vec<Layer>,
         problems: &mut Vec<String>,
     ) -> InputBindings {
         devices.sort_by(|a, b| a.1.selector.rank().cmp(&b.1.selector.rank()).then_with(|| a.0.cmp(&b.0)));
@@ -332,13 +378,126 @@ impl InputBindings {
                 .collect();
             problems.extend(shadowed_chord_warnings(&format!("keybinds.device.\"{name}\""), &scope.plain_keys, &roles));
         }
-        let gesture_keys = global_roles
+        if layers.len() > MAX_LAYERS {
+            problems.push(format!("more than {MAX_LAYERS} layers; the rest are ignored"));
+            layers.truncate(MAX_LAYERS);
+        }
+        for layer in &mut layers {
+            if layer.scopes.len() > MAX_SCOPES_PER_LAYER {
+                problems.push(format!("layer '{}': more than {MAX_SCOPES_PER_LAYER} tables; the rest are ignored", layer.name));
+                layer.scopes.truncate(MAX_SCOPES_PER_LAYER);
+            }
+            let roles: HashSet<u16> = layer
+                .scopes
+                .iter()
+                .flat_map(|d| d.gestures.iter().map(|g| g.code).chain(d.modifiers.keys().copied()))
+                .collect();
+            for scope in &layer.scopes {
+                problems.extend(shadowed_chord_warnings(&format!("layer.{}.keybinds", layer.name), &scope.plain_keys, &roles));
+            }
+        }
+        let mut bindings = InputBindings {
+            devices,
+            global_gestures,
+            global_pointer,
+            mods,
+            timing,
+            layers,
+            active: Vec::new(),
+            gesture_keys: HashSet::new(),
+            has_pointer: false,
+        };
+        bindings.recompute_derived();
+        bindings
+    }
+
+    pub fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    /// Indices into `layers()` of the active layers, highest precedence first.
+    pub fn active_layers(&self) -> &[usize] {
+        &self.active
+    }
+
+    /// Replace the active layer set and refresh what is derived from it.
+    pub fn set_active_layers(&mut self, active: Vec<usize>) {
+        self.active = active.into_iter().filter(|&i| i < self.layers.len()).collect();
+        self.recompute_derived();
+    }
+
+    /// Whether any layer's matchers look at app id or title, so a commit may
+    /// change the answer.
+    pub fn layers_watch_identity(&self) -> bool {
+        self.layers.iter().any(|l| l.when.iter().any(|m| m.watches_identity()))
+    }
+
+    /// Layers in force for lookups: the active ones down to and including the
+    /// first passthrough layer, and whether that barrier cut off the defaults.
+    fn effective_layers(&self) -> (Vec<&Layer>, bool) {
+        let mut out = Vec::new();
+        for &i in &self.active {
+            let layer = &self.layers[i];
+            out.push(layer);
+            if layer.passthrough {
+                return (out, true);
+            }
+        }
+        (out, false)
+    }
+
+    /// `gesture_keys` and `has_pointer`, over the scopes currently in force.
+    fn recompute_derived(&mut self) {
+        let (layers, barrier) = self.effective_layers();
+        let mut keys: HashSet<u16> = HashSet::new();
+        let mut pointer = false;
+        let mut add = |d: &DeviceScope| {
+            keys.extend(d.gestures.iter().map(|g| g.code).chain(d.modifiers.keys().copied()));
+            pointer |= !d.pointer.is_empty();
+        };
+        layers.iter().flat_map(|l| l.scopes.iter()).for_each(&mut add);
+        if !barrier {
+            self.devices.iter().for_each(&mut add);
+            keys.extend(self.global_gestures.iter().map(|g| g.code).chain(self.mods.by_key.keys().copied()));
+            pointer |= !self.global_pointer.is_empty();
+        }
+        self.gesture_keys = keys;
+        self.has_pointer = pointer;
+    }
+
+    /// First hit walking the active layers (most specific table first inside
+    /// each), then the default device tables, then `global`. A passthrough
+    /// layer ends the walk: whatever it does not bind is nobody's.
+    fn find_in_scopes<'a, T>(
+        &'a self,
+        facts: Option<&DeviceFacts>,
+        pick: impl Fn(&'a DeviceScope) -> Option<T>,
+        global: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        for &i in &self.active {
+            let layer = &self.layers[i];
+            if let Some(hit) = layer.scopes.iter().filter(|s| s.selector.applies_to(facts)).find_map(&pick) {
+                return Some(hit);
+            }
+            if layer.passthrough {
+                return None;
+            }
+        }
+        self.devices.iter().filter(|s| s.selector.applies_to(facts)).find_map(pick).or_else(global)
+    }
+
+    /// The evdev code a key becomes: active layers' remaps first (highest
+    /// precedence first), then `base`.
+    pub fn resolve_remap(&self, base: &crate::remap::RemapConfig, device: Option<&DeviceIdent>, code: u16) -> u16 {
+        self.active
             .iter()
-            .copied()
-            .chain(devices.iter().flat_map(|d| d.gestures.iter().map(|g| g.code).chain(d.modifiers.keys().copied())))
-            .collect();
-        let has_pointer = !global_pointer.is_empty() || devices.iter().any(|d| !d.pointer.is_empty());
-        InputBindings { devices, global_gestures, global_pointer, mods, timing, gesture_keys, has_pointer }
+            .find_map(|&i| self.layers[i].remap.lookup(device, code))
+            .unwrap_or_else(|| base.resolve(device, code))
+    }
+
+    /// Whether any active layer remaps anything.
+    pub fn layer_remap_active(&self) -> bool {
+        self.active.iter().any(|&i| !self.layers[i].remap.is_empty())
     }
 
     /// Any pointer binding at all: lets the input path skip pointer matching.
@@ -351,14 +510,10 @@ impl InputBindings {
         self.gesture_keys.contains(&code)
     }
 
-    fn scopes_for<'a>(&'a self, facts: Option<&'a DeviceFacts<'a>>) -> impl Iterator<Item = &'a DeviceScope> + 'a {
-        self.devices.iter().filter(move |d| facts.is_some_and(|f| d.selector.matches(f)))
-    }
-
     /// The virtual modifier a key acts as on this device: a matching device
     /// table's role first, else the global one.
     pub fn modifier_for(&self, facts: Option<&DeviceFacts>, code: u16) -> Option<u8> {
-        self.scopes_for(facts).find_map(|scope| scope.modifiers.get(&code).copied()).or_else(|| self.mods.for_key(code))
+        self.find_in_scopes(facts, |scope| scope.modifiers.get(&code).copied(), || self.mods.for_key(code))
     }
 
     /// The pointer binding a trigger fires: the first device table that binds
@@ -370,9 +525,11 @@ impl InputBindings {
         mods: &ModifiersState,
         vmask: u64,
     ) -> Option<&'a PointerBinding> {
-        self.scopes_for(facts)
-            .find_map(|scope| scope.pointer.iter().find(|b| b.matches(trigger, mods, vmask)))
-            .or_else(|| self.global_pointer.iter().find(|b| b.matches(trigger, mods, vmask)))
+        self.find_in_scopes(
+            facts,
+            |scope| scope.pointer.iter().find(|b| b.matches(trigger, mods, vmask)),
+            || self.global_pointer.iter().find(|b| b.matches(trigger, mods, vmask)),
+        )
     }
 
     /// The plain chord an event triggers: the first device table that binds it,
@@ -385,9 +542,11 @@ impl InputBindings {
         vmask: u64,
         sym: u32,
     ) -> Option<&'a Keybind> {
-        self.scopes_for(facts)
-            .find_map(|scope| scope.keybinds.iter().find(|kb| kb.matches(mods, vmask, sym)))
-            .or_else(|| global.iter().find(|kb| kb.matches(mods, vmask, sym)))
+        self.find_in_scopes(
+            facts,
+            |scope| scope.keybinds.iter().find(|kb| kb.matches(mods, vmask, sym)),
+            || global.iter().find(|kb| kb.matches(mods, vmask, sym)),
+        )
     }
 
     /// The gesture setup for a key going down, or None when the key is not a
@@ -396,14 +555,24 @@ impl InputBindings {
         if !self.gesture_keys.contains(&code) {
             return None;
         }
-        let scopes: Vec<(u32, &[GestureBinding])> = self
-            .devices
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| facts.is_some_and(|f| d.selector.matches(f)))
-            .map(|(i, d)| (i as u32, d.gestures.as_slice()))
-            .chain(std::iter::once((GLOBAL_SCOPE, self.global_gestures.as_slice())))
-            .collect();
+        let mut scopes: Vec<(u32, &[GestureBinding])> = Vec::new();
+        let mut barrier = false;
+        for &li in &self.active {
+            let layer = &self.layers[li];
+            for (si, scope) in layer.scopes.iter().enumerate().filter(|(_, s)| s.selector.applies_to(facts)) {
+                scopes.push((layer_scope_id(li, si), scope.gestures.as_slice()));
+            }
+            if layer.passthrough {
+                barrier = true;
+                break;
+            }
+        }
+        if !barrier {
+            for (i, d) in self.devices.iter().enumerate().filter(|(_, d)| d.selector.applies_to(facts)) {
+                scopes.push((i as u32, d.gestures.as_slice()));
+            }
+            scopes.push((GLOBAL_SCOPE, self.global_gestures.as_slice()));
+        }
         let declared_here = scopes.iter().any(|(_, g)| g.iter().any(|b| b.code == code));
         let modifier = self.modifier_for(facts, code);
         if !declared_here && modifier.is_none() {
@@ -429,6 +598,10 @@ impl InputBindings {
     pub fn gesture_chain(&self, id: u32) -> Option<&[NavAction]> {
         let list = match id >> 16 {
             GLOBAL_SCOPE => &self.global_gestures,
+            scope if scope >= LAYER_SCOPE_BASE => {
+                let flat = (scope - LAYER_SCOPE_BASE) as usize;
+                &self.layers.get(flat / MAX_SCOPES_PER_LAYER)?.scopes.get(flat % MAX_SCOPES_PER_LAYER)?.gestures
+            }
             scope => &self.devices.get(scope as usize)?.gestures,
         };
         list.get((id & 0xFFFF) as usize).map(|b| b.chain.as_slice())

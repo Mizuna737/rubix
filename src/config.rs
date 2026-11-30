@@ -1047,6 +1047,36 @@ struct RawModifiers {
     global: HashMap<String, String>,
 }
 
+/// One `when` entry of a layer: the `[[decoration.rule]]` matchers plus `fullscreen`.
+#[derive(Deserialize, Default)]
+struct RawWindowMatch {
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    effects_locked: Option<bool>,
+    #[serde(default)]
+    fullscreen: Option<bool>,
+}
+
+/// `[layer.<name>]`: tables shaped like their top-level namesakes.
+#[derive(Deserialize, Default)]
+struct RawLayer {
+    #[serde(default)]
+    priority: i32,
+    #[serde(default)]
+    passthrough: bool,
+    #[serde(default)]
+    when: Vec<RawWindowMatch>,
+    #[serde(default)]
+    keybinds: RawKeybinds,
+    #[serde(default)]
+    modifiers: RawModifiers,
+    #[serde(default)]
+    remap: crate::remap::RawRemap,
+}
+
 /// `[gestures]`: global thresholds, with per-key overrides in `[gestures.key."<key>"]`.
 #[derive(Deserialize)]
 struct RawGestures {
@@ -1123,6 +1153,9 @@ struct RawConfig {
     modifiers: RawModifiers,
     #[serde(default)]
     gestures: RawGestures,
+    // Named binding layers; see `layers.rs` and `[layer.<name>]` in input.toml.
+    #[serde(default)]
+    layer: HashMap<String, RawLayer>,
     // Optional: a config omitting `startup` parses fine (empty list = run nothing).
     #[serde(default)]
     startup: Vec<String>,
@@ -1850,47 +1883,69 @@ impl Config {
 
     fn resolve(raw: RawConfig) -> Self {
         let mut problems = Vec::new();
-        // One table per distinct device selector text, whether it came from
-        // [keybinds.device] or [modifiers.device].
-        let mut device_binds: std::collections::BTreeMap<String, HashMap<String, RawBinding>> = Default::default();
-        for (selector, table) in raw.keybinds.device {
-            device_binds.insert(selector, table);
-        }
-        let mut device_mods: Vec<(String, HashMap<String, String>)> = raw.modifiers.device.into_iter().collect();
-        device_mods.sort_by(|a, b| a.0.cmp(&b.0));
-        for (selector, _) in &device_mods {
-            device_binds.entry(selector.clone()).or_default();
-        }
-        let selectors: Vec<String> = device_binds.keys().cloned().collect();
-        let device_mod_tables: Vec<(String, HashMap<String, String>)> = selectors
-            .iter()
-            .map(|s| (s.clone(), device_mods.iter().find(|(d, _)| d == s).map(|(_, t)| t.clone()).unwrap_or_default()))
+        let (global_kb, global_mods, devices_raw) = split_scopes(raw.keybinds, raw.modifiers);
+        let mut layers_raw: Vec<(String, RawLayer)> = raw.layer.into_iter().collect();
+        layers_raw.sort_by(|a, b| a.0.cmp(&b.0));
+        let layers_split: Vec<_> = layers_raw
+            .into_iter()
+            .map(|(name, l)| {
+                let (kb, mods, devices) = split_scopes(l.keybinds, l.modifiers);
+                (name, l.priority, l.passthrough, l.when, l.remap, kb, mods, devices)
+            })
             .collect();
-        let (vmods, device_roles) = crate::input_bindings::VirtualMods::from_scopes(raw.modifiers.global, &device_mod_tables, &mut problems);
-        let global = resolve_bind_table(raw.keybinds.global, &vmods, &mut problems);
+        // Every modifier table, labelled for problem reports: the default device
+        // tables, then each layer's own table and device tables. One name space.
+        let mut mod_tables: Vec<(String, HashMap<String, String>)> =
+            devices_raw.iter().map(|d| (format!("modifiers.device.\"{}\"", d.selector), d.mods.clone())).collect();
+        for (name, _, _, _, _, _, mods, devices) in &layers_split {
+            mod_tables.push((format!("layer.{name}.modifiers"), mods.clone()));
+            for d in devices {
+                mod_tables.push((format!("layer.{name}.modifiers.device.\"{}\"", d.selector), d.mods.clone()));
+            }
+        }
+        let (vmods, mut roles) = crate::input_bindings::VirtualMods::from_scopes(global_mods, &mod_tables, &mut problems);
+        let mut roles = roles.drain(..);
+        let global = resolve_bind_table(global_kb, &vmods, &mut problems);
         let keybinds = global.keybinds;
         let global_tables = crate::input_bindings::GlobalTables { gestures: global.gestures, pointer: global.pointer, plain_keys: global.plain_keys };
         let mut device_scopes = Vec::new();
-        for ((selector, table), roles) in device_binds.into_iter().zip(device_roles) {
-            let Some(parsed) = crate::input_bindings::BindingSelector::parse(&selector) else {
-                problems.push(format!("device table '{selector}' is not 'vendor:product' (hex), 'name:<text>' or a profile name; ignoring it"));
-                continue;
-            };
-            let t = resolve_bind_table(table, &vmods, &mut problems);
-            device_scopes.push((
-                selector,
-                crate::input_bindings::DeviceScope {
-                    selector: parsed,
-                    keybinds: t.keybinds,
-                    gestures: t.gestures,
-                    pointer: t.pointer,
-                    modifiers: roles,
-                    plain_keys: t.plain_keys,
-                },
-            ));
+        for d in devices_raw {
+            let role = roles.next().unwrap_or_default();
+            if let Some(scope) = make_scope(&d.selector, d.keybinds, role, &vmods, "device table", &mut problems) {
+                device_scopes.push((d.selector, scope));
+            }
+        }
+        let mut layers = Vec::new();
+        for (name, priority, passthrough, when, layer_remap, kb, _mods, devices) in layers_split {
+            let own_roles = roles.next().unwrap_or_default();
+            let mut scopes: Vec<(String, crate::input_bindings::DeviceScope)> = Vec::new();
+            for d in devices {
+                let role = roles.next().unwrap_or_default();
+                let what = format!("layer.{name} device table");
+                if let Some(scope) = make_scope(&d.selector, d.keybinds, role, &vmods, &what, &mut problems) {
+                    scopes.push((d.selector, scope));
+                }
+            }
+            scopes.sort_by(|a, b| a.1.selector.rank().cmp(&b.1.selector.rank()).then_with(|| a.0.cmp(&b.0)));
+            let mut scopes: Vec<_> = scopes.into_iter().map(|(_, s)| s).collect();
+            let own = resolve_bind_table(kb, &vmods, &mut problems);
+            scopes.push(crate::input_bindings::DeviceScope {
+                selector: crate::input_bindings::BindingSelector::Any,
+                keybinds: own.keybinds,
+                gestures: own.gestures,
+                pointer: own.pointer,
+                modifiers: own_roles,
+                plain_keys: own.plain_keys,
+            });
+            let when = when
+                .into_iter()
+                .map(|m| WindowMatcher { app_id: m.app_id, title: m.title, effects_locked: m.effects_locked, fullscreen: m.fullscreen })
+                .collect();
+            let remap = crate::remap::RemapConfig::from_raw(layer_remap, &mut problems);
+            layers.push(crate::input_bindings::Layer { name, priority, passthrough, when, scopes, remap });
         }
         let timing = resolve_gesture_timing(raw.gestures, &mut problems);
-        let bindings = crate::input_bindings::InputBindings::new(device_scopes, global_tables, vmods, timing, &mut problems);
+        let bindings = crate::input_bindings::InputBindings::new(device_scopes, global_tables, vmods, timing, layers, &mut problems);
 
         let remap = crate::remap::RemapConfig::from_raw(raw.remap, &mut problems);
         for problem in problems {
@@ -2133,6 +2188,54 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bin
         description: None,
         action,
         chain,
+    })
+}
+
+/// One device selector's raw tables, from `[keybinds.device]` and `[modifiers.device]`.
+struct RawScope {
+    selector: String,
+    keybinds: HashMap<String, RawBinding>,
+    mods: HashMap<String, String>,
+}
+
+/// Split a `[keybinds]` + `[modifiers]` pair into its global tables and one
+/// `RawScope` per distinct device selector text, sorted by selector.
+#[allow(clippy::type_complexity)]
+fn split_scopes(keybinds: RawKeybinds, modifiers: RawModifiers) -> (HashMap<String, RawBinding>, HashMap<String, String>, Vec<RawScope>) {
+    let mut by_selector: std::collections::BTreeMap<String, RawScope> = Default::default();
+    for (selector, keybinds) in keybinds.device {
+        by_selector.insert(selector.clone(), RawScope { selector, keybinds, mods: HashMap::new() });
+    }
+    for (selector, mods) in modifiers.device {
+        by_selector
+            .entry(selector.clone())
+            .or_insert_with(|| RawScope { selector, keybinds: HashMap::new(), mods: HashMap::new() })
+            .mods = mods;
+    }
+    (keybinds.global, modifiers.global, by_selector.into_values().collect())
+}
+
+/// Resolve one device table; a selector that parses to nothing is reported and dropped.
+fn make_scope(
+    selector: &str,
+    keybinds: HashMap<String, RawBinding>,
+    roles: HashMap<u16, u8>,
+    vmods: &crate::input_bindings::VirtualMods,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Option<crate::input_bindings::DeviceScope> {
+    let Some(parsed) = crate::input_bindings::BindingSelector::parse(selector) else {
+        problems.push(format!("{what} '{selector}' is not 'vendor:product' (hex), 'name:<text>' or a profile name; ignoring it"));
+        return None;
+    };
+    let t = resolve_bind_table(keybinds, vmods, problems);
+    Some(crate::input_bindings::DeviceScope {
+        selector: parsed,
+        keybinds: t.keybinds,
+        gestures: t.gestures,
+        pointer: t.pointer,
+        modifiers: roles,
+        plain_keys: t.plain_keys,
     })
 }
 
@@ -2483,6 +2586,39 @@ fn matches_app_id_and_title(
 ) -> bool {
     rule_app_id.as_ref().is_none_or(|n| contains_ignore_case(app_id, n))
         && rule_title.as_ref().is_none_or(|n| contains_ignore_case(title, n))
+}
+
+/// What a [`WindowMatcher`] looks at: one window's identity and state.
+pub struct WindowFacts<'a> {
+    pub app_id: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub effects_locked: bool,
+    pub fullscreen: bool,
+}
+
+/// A window condition with the same matchers as `[[decoration.rule]]`
+/// (`app_id` and `title` substrings via `matches_app_id_and_title`,
+/// `effects_locked`), plus `fullscreen`. All set fields must match; an unset
+/// field is no constraint, so an empty matcher matches every window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowMatcher {
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub effects_locked: Option<bool>,
+    pub fullscreen: Option<bool>,
+}
+
+impl WindowMatcher {
+    pub fn matches(&self, w: &WindowFacts) -> bool {
+        matches_app_id_and_title(&self.app_id, &self.title, w.app_id, w.title)
+            && self.effects_locked.is_none_or(|locked| locked == w.effects_locked)
+            && self.fullscreen.is_none_or(|full| full == w.fullscreen)
+    }
+
+    /// Whether a title or app id change can change the answer.
+    pub fn watches_identity(&self) -> bool {
+        self.app_id.is_some() || self.title.is_some()
+    }
 }
 
 impl BorderRule {
