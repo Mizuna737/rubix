@@ -44,6 +44,7 @@ mod rounding;
 mod foreign_toplevel;
 mod screencopy;
 mod stack;
+mod stack_anim;
 mod state;
 mod text;
 mod udev;

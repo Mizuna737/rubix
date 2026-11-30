@@ -47,7 +47,8 @@ use smithay::backend::renderer::gles::{
     GlesError, GlesRenderer, GlesTexProgram, Uniform, UniformName, UniformType,
 };
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
-use smithay::backend::renderer::{Renderer, RendererSuper};
+use smithay::backend::renderer::{Renderer, RendererSuper, Texture};
+use smithay::backend::renderer::element::surface::WaylandSurfaceTexture;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::{ImportAll, ImportMem};
 use smithay::backend::renderer::element::AsRenderElements;
@@ -84,6 +85,54 @@ uniform vec2 rubix_win_size;
 uniform vec2 rubix_elem_offset;
 uniform vec2 rubix_elem_size;
 
+// Stack-switch turn. The element is drawn over the window's projected bounds
+// (`rubix_flip_box`: screen offset from the window centre, then size, in px),
+// so `v_coords` is first turned back into a screen position, then the view ray
+// is intersected with the turned window plane to find which window pixel lands
+// there. cam = (theta, hinge x from the centre, camera distance, brightness).
+uniform float rubix_flip_on;
+uniform vec4 rubix_flip_cam;
+uniform vec4 rubix_flip_box;
+uniform vec2 rubix_flip_uv0;
+uniform vec2 rubix_flip_uvs;
+
+bool rubixFlipLocal(out vec2 p) {
+    vec2 t = (v_coords - rubix_flip_uv0) / rubix_flip_uvs;
+    vec2 s = rubix_flip_box.xy + t * rubix_flip_box.zw;
+    float th = rubix_flip_cam.x;
+    float pivot = rubix_flip_cam.y;
+    float d = rubix_flip_cam.z;
+    float sn = sin(th);
+    float cs = cos(th);
+    float den = d * cs - s.x * sn;
+    p = vec2(0.0);
+    if (abs(den) < 1e-6) {
+        return false;
+    }
+    float lambda = (d * cs - pivot * sn) / den;
+    if (lambda <= 0.0) {
+        return false;
+    }
+    float x = lambda * s.x;
+    float z = -d * (1.0 - lambda);
+    float u = (x - pivot) * cs + z * sn + pivot;
+    p = rubix_win_size * 0.5 + vec2(u, lambda * s.y);
+    return true;
+}
+
+vec4 rubixFlipSample() {
+    vec2 p;
+    if (!rubixFlipLocal(p)) {
+        return vec4(0.0);
+    }
+    vec2 q = p - rubix_elem_offset;
+    if (q.x < 0.0 || q.y < 0.0 || q.x >= rubix_elem_size.x || q.y >= rubix_elem_size.y) {
+        return vec4(0.0);
+    }
+    vec4 c = texture2D(tex, rubix_flip_uv0 + (q / rubix_elem_size) * rubix_flip_uvs);
+    return vec4(c.rgb * rubix_flip_cam.w, c.a);
+}
+
 float rubixCornerAlpha() {
     // The cap replaces the window mask outright: its shape is the screen minus
     // a hole, not a rounded rect. `v_coords` is texture space and a backdrop
@@ -96,6 +145,9 @@ float rubixCornerAlpha() {
         return 1.0;
     }
     vec2 p = v_coords * rubix_elem_size + rubix_elem_offset;
+    if (rubix_flip_on > 0.5 && !rubixFlipLocal(p)) {
+        return 0.0;
+    }
     vec2 h = rubix_win_size * 0.5;
     // Clamped for the same reason as the border ring: a radius larger than the
     // window's half-extent folds the distance field and breaks up the corners.
@@ -247,6 +299,9 @@ vec2 rubixCleavage(vec2 p) {
 }
 
 vec4 rubixSampleRefracted() {
+    if (rubix_flip_on > 0.5) {
+        return rubixFlipSample();
+    }
     if (rubix_refract_strength <= 0.0) {
         return texture2D(tex, v_coords);
     }
@@ -392,7 +447,7 @@ fn with_rubix_stages(source: &str) -> String {
     }
 }
 
-fn uniform_names() -> [UniformName<'static>; 13] {
+fn uniform_names() -> [UniformName<'static>; 18] {
     [
         UniformName::new("rubix_radius", UniformType::_1f),
         UniformName::new("rubix_win_size", UniformType::_2f),
@@ -413,6 +468,12 @@ fn uniform_names() -> [UniformName<'static>; 13] {
         UniformName::new("rubix_cap_hole", UniformType::_4f),
         UniformName::new("rubix_cap_radii", UniformType::_4f),
         UniformName::new("rubix_cap_origin", UniformType::_2f),
+        // Stack-switch turn; `rubix_flip_on` unset reads as 0, "not turning".
+        UniformName::new("rubix_flip_on", UniformType::_1f),
+        UniformName::new("rubix_flip_cam", UniformType::_4f),
+        UniformName::new("rubix_flip_box", UniformType::_4f),
+        UniformName::new("rubix_flip_uv0", UniformType::_2f),
+        UniformName::new("rubix_flip_uvs", UniformType::_2f),
     ]
 }
 
@@ -663,6 +724,34 @@ pub(crate) struct RoundedElement<E> {
     /// wrapper exists only to install a program (radius 0) -- see
     /// `opaque_regions`.
     masked: bool,
+    /// Set for a window mid stack-switch turn: the element is drawn over the
+    /// turned window's projected bounds instead of its own geometry.
+    flip: Option<FlipPlacement>,
+}
+
+/// Where a turning window's element is drawn, and the revision that tells the
+/// damage tracker it changed.
+#[derive(Clone, Copy)]
+struct FlipPlacement {
+    bounds: Rectangle<i32, Physical>,
+    serial: usize,
+}
+
+/// A window's turn for one frame, in output-local physical pixels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlipShape {
+    pub theta: f32,
+    /// Hinge x in pixels from the window centre.
+    pub pivot: f32,
+    /// Camera distance in pixels.
+    pub distance: f32,
+    pub brightness: f32,
+    /// Window centre on the output.
+    pub centre: (f32, f32),
+    /// Projected bounds of the turned window on the output.
+    pub bounds: Rectangle<i32, Physical>,
+    /// Frame revision, so a turn that did not move still repaints.
+    pub serial: usize,
 }
 
 impl<E: Element> RoundedElement<E> {
@@ -698,6 +787,7 @@ impl<E: Element> RoundedElement<E> {
             // backdrop shares this program, so an unset flag inherits the
             // cap's mask from whichever element drew last.
             Uniform::new("rubix_cap_on", 0.0_f32),
+            Uniform::new("rubix_flip_on", 0.0_f32),
         ];
         if RoundShaders::wants_sdr_white_nits(mode) {
             uniforms.push(Uniform::new("sdr_white_nits", sdr_white_nits));
@@ -707,7 +797,33 @@ impl<E: Element> RoundedElement<E> {
             program: shaders.program(mode).clone(),
             uniforms,
             masked: radius > 0.0,
+            flip: None,
         }
+    }
+
+    /// Draw this element as part of a turning window. `uv0`/`uvs` are where the
+    /// element's source crop starts and how far it spans in texture space.
+    pub(crate) fn with_flip(mut self, shape: FlipShape, uv0: (f32, f32), uvs: (f32, f32)) -> Self {
+        self.uniforms.retain(|u| u.name != "rubix_flip_on");
+        self.uniforms.push(Uniform::new("rubix_flip_on", 1.0_f32));
+        self.uniforms.push(Uniform::new(
+            "rubix_flip_cam",
+            (shape.theta, shape.pivot, shape.distance, shape.brightness),
+        ));
+        self.uniforms.push(Uniform::new(
+            "rubix_flip_box",
+            (
+                shape.bounds.loc.x as f32 - shape.centre.0,
+                shape.bounds.loc.y as f32 - shape.centre.1,
+                shape.bounds.size.w as f32,
+                shape.bounds.size.h as f32,
+            ),
+        ));
+        self.uniforms.push(Uniform::new("rubix_flip_uv0", uv0));
+        self.uniforms.push(Uniform::new("rubix_flip_uvs", uvs));
+        self.flip = Some(FlipPlacement { bounds: shape.bounds, serial: shape.serial });
+        self.masked = true;
+        self
     }
 
     /// Mask this element to the cap's shape instead of a window's rounded
@@ -753,10 +869,16 @@ impl<E: Element> Element for RoundedElement<E> {
         self.inner.id()
     }
     fn current_commit(&self) -> CommitCounter {
-        self.inner.current_commit()
+        match self.flip {
+            Some(flip) => CommitCounter::from(flip.serial),
+            None => self.inner.current_commit(),
+        }
     }
     fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
-        self.inner.location(scale)
+        match self.flip {
+            Some(flip) => flip.bounds.loc,
+            None => self.inner.location(scale),
+        }
     }
     fn src(&self) -> Rectangle<f64, BufferCoords> {
         self.inner.src()
@@ -765,10 +887,17 @@ impl<E: Element> Element for RoundedElement<E> {
         self.inner.transform()
     }
     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
-        self.inner.geometry(scale)
+        match self.flip {
+            Some(flip) => flip.bounds,
+            None => self.inner.geometry(scale),
+        }
     }
     fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
-        self.inner.damage_since(scale, commit)
+        match self.flip {
+            Some(flip) if commit == Some(CommitCounter::from(flip.serial)) => DamageSet::default(),
+            Some(flip) => DamageSet::from_slice(&[Rectangle::from_size(flip.bounds.size)]),
+            None => self.inner.damage_since(scale, commit),
+        }
     }
     fn alpha(&self) -> f32 {
         self.inner.alpha()
@@ -1122,7 +1251,7 @@ where
     let Some(region) = state.space.output_geometry(output) else {
         return (Vec::new(), Vec::new());
     };
-    if radius <= 0.0 && !has_borders && !per_window_program {
+    if radius <= 0.0 && !has_borders && !per_window_program && state.stack_anims.is_empty() {
         // No window can be translucent on this path (`has_borders` already
         // covers every opacity < 1.0 case), so there is nothing a backdrop
         // quad could ever be drawn for.
@@ -1170,6 +1299,12 @@ where
             .iter()
             .find_map(|(id, w)| (w == window).then_some(*id))
             .filter(|_| !crate::state::is_unmanaged(window));
+        // Both windows of a stack switch are drawn by `tween_elements` while
+        // it runs. The incoming top stays mapped so it keeps taking input, but
+        // must not also be drawn flat here.
+        if id.is_some_and(|id| state.stack_anim_owns(id)) {
+            continue;
+        }
         let fullscreen = id.is_some_and(|id| state.fullscreen_windows.contains(&id));
 
         // Region-local logical rect of the window's content, which is what the
@@ -1393,6 +1528,131 @@ fn decorate_window<R>(
     }
 }
 
+/// Draw one window mid stack-switch turn: every surface of it, projected onto
+/// the screen by the fragment shader (see `rubixFlipLocal`).
+///
+/// The window is outside the `Space` for the turn (or skipped there, for the
+/// incoming top, which stays mapped for input), so this is its only draw. Its
+/// border ring and any backdrop quad are left out: both are drawn flat by their
+/// own shaders and would stay behind while the window turned. Rounded corners
+/// stay, since the shader evaluates the corner mask in window space after the
+/// inverse map. The program chosen per surface is the usual one for `mode`, so
+/// SDR, tone-mapped and HDR-composite outputs decode colour exactly as for a
+/// still window.
+#[allow(clippy::too_many_arguments)]
+fn flip_window<R>(
+    state: &RubixState,
+    renderer: &mut R,
+    region: Rectangle<i32, Logical>,
+    scale: f64,
+    mode: SpaceMode,
+    round: Option<&RoundShaders>,
+    radius: f32,
+    window: &Window,
+    flip: &crate::state::FlipDraw,
+    elements: &mut Vec<RubixRenderElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem + GlesAccess,
+    R::TextureId: Send + Clone + Texture + 'static,
+    RubixRenderElement<R>: RenderElement<R>,
+{
+    let rect = Rectangle::<i32, Logical>::new(
+        (flip.rect.x as i32, flip.rect.y as i32).into(),
+        window.geometry().size,
+    );
+    if !region.overlaps(rect) {
+        return;
+    }
+    let geometry = window.geometry();
+    let render_location: Point<i32, Logical> = rect.loc - geometry.loc - region.loc;
+    let opacity = crate::decoration::style_for_window(state, flip.id, 0.0).opacity;
+    let surfaces = window.render_elements::<WaylandSurfaceRenderElement<R>>(
+        renderer,
+        render_location.to_physical_precise_round(scale),
+        Scale::from(scale),
+        opacity,
+    );
+    let Some(shaders) = round else {
+        // No shader, no turn: show the window flat while it is roughly facing us.
+        if flip.theta.abs() < std::f32::consts::FRAC_PI_4 {
+            elements.extend(surfaces.into_iter().map(RubixRenderElement::Surface));
+        }
+        return;
+    };
+    let phys_scale = Scale::from(scale);
+    let window_rect = Rectangle::<i32, Physical>::new(
+        (rect.loc - region.loc).to_physical_precise_round(scale),
+        rect.size.to_physical_precise_round(scale),
+    );
+    let Some(union) = surfaces.iter().map(|e| e.geometry(phys_scale)).reduce(|a, b| a.merge(b)) else {
+        return;
+    };
+    let centre = (
+        window_rect.loc.x as f32 + window_rect.size.w as f32 / 2.0,
+        window_rect.loc.y as f32 + window_rect.size.h as f32 / 2.0,
+    );
+    let extent = [window_rect.size.w, window_rect.size.h, union.size.w, union.size.h]
+        .into_iter()
+        .max()
+        .unwrap_or(1) as f32;
+    let distance = crate::stack_anim::camera_distance(flip.perspective, extent);
+    let pivot = flip.pivot * window_rect.size.w as f32 / 2.0;
+    let plane = [
+        union.loc.x as f32 - centre.0,
+        union.loc.y as f32 - centre.1,
+        (union.loc.x + union.size.w) as f32 - centre.0,
+        (union.loc.y + union.size.h) as f32 - centre.1,
+    ];
+    let Some(b) = crate::stack_anim::projected_bounds(plane, flip.theta, pivot, distance) else {
+        return;
+    };
+    let bounds = Rectangle::<i32, Physical>::from_extremities(
+        ((centre.0 + b[0]).floor() as i32 - 1, (centre.1 + b[1]).floor() as i32 - 1),
+        ((centre.0 + b[2]).ceil() as i32 + 1, (centre.1 + b[3]).ceil() as i32 + 1),
+    );
+    if bounds.is_empty() {
+        return;
+    }
+    let shape = FlipShape {
+        theta: flip.theta,
+        pivot,
+        distance,
+        brightness: crate::stack_anim::dim_factor(flip.theta, flip.dim),
+        centre,
+        bounds,
+        serial: state.flip_serial,
+    };
+    let window_kind = window
+        .wl_surface()
+        .map(|s| crate::color_management::surface_decode_kind(&s))
+        .unwrap_or(DecodeKind::Sdr);
+    let elem_mode = resolve_elem_mode(mode, window_kind);
+    for e in surfaces {
+        let WaylandSurfaceTexture::Texture(texture) = e.texture() else { continue };
+        let size = texture.size();
+        if size.w <= 0 || size.h <= 0 {
+            continue;
+        }
+        let src = e.src();
+        let (tw, th) = (size.w as f64, size.h as f64);
+        let uv0 = ((src.loc.x / tw) as f32, (src.loc.y / th) as f32);
+        let uvs = ((src.size.w / tw) as f32, (src.size.h / th) as f32);
+        elements.push(RubixRenderElement::Rounded(
+            RoundedElement::new(
+                e,
+                shaders,
+                elem_mode,
+                radius,
+                window_rect,
+                phys_scale,
+                state.sdr_white_nits,
+                Refraction::NONE,
+            )
+            .with_flip(shape, uv0, uvs),
+        ));
+    }
+}
+
 /// Decoration for every window mid-tween this frame: rotation-wrap ghosts
 /// (`state.active_ghosts`, `rescale: None`) and reveal-tween scaled windows
 /// (`state.active_scales`, `rescale: Some((window centre, factor))`). Both
@@ -1419,7 +1679,7 @@ pub(crate) fn tween_elements<R>(
 ) -> (Vec<RubixRenderElement<R>>, Vec<RubixRenderElement<R>>)
 where
     R: Renderer + ImportAll + ImportMem + GlesAccess,
-    R::TextureId: Send + Clone + 'static,
+    R::TextureId: Send + Clone + Texture + 'static,
     RubixRenderElement<R>: RenderElement<R>,
 {
     let radius = state.config.decoration.corner_radius as f32;
@@ -1427,7 +1687,7 @@ where
     let Some(region) = state.space.output_geometry(output) else {
         return (Vec::new(), Vec::new());
     };
-    let round = (radius > 0.0 || per_window_program)
+    let round = (radius > 0.0 || per_window_program || !state.active_flips.is_empty())
         .then(|| round_shaders(renderer.gles_renderer()))
         .flatten();
     let occlusion = crate::decoration::occlusion_map(state, output);
@@ -1523,6 +1783,11 @@ where
             &mut elements,
             &mut backdrops,
         );
+    }
+
+    for flip in &state.active_flips {
+        let Some(window) = state.windows.get(&flip.id) else { continue };
+        flip_window(state, renderer, region, scale, mode, round.as_ref(), radius, window, flip, &mut elements);
     }
 
     // Not pruned here: `space_elements` already does it once per frame, and

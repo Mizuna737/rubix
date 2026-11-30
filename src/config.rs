@@ -220,6 +220,43 @@ pub struct Config {
     pub indicators: IndicatorsConfig,
     /// The marks showing where you are in a stacked group. On by default.
     pub stack_indicator: StackIndicatorConfig,
+    /// The animation played when a stacked group's visible window changes.
+    pub stack_animation: StackAnimationConfig,
+}
+
+/// How the visible window of a stacked group changes.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum StackSwitch {
+    /// The old top turns edge-on around its vertical centre line, then the new
+    /// top turns in from the other side.
+    #[default]
+    Flip,
+    /// The old top swings open around one vertical edge like a door, with the
+    /// new top already in place behind it.
+    Swing,
+    /// Instant swap.
+    None,
+}
+
+/// Progress curve of the stack-switch animation.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Easing {
+    Linear,
+    EaseOut,
+    #[default]
+    EaseInOut,
+}
+
+/// Resolved stack-switch animation knobs (`[animation]`, `stack_*` keys).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StackAnimationConfig {
+    pub stack_switch: StackSwitch,
+    pub duration: Duration,
+    pub easing: Easing,
+    /// Camera distance as a multiple of the window's larger side.
+    pub perspective: f32,
+    /// How dark a window gets as it turns edge-on, 0.0-1.0.
+    pub dim: f32,
 }
 
 /// Which edge of a stacked group's rect its marks sit along.
@@ -1257,11 +1294,50 @@ struct RawLayout {
 struct RawAnimation {
     #[serde(default = "default_duration_ms")]
     duration_ms: u64,
+    #[serde(default)]
+    stack_switch: StackSwitch,
+    #[serde(default = "default_stack_duration_ms")]
+    stack_duration_ms: u64,
+    #[serde(default)]
+    stack_easing: Easing,
+    #[serde(default = "default_stack_perspective")]
+    stack_perspective: f32,
+    #[serde(default = "default_stack_dim")]
+    stack_dim: f32,
 }
 
 impl Default for RawAnimation {
     fn default() -> Self {
-        RawAnimation { duration_ms: default_duration_ms() }
+        RawAnimation {
+            duration_ms: default_duration_ms(),
+            stack_switch: StackSwitch::default(),
+            stack_duration_ms: default_stack_duration_ms(),
+            stack_easing: Easing::default(),
+            stack_perspective: default_stack_perspective(),
+            stack_dim: default_stack_dim(),
+        }
+    }
+}
+
+fn default_stack_duration_ms() -> u64 {
+    320
+}
+fn default_stack_perspective() -> f32 {
+    2.5
+}
+fn default_stack_dim() -> f32 {
+    0.35
+}
+
+fn resolve_stack_animation(raw: &RawAnimation) -> StackAnimationConfig {
+    let finite = |v: f32, default: f32| if v.is_finite() { v } else { default };
+    StackAnimationConfig {
+        stack_switch: raw.stack_switch,
+        duration: Duration::from_millis(raw.stack_duration_ms),
+        easing: raw.stack_easing,
+        // Below 1.5 the camera sits inside the window's own swing radius.
+        perspective: finite(raw.stack_perspective, default_stack_perspective()).clamp(1.5, 20.0),
+        dim: finite(raw.stack_dim, default_stack_dim()).clamp(0.0, 1.0),
     }
 }
 
@@ -1783,6 +1859,7 @@ impl Config {
             inner_gap: raw.layout.inner_gap,
             keybinds,
             animation_duration: Duration::from_millis(raw.animation.duration_ms),
+            stack_animation: resolve_stack_animation(&raw.animation),
             startup: raw.startup,
             outputs,
             window_rules: resolve_window_rules(raw.rule, raw.layout.visible_columns),
