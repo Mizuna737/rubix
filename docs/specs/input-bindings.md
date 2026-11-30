@@ -97,22 +97,24 @@ Every key and button event goes through four stages, in order:
    keyd from the system.
 6. Typing-grade tap/hold tuning.
 7. Learn and assign UI over the device profiles.
-8. Analog keys (see below).
+8. Analog axes from any device as a gesture source, plus IPC state events
+   for addons (see below).
 
-## Analog keys (Razer Tartarus Pro, verified 2026-11-30)
-- Probe: `tools/tartarusAnalogProbe.py CONTROL_HIDRAW REPORT_HIDRAW SECONDS`.
-- Control: interface 2 (90-byte Razer feature report, report id 0), txn
-  `0x1f`. Get mode = class `0x00` cmd `0x84`; set mode = class `0x00` cmd
-  `0x04`, args `03 00` (driver/analog) or `00 00` (normal, the default).
-- Reports: interface 1, input report id `0x06`, 24 bytes, ~1 kHz while a key
-  moves. Byte n = key T0n depth, n = 1..20, 0..255.
-- Driver mode stops the keypad's normal key events, so Rubix produces press
-  and release from depth itself (actuation point + hysteresis per key), and
-  must restore normal mode on exit and on crash where it can.
-- At least two keys report independently at once; three or more is untested.
-- Product: every analog detail lives in the device profile (interfaces,
-  commands, report id, byte-to-key map, restore), so other analog devices are
-  data, not code. Depth is a gesture source: several actuation points per key,
-  each with its own action and hysteresis (`"t07:Press@30"`), and later
-  continuous bindings driven by depth.
-- hidraw access: open to the user here; other systems need a udev rule.
+## Analog input and peripheral addons (decided 2026-11-30)
+- Rubix holds no vendor protocol code: no hidraw, no driver modes, no
+  lighting. Device-specific work lives in addons that present standard
+  Linux input devices, which keeps Rubix vendor-neutral.
+- Addons (separate repos, usable without Rubix):
+  - `~/Projects/tartarusControl`: Tartarus Pro analog mode and per-key RGB
+    (protocol verified 2026-11-30; probes live there).
+  - `~/Projects/scimitarControl`: speculative, Corsair mouse over HID.
+- An analog addon exposes depth as ABS axes on a uinput device (and may also
+  emit digital keys). Rubix reads axes through evdev directly, since
+  libinput ignores axis-only devices; the device profile maps each axis to a
+  key. Depth then works like any gesture source: several actuation points per
+  key, each with its own action and hysteresis (`"t07:Press@30"`), and later
+  continuous bindings. Any analog device with such an addon works.
+- Lighting belongs to addons. Rubix publishes state over IPC (active layer,
+  bindings per device, theme colors, binding-fired events); addons decide
+  what the lights show. Check OpenRGB's SDK as a general lighting route.
+- One owner per device: only the addon touches a device's raw HID.
