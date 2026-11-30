@@ -649,6 +649,16 @@ pub struct RubixState {
     /// Coalesces a burst of filesystem events into one reload. See
     /// `schedule_config_reload`.
     pub(crate) config_reload_timer: Option<smithay::reexports::calloop::RegistrationToken>,
+    /// Every input node libinput has announced, grouped into logical devices.
+    pub devices: crate::devices::DeviceRegistry,
+    /// Built-in plus user device profiles; re-read on config reload.
+    pub device_profiles: crate::device_profile::DeviceProfiles,
+    /// Remap bookkeeping for held keys, so releases undo what was pressed.
+    pub(crate) held_remaps: crate::remap::HeldKeys,
+    /// The device behind the key/button event currently being processed, for
+    /// the later pipeline stages (bindings, gestures). `None` for sources the
+    /// registry does not know (winit).
+    pub(crate) input_device: Option<crate::devices::EventDevice>,
     /// Fires when the next slideshow image is due. `None` when the wallpaper is
     /// a single file, so a static desktop arms no timer at all.
     pub(crate) wallpaper_timer: Option<smithay::reexports::calloop::RegistrationToken>,
@@ -804,6 +814,16 @@ impl RubixState {
             line_draw: Vec::new(),
             wallpaper_timer: None,
             config_reload_timer: None,
+            devices: Default::default(),
+            device_profiles: {
+                let (profiles, problems) = crate::device_profile::DeviceProfiles::load(crate::config::config_dir().as_deref());
+                for problem in problems {
+                    tracing::warn!("{problem}");
+                }
+                profiles
+            },
+            held_remaps: Default::default(),
+            input_device: None,
             foreign_toplevel: Default::default(),
             reserved_bounds: None,
             animations: HashMap::new(),
@@ -1629,6 +1649,13 @@ impl RubixState {
         }
         let count = new.keybinds.len();
         self.config.keybinds = new.keybinds;
+        // Held keys keep the target recorded at press time, so swapping the
+        // table mid-press cannot strand a key.
+        self.config.remap = new.remap;
+        let (profiles, profile_problems) = crate::device_profile::DeviceProfiles::load(crate::config::config_dir().as_deref());
+        problems.extend(profile_problems);
+        self.device_profiles = profiles;
+        self.rematch_device_profiles();
         self.config.animation_duration = new.animation_duration;
         // Gaps are per-frame layout inputs, not structural like visible_columns --
         // safe to swap live. Swapping them is not enough to SEE them, though:

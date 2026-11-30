@@ -565,8 +565,26 @@ pub fn init_udev(
         .insert_source(libinput_backend, move |event, _, data| {
             // Filter out the session-add/removed device events smithay surfaces;
             // Rubix's `process_input_event` handles the rest exactly as winit.
-            if let InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. } = &event {
-                return;
+            match &event {
+                InputEvent::DeviceAdded { device } => {
+                    use smithay::reexports::input::{AsRaw, DeviceCapability};
+                    data.device_added(crate::devices::NodeInfo {
+                        node: device.sysname().to_owned(),
+                        // libinput reports the ids as u32; USB ids always fit in 16 bits.
+                        vendor: device.id_vendor() as u16,
+                        product: device.id_product() as u16,
+                        name: device.name().into_owned(),
+                        group: device.device_group().as_raw() as usize as u64,
+                        keyboard: device.has_capability(DeviceCapability::Keyboard),
+                        pointer: device.has_capability(DeviceCapability::Pointer),
+                    });
+                    return;
+                }
+                InputEvent::DeviceRemoved { device } => {
+                    data.device_removed(device.sysname());
+                    return;
+                }
+                _ => {}
             }
             data.process_input_event(event);
             // A VT-switch chord sets `pending_vt` inside `process_input_event`

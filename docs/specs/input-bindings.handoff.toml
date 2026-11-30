@@ -1,0 +1,58 @@
+# Batch 1 handoff (device registry, remap, profiles). Next: batch 2 (per-device bindings, gestures).
+batch = 1
+branch = "feat/input-bindings"
+
+[files]
+new = [
+  "src/devices.rs            # DeviceRegistry, LogicalDevice, NodeInfo, EventDevice, DeviceView",
+  "src/remap.rs              # RemapConfig, DeviceSelector, HeldKeys, parse_usb_id",
+  "src/device_profile.rs     # DeviceProfile(s), ProfileKey, built-in + user loading",
+  "src/evdev_keys.rs         # generated name<->code table; key_code(), key_name()",
+  "src/*_tests.rs            # devices, remap, device_profile",
+  "config/default/devices/{razerTartarus,corsairSideGridMouse,keyboard}.toml",
+]
+changed = [
+  "src/input.rs   # device_added/device_removed/rematch_device_profiles/remap_key/tag_button_device; keyboard arm remaps keycode before keyboard.input",
+  "src/udev.rs    # libinput DeviceAdded/Removed now feed the registry instead of being dropped",
+  "src/state.rs   # fields devices, device_profiles, held_remaps, input_device; reload_config swaps remap + reloads profiles",
+  "src/config.rs, src/config_loader.rs  # [remap] raw+resolved, schema entry, loader skips <config>/devices/",
+  "src/ipc.rs     # request list_devices -> reply devices",
+  "config/default/input.toml  # commented [remap] docs",
+]
+
+[types]
+NodeInfo = "per libinput node: node(sysname), vendor, product, name, group(u64 libinput device-group ptr), keyboard, pointer"
+LogicalDevice = "id(u32, never reused), vendor, product, name(shortest node name), nodes, profile(display name), seen_keys"
+EventDevice = "RubixState.input_device: node + Option<logical id>, set for every key and button event before dispatch"
+RemapConfig = "global + ordered device tables; resolve(Option<&DeviceIdent>, evdev_code) -> evdev_code"
+
+[config]
+remap_global = '[remap.global]  key = "target"'
+remap_device = '[remap.device."1532:0244"] or [remap.device."name:tartarus"]  key = "target"'
+precedence = "id table > name table > global; device entry key->itself opts out; one step, not transitive"
+scope = "keyboard-node keys only (evdev code +8 = xkb keycode). Pointer buttons are tagged with the device but not remapped."
+
+[profile_format]
+location = "config/default/devices/*.toml (built in via include_str; list in device_profile.rs BUILTIN) and <config_dir>/devices/*.toml (user, wins)"
+fields = "ids=[\"vid:pid\" hex], name, kind=Keyboard|Keypad|Mouse|Other, optional name_contains; [[key]] key(evdev name) x y w=1 h=1 shape=Rect|Round|Wheel label"
+units = "key units from top-left"
+fallback = "no profile -> LogicalDevice.seen_keys (exposed through list_devices as seen_keys)"
+
+[known_gaps]
+items = [
+  "keyd grabs Max's devices; Rubix sees mostly the keyd virtual keyboard (expected)",
+  "scroll axes are not keys; not in profiles",
+  "remap does not touch pointer buttons (btn_*); remap targets may be btn_* names but are fed to XKB as keycodes",
+  "LEDs are not synced to remapped lock keys",
+  "tracing::info line is per node add (nodes=N grows), not strictly once per logical device",
+  "winit backend has no DeviceAdded: events resolve to no logical device, only [remap.global] applies",
+  "profile layouts for the keyboard, the mouse grid and Tartarus thumb cluster are guesses; see report",
+]
+
+[notes_for_batch_2]
+items = [
+  "read RubixState.input_device in the keyboard filter/button arm for per-device bindings",
+  "key matching happens on the remapped key; raw physical key is available as the pre-remap evdev code in remap_key",
+  "HeldKeys is the pattern for per-key state that must survive config reload",
+  "device selectors: reuse remap::DeviceSelector for [keybinds.device.\"...\"]; profile name matching is not wired to selectors yet",
+]

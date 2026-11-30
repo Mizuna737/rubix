@@ -28,6 +28,22 @@ focus_follows_mouse = false
 # visible area on any output (e.g. rotated off-screen under the cube).
 mouse_follows_focus = false
 
+# Key remaps: change which key a device's key is, before XKB, so clients and the
+# keybinds below see the remapped key (and a remapped modifier is a real one).
+# Names are evdev key names without the KEY_ prefix, case-insensitive: capslock,
+# leftalt, grave, f13. Resolution is one step, never chained. Per key, a
+# [remap.device."vendor:product"] table (hex ids) wins over a
+# [remap.device."name:<substring>"] table, which wins over [remap.global]; a
+# device entry mapping a key to itself opts that device out of a global remap.
+# Hot reloadable; a key held across a reload is still released as the key that
+# was pressed. Shipped empty.
+#
+# [remap.global]
+# capslock = "grave"
+#
+# [remap.device."1532:0244"]
+# leftalt = "leftshift"
+
 # Keybinds map a chord to a NavAction variant. The value is the *exact* Rust
 # variant name -- serde deserializes it straight into the enum, so there is no
 # translation table in code. Chord syntax: modifier tokens (Super/Alt/Ctrl/Shift,

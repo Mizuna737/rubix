@@ -1,0 +1,120 @@
+# Schematic of the Corsair wireless mouse with the 12-button side grid, seen
+# through its Slipstream receiver (1b1c:2b00). The grid sends the keyboard keys
+# 1..0, minus, equal, laid out 3 wide by 4 tall in that order (a guess: only
+# the key list is known for certain). Left/right/middle/side buttons and their
+# positions are also guesses. Scroll axes are not keys and are not drawn yet.
+ids = ["1b1c:2b00"]
+name = "Corsair Side-Grid Mouse"
+kind = "Mouse"
+
+[[key]]
+key = "1"
+x = 0
+y = 1
+label = "1"
+
+[[key]]
+key = "2"
+x = 1
+y = 1
+label = "2"
+
+[[key]]
+key = "3"
+x = 2
+y = 1
+label = "3"
+
+[[key]]
+key = "4"
+x = 0
+y = 2
+label = "4"
+
+[[key]]
+key = "5"
+x = 1
+y = 2
+label = "5"
+
+[[key]]
+key = "6"
+x = 2
+y = 2
+label = "6"
+
+[[key]]
+key = "7"
+x = 0
+y = 3
+label = "7"
+
+[[key]]
+key = "8"
+x = 1
+y = 3
+label = "8"
+
+[[key]]
+key = "9"
+x = 2
+y = 3
+label = "9"
+
+[[key]]
+key = "0"
+x = 0
+y = 4
+label = "0"
+
+[[key]]
+key = "minus"
+x = 1
+y = 4
+label = "-"
+
+[[key]]
+key = "equal"
+x = 2
+y = 4
+label = "="
+
+[[key]]
+key = "btn_left"
+x = 4
+y = 0
+w = 1.5
+h = 2
+label = "Left"
+
+[[key]]
+key = "btn_right"
+x = 5.5
+y = 0
+w = 1.5
+h = 2
+label = "Right"
+
+[[key]]
+key = "btn_middle"
+x = 5.1
+y = 0.4
+w = 0.8
+shape = "Wheel"
+label = "Wheel"
+
+[[key]]
+key = "btn_side"
+x = 4
+y = 2.5
+w = 1.5
+h = 0.8
+label = "Back"
+
+[[key]]
+key = "btn_extra"
+x = 4
+y = 3.5
+w = 1.5
+h = 0.8
+label = "Forward"

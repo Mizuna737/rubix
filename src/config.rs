@@ -161,6 +161,8 @@ pub struct Config {
     pub outer_gap: u32,
     pub inner_gap: u32,
     pub keybinds: Vec<Keybind>,
+    /// Key remaps applied before XKB; see `remap.rs`. Live/hot-reloadable.
+    pub remap: crate::remap::RemapConfig,
     pub animation_duration: Duration,
     /// Commands run once (via `sh -c`) after the compositor is up -- the Rubix
     /// equivalent of AwesomeWM's autorun. Fired from the XWayland-ready hook so
@@ -1024,6 +1026,8 @@ struct RawConfig {
     #[serde(default = "default_sdr_white_nits")]
     sdr_white_nits: f32,
     keybinds: HashMap<String, RawBinding>,
+    #[serde(default)]
+    remap: crate::remap::RawRemap,
     // Optional: a config omitting `startup` parses fine (empty list = run nothing).
     #[serde(default)]
     startup: Vec<String>,
@@ -1756,6 +1760,12 @@ impl Config {
             .filter_map(|(chord, binding)| parse_chord(&chord, binding.into_chain()))
             .collect();
 
+        let mut remap_problems = Vec::new();
+        let remap = crate::remap::RemapConfig::from_raw(raw.remap, &mut remap_problems);
+        for problem in remap_problems {
+            note_config_problem(problem);
+        }
+
         let outputs = raw
             .output
             .into_iter()
@@ -1782,6 +1792,7 @@ impl Config {
             outer_gap: raw.layout.outer_gap,
             inner_gap: raw.layout.inner_gap,
             keybinds,
+            remap,
             animation_duration: Duration::from_millis(raw.animation.duration_ms),
             startup: raw.startup,
             outputs,

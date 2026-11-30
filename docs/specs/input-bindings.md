@@ -1,0 +1,99 @@
+# Input: devices, remapping, gestures and bindings
+
+Status: direction agreed 2026-11-30 with Max. Branch `feat/input-bindings`.
+Rubix becomes the whole input layer, replacing keyd: device-aware remapping,
+tap/hold/double-tap gestures, pointer bindings and automatic layers. keyd or
+kanata users can keep theirs (see Coexistence).
+
+## Product
+
+### Devices
+- Rubix identifies every input device by vendor:product id (plus an optional
+  name match), not by evdev node. One physical device often exposes several
+  nodes (the Tartarus has three); they are one device to the user.
+- Hotplug works: a device that appears later picks up its config.
+- **Device profiles** ship as data, keyed by vendor:product: a display name,
+  and a schematic layout of the device (key positions, sizes, shapes, labels)
+  so bindings can be shown and edited on a picture of the device. This is
+  what makes it feel first party. Schematic drawings only: no vendor logos
+  or product art. Unknown devices fall back to a generic keyboard layout or a
+  plain list of the keys seen. Users can add their own profiles.
+- Ship profiles for Max's devices first (Razer Tartarus V2, the Corsair
+  side-grid mouse, his keyboard); more can follow.
+
+### Pipeline
+Every key and button event goes through four stages, in order:
+1. **Remap** (per device): change which key it is (Caps Lock -> grave, a
+   thumb key -> Shift). Runs before XKB, so clients see the remapped key.
+2. **Gestures** (per key, opt in): decide tap, long tap, double tap or hold.
+3. **Bindings**: match against the active layers, global and per device.
+4. **Client**: anything unbound goes to the focused client unchanged.
+
+### Gestures
+- **Tap**: released before the long-tap threshold, nothing else in between.
+- **Long tap**: released after the threshold, nothing else in between.
+- **Double tap**: two taps within the double-tap window.
+- **Hold**: other input (a key, a click, a scroll, a drag) arrives while it
+  is down. The key acts as a named virtual modifier for that input, e.g.
+  `M5+ScrollDown`. Rubix sees pointer input too, so this is exact, not a
+  timeout guess.
+- A key only waits for what it is bound to: a tap fires on release unless
+  the key also has a double-tap binding, in which case it waits out the
+  double-tap window. Keys with no gesture bindings are never delayed.
+- Thresholds are config, global with per-key overrides, hot reloadable.
+- Typing-grade tap/hold for home-row mods (hold on another key's press and
+  release, quick-roll as taps, a typing-streak bypass) is its own later
+  batch; the engine is shared.
+
+### Bindings
+- Bindings live in tables: global, and per device
+  (`[keybinds.device."<profile or vid:pid>"]`), binding raw keys.
+- Existing vocabulary carries over: bare action names, `{ Spawn = "cmd" }`,
+  and fallback-chain lists.
+- Pointer events bind too: scroll (one action per wheel notch, from v120),
+  clicks, and drags that start a compositor grab (e.g. `SwapWindow`, which
+  reuses the map's drop logic). A matched pointer binding consumes the event;
+  otherwise the client gets it.
+- Virtual modifiers combine with each other and with the keyboard's
+  modifiers.
+- Bindings may carry an optional `description` for the UI and a cheat sheet.
+- The TOML stays a strict subset of what v2 Lua will express.
+
+### Layers (automatic)
+- A layer is a named set of bindings (and remaps) laid over the defaults.
+  The map view's keymap becomes one.
+- Layers activate automatically from the same rule matchers the window
+  chrome rules use (app id, title, fullscreen, output, and so on): the
+  compositor knows what is on screen and uses it. Manual toggle actions also
+  exist.
+- Game mode is just a layer: e.g. active while a fullscreen window has
+  focus, passing the devices' raw keys through. It replaces keyd's
+  `gameMode` toggles.
+
+### Coexistence
+- keyd/kanata re-emit everything from one virtual device, so per-device
+  bindings only see that device for their users. Global bindings still work.
+  Document this; don't fight it.
+- Remaps and gestures exist only inside a Rubix session, not on the TTY.
+
+### UI (later batch)
+- Learn mode: press anything on any device and Rubix shows the device, the
+  key on its profile picture, and what is bound to it.
+- Assign an action, chain or script, for tap / long tap / double tap / hold.
+- Edits are written back into the TOML with `toml_edit`, preserving comments
+  and formatting, sharing the write-back code with the bar's edit mode.
+
+## Batches
+1. Device registry (id matching, multi-node grouping, hotplug), per-device
+   remap stage, and the device profile data format with Max's three
+   profiles.
+2. Per-device bindings and the gesture engine (tap, long tap, double tap,
+   hold as virtual modifier).
+3. Pointer bindings and drags (scroll, click, drag grabs, `SwapWindow`,
+   `StackNextWrapping`/`StackPrevWrapping`).
+4. Automatic layers on the chrome rule matchers; game mode; the map keymap
+   as a layer.
+5. Port Max's keyd configs and `tartarus.toml` to the new tables; remove
+   keyd from the system.
+6. Typing-grade tap/hold tuning.
+7. Learn and assign UI over the device profiles.

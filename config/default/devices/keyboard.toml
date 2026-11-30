@@ -1,0 +1,398 @@
+# Schematic of Max's keyboards: the Compx 2.4G wireless receiver (3554:fa09) and
+# the Corsair board (1b1c:1b3e). The physical layout is NOT known -- this is a
+# plain ANSI typing block (60%) plus pageup/pagedown, as a placeholder. Replace
+# with the real layout (function row, navigation cluster, arrows) when known.
+ids = ["3554:fa09", "1b1c:1b3e"]
+name = "Keyboard"
+kind = "Keyboard"
+
+[[key]]
+key = "esc"
+x = 0
+y = 0
+label = "Esc"
+
+[[key]]
+key = "1"
+x = 1
+y = 0
+label = "1"
+
+[[key]]
+key = "2"
+x = 2
+y = 0
+label = "2"
+
+[[key]]
+key = "3"
+x = 3
+y = 0
+label = "3"
+
+[[key]]
+key = "4"
+x = 4
+y = 0
+label = "4"
+
+[[key]]
+key = "5"
+x = 5
+y = 0
+label = "5"
+
+[[key]]
+key = "6"
+x = 6
+y = 0
+label = "6"
+
+[[key]]
+key = "7"
+x = 7
+y = 0
+label = "7"
+
+[[key]]
+key = "8"
+x = 8
+y = 0
+label = "8"
+
+[[key]]
+key = "9"
+x = 9
+y = 0
+label = "9"
+
+[[key]]
+key = "0"
+x = 10
+y = 0
+label = "0"
+
+[[key]]
+key = "minus"
+x = 11
+y = 0
+label = "-"
+
+[[key]]
+key = "equal"
+x = 12
+y = 0
+label = "="
+
+[[key]]
+key = "backspace"
+x = 13
+y = 0
+w = 2
+label = "Bksp"
+
+[[key]]
+key = "tab"
+x = 0
+y = 1
+w = 1.5
+label = "Tab"
+
+[[key]]
+key = "q"
+x = 1.5
+y = 1
+label = "Q"
+
+[[key]]
+key = "w"
+x = 2.5
+y = 1
+label = "W"
+
+[[key]]
+key = "e"
+x = 3.5
+y = 1
+label = "E"
+
+[[key]]
+key = "r"
+x = 4.5
+y = 1
+label = "R"
+
+[[key]]
+key = "t"
+x = 5.5
+y = 1
+label = "T"
+
+[[key]]
+key = "y"
+x = 6.5
+y = 1
+label = "Y"
+
+[[key]]
+key = "u"
+x = 7.5
+y = 1
+label = "U"
+
+[[key]]
+key = "i"
+x = 8.5
+y = 1
+label = "I"
+
+[[key]]
+key = "o"
+x = 9.5
+y = 1
+label = "O"
+
+[[key]]
+key = "p"
+x = 10.5
+y = 1
+label = "P"
+
+[[key]]
+key = "leftbrace"
+x = 11.5
+y = 1
+label = "["
+
+[[key]]
+key = "rightbrace"
+x = 12.5
+y = 1
+label = "]"
+
+[[key]]
+key = "backslash"
+x = 13.5
+y = 1
+w = 1.5
+label = "\\"
+
+[[key]]
+key = "capslock"
+x = 0
+y = 2
+w = 1.75
+label = "Caps"
+
+[[key]]
+key = "a"
+x = 1.75
+y = 2
+label = "A"
+
+[[key]]
+key = "s"
+x = 2.75
+y = 2
+label = "S"
+
+[[key]]
+key = "d"
+x = 3.75
+y = 2
+label = "D"
+
+[[key]]
+key = "f"
+x = 4.75
+y = 2
+label = "F"
+
+[[key]]
+key = "g"
+x = 5.75
+y = 2
+label = "G"
+
+[[key]]
+key = "h"
+x = 6.75
+y = 2
+label = "H"
+
+[[key]]
+key = "j"
+x = 7.75
+y = 2
+label = "J"
+
+[[key]]
+key = "k"
+x = 8.75
+y = 2
+label = "K"
+
+[[key]]
+key = "l"
+x = 9.75
+y = 2
+label = "L"
+
+[[key]]
+key = "semicolon"
+x = 10.75
+y = 2
+label = ";"
+
+[[key]]
+key = "apostrophe"
+x = 11.75
+y = 2
+label = "'"
+
+[[key]]
+key = "enter"
+x = 12.75
+y = 2
+w = 2.25
+label = "Enter"
+
+[[key]]
+key = "leftshift"
+x = 0
+y = 3
+w = 2.25
+label = "Shift"
+
+[[key]]
+key = "z"
+x = 2.25
+y = 3
+label = "Z"
+
+[[key]]
+key = "x"
+x = 3.25
+y = 3
+label = "X"
+
+[[key]]
+key = "c"
+x = 4.25
+y = 3
+label = "C"
+
+[[key]]
+key = "v"
+x = 5.25
+y = 3
+label = "V"
+
+[[key]]
+key = "b"
+x = 6.25
+y = 3
+label = "B"
+
+[[key]]
+key = "n"
+x = 7.25
+y = 3
+label = "N"
+
+[[key]]
+key = "m"
+x = 8.25
+y = 3
+label = "M"
+
+[[key]]
+key = "comma"
+x = 9.25
+y = 3
+label = ","
+
+[[key]]
+key = "dot"
+x = 10.25
+y = 3
+label = "."
+
+[[key]]
+key = "slash"
+x = 11.25
+y = 3
+label = "/"
+
+[[key]]
+key = "rightshift"
+x = 12.25
+y = 3
+w = 2.75
+label = "Shift"
+
+[[key]]
+key = "leftctrl"
+x = 0
+y = 4
+w = 1.25
+label = "Ctrl"
+
+[[key]]
+key = "leftmeta"
+x = 1.25
+y = 4
+w = 1.25
+label = "Super"
+
+[[key]]
+key = "leftalt"
+x = 2.5
+y = 4
+w = 1.25
+label = "Alt"
+
+[[key]]
+key = "space"
+x = 3.75
+y = 4
+w = 6.25
+label = "Space"
+
+[[key]]
+key = "rightalt"
+x = 10.0
+y = 4
+w = 1.25
+label = "Alt"
+
+[[key]]
+key = "rightmeta"
+x = 11.25
+y = 4
+w = 1.25
+label = "Super"
+
+[[key]]
+key = "compose"
+x = 12.5
+y = 4
+w = 1.25
+label = "Menu"
+
+[[key]]
+key = "rightctrl"
+x = 13.75
+y = 4
+w = 1.25
+label = "Ctrl"
+
+[[key]]
+key = "pageup"
+x = 15.5
+y = 0
+
+[[key]]
+key = "pagedown"
+x = 15.5
+y = 1

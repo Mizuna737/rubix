@@ -131,11 +131,16 @@ enum Request {
     //     socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/rubix.sock"
     // Replies `Reply::Ok`.
     NotifyActivity,
+    // Logical input devices as the registry sees them (ids, matched profile,
+    // evdev nodes); what `printf '{"type":"list_devices"}\n' | socat - ...`
+    // answers with `Reply::Devices`. See src/devices.rs.
+    ListDevices,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Reply {
+    Devices { devices: Vec<crate::devices::DeviceView> },
     State(StateSnapshot),
     // Struct variant (not a newtype-wrapping-a-Vec): internally-tagged
     // enums (`#[serde(tag = "type")]`) can only merge the tag into a
@@ -358,6 +363,9 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
                 client.subscribed.set(true);
                 Reply::State(build_snapshot(data))
             }
+            Ok(Request::ListDevices) => Reply::Devices {
+                devices: data.devices.all().iter().map(crate::devices::DeviceView::from).collect(),
+            },
             Ok(Request::SubscribeChords) => {
                 client.chords_subscribed.set(true);
                 Reply::Ok

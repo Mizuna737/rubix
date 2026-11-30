@@ -177,6 +177,87 @@ fn format_chord(mods: &ModifiersState, keysym: Keysym) -> String {
 }
 
 impl RubixState {
+    /// A libinput node appeared. Logs once per node with the logical device it
+    /// joined, so a multi-node device shows its node count growing.
+    pub fn device_added(&mut self, info: crate::devices::NodeInfo) {
+        let node = info.node.clone();
+        let added = self.devices.add_node(info);
+        let profile = self.devices.get(added.device).and_then(|d| {
+            self.device_profiles.find(d.vendor, d.product, &d.name).map(|p| p.name.clone())
+        });
+        let Some(device) = self.devices.get_mut(added.device) else { return };
+        device.profile = profile;
+        tracing::info!(
+            "input device #{} '{}' {:04x}:{:04x} profile={} nodes={} ({}{})",
+            device.id,
+            device.name,
+            device.vendor,
+            device.product,
+            device.profile.as_deref().unwrap_or("none"),
+            device.nodes.len(),
+            node,
+            if added.new_device { ", new" } else { "" },
+        );
+    }
+
+    pub fn device_removed(&mut self, node: &str) {
+        self.held_remaps.forget_source(node);
+        if let Some(removed) = self.devices.remove_node(node) {
+            tracing::info!(
+                "input node {node} removed from device #{}{}",
+                removed.device,
+                if removed.device_gone { " (device gone)" } else { "" },
+            );
+        }
+    }
+
+    /// After a profile reload, point every logical device at its current profile.
+    pub(crate) fn rematch_device_profiles(&mut self) {
+        let ids: Vec<u32> = self.devices.all().iter().map(|d| d.id).collect();
+        for id in ids {
+            let profile = self.devices.get(id).and_then(|d| {
+                self.device_profiles.find(d.vendor, d.product, &d.name).map(|p| p.name.clone())
+            });
+            if let Some(device) = self.devices.get_mut(id) {
+                device.profile = profile;
+            }
+        }
+    }
+
+    fn tag_button_device(&mut self, node: String, code: u16, pressed: bool) {
+        let device = self.devices.for_node_mut(&node).map(|d| {
+            if pressed {
+                d.seen_keys.insert(code);
+            }
+            d.id
+        });
+        self.input_device = Some(crate::devices::EventDevice { node, device });
+    }
+
+    /// Tag the event's device for later stages and return the key code to feed
+    /// XKB: the remapped one on press, the one actually pressed on release.
+    fn remap_key(&mut self, node: String, code: smithay::input::keyboard::Keycode, pressed: bool) -> smithay::input::keyboard::Keycode {
+        // xkb keycodes are evdev codes offset by 8.
+        let evdev = code.raw().saturating_sub(8) as u16;
+        let (device_id, ident) = match self.devices.for_node_mut(&node) {
+            Some(d) => {
+                if pressed {
+                    d.seen_keys.insert(evdev);
+                }
+                (Some(d.id), Some((d.vendor, d.product, d.name.clone())))
+            }
+            None => (None, None),
+        };
+        self.input_device = Some(crate::devices::EventDevice { node: node.clone(), device: device_id });
+        if self.config.remap.is_empty() && self.held_remaps.is_empty() {
+            return code;
+        }
+        let ident = ident.as_ref().map(|(vendor, product, name)| crate::remap::DeviceIdent { vendor: *vendor, product: *product, name });
+        let remap = &self.config.remap;
+        let target = self.held_remaps.translate(&node, evdev, pressed, |c| remap.resolve(ident.as_ref(), c));
+        smithay::input::keyboard::Keycode::new(target as u32 + 8)
+    }
+
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         // Single activity signal, computed once, feeding two independent
         // consumers below: phase-1's screen wake, and phase-2's idle timer /
@@ -229,13 +310,15 @@ impl RubixState {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
                 let key_state = event.state();
+                let node = smithay::backend::input::Device::id(&Event::device(&event));
+                let key_code = self.remap_key(node, event.key_code(), key_state == KeyState::Pressed);
 
                 // The filter intercepts our Super chords on BOTH press and release
                 // (so the client never sees an orphaned edge) and returns the resolved
                 // NavAction. Everything else forwards to the focused client unchanged.
                 let action = self.seat.get_keyboard().expect("keyboard added to seat at startup").input::<KeyAction, _>(
                     self,
-                    event.key_code(),
+                    key_code,
                     key_state,
                     serial,
                     time,
@@ -499,6 +582,8 @@ impl RubixState {
                 let button = event.button_code();
 
                 let button_state = event.state();
+                let node = smithay::backend::input::Device::id(&Event::device(&event));
+                self.tag_button_device(node, button as u16, button_state == ButtonState::Pressed);
 
                 if !pointer.is_grabbed() {
                     let pos = pointer.current_location();

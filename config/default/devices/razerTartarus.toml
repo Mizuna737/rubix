@@ -1,0 +1,157 @@
+# Schematic layout of the Razer Tartarus (1532:0244, which the kernel reports as
+# "Razer Tartarus Pro"). Positions are in key units from the top-left; w/h
+# default to 1. Row stagger, the thumb-cluster arrangement and the role of the
+# leftalt key are best guesses -- adjust against the real device.
+ids = ["1532:0244"]
+name = "Razer Tartarus Pro"
+kind = "Keypad"
+
+[[key]]
+key = "1"
+x = 0
+y = 0
+
+[[key]]
+key = "2"
+x = 1
+y = 0
+
+[[key]]
+key = "3"
+x = 2
+y = 0
+
+[[key]]
+key = "4"
+x = 3
+y = 0
+
+[[key]]
+key = "5"
+x = 4
+y = 0
+
+[[key]]
+key = "tab"
+x = 0
+y = 1
+label = "Tab"
+
+[[key]]
+key = "q"
+x = 1
+y = 1
+
+[[key]]
+key = "w"
+x = 2
+y = 1
+
+[[key]]
+key = "e"
+x = 3
+y = 1
+
+[[key]]
+key = "r"
+x = 4
+y = 1
+
+[[key]]
+key = "capslock"
+x = 0
+y = 2
+label = "Caps"
+
+[[key]]
+key = "a"
+x = 1
+y = 2
+
+[[key]]
+key = "s"
+x = 2
+y = 2
+
+[[key]]
+key = "d"
+x = 3
+y = 2
+
+[[key]]
+key = "f"
+x = 4
+y = 2
+
+[[key]]
+key = "leftshift"
+x = 0
+y = 3
+w = 1.5
+label = "Shift"
+
+[[key]]
+key = "z"
+x = 1.5
+y = 3
+
+[[key]]
+key = "x"
+x = 2.5
+y = 3
+
+[[key]]
+key = "c"
+x = 3.5
+y = 3
+
+[[key]]
+key = "up"
+x = 6.5
+y = 0.5
+shape = "Round"
+label = "Up"
+
+[[key]]
+key = "left"
+x = 5.5
+y = 1.5
+shape = "Round"
+label = "Left"
+
+[[key]]
+key = "down"
+x = 6.5
+y = 2.5
+shape = "Round"
+label = "Down"
+
+[[key]]
+key = "right"
+x = 7.5
+y = 1.5
+shape = "Round"
+label = "Right"
+
+[[key]]
+key = "space"
+x = 5.5
+y = 3.5
+w = 2
+shape = "Round"
+label = "Space"
+
+[[key]]
+key = "leftalt"
+x = 7.5
+y = 3.5
+shape = "Round"
+label = "Alt"
+
+[[key]]
+key = "btn_middle"
+x = 8.5
+y = 0.5
+h = 1.5
+shape = "Wheel"
+label = "Wheel"

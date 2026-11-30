@@ -64,6 +64,10 @@ fn walk(root: &Path, dir: &Path, found: &mut Vec<PathBuf>, ancestors: &mut Vec<P
         // symlinked file or directory is treated as whatever it points to.
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         if meta.is_dir() {
+            // Device profiles (`devices/*.toml`) are data, not config: see device_profile.rs.
+            if dir == root && path.file_name().is_some_and(|n| n == "devices") {
+                continue;
+            }
             let Ok(real) = path.canonicalize() else { continue };
             if ancestors.contains(&real) {
                 continue; // this directory is its own ancestor via a symlink -- cycle
@@ -399,6 +403,7 @@ const LAYOUT_SCHEMA: &[(&str, Schema)] =
 const ANIMATION_SCHEMA: &[(&str, Schema)] = &[("duration_ms", Schema::Leaf)];
 const INPUT_SCHEMA: &[(&str, Schema)] =
     &[("focus_follows_mouse", Schema::Leaf), ("mouse_follows_focus", Schema::Leaf)];
+const REMAP_SCHEMA: &[(&str, Schema)] = &[("global", Schema::FreeForm), ("device", Schema::FreeForm)];
 const DIAGNOSTICS_SCHEMA: &[(&str, Schema)] = &[("config_errors", Schema::Leaf), ("watchdog_secs", Schema::Leaf)];
 const THEME_SCHEMA: &[(&str, Schema)] = &[
     ("enable", Schema::Leaf),
@@ -612,6 +617,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("layout", Schema::Table(LAYOUT_SCHEMA)),
     ("animation", Schema::Table(ANIMATION_SCHEMA)),
     ("input", Schema::Table(INPUT_SCHEMA)),
+    ("remap", Schema::Table(REMAP_SCHEMA)),
     ("diagnostics", Schema::Table(DIAGNOSTICS_SCHEMA)),
     ("decoration", Schema::Table(DECORATION_SCHEMA)),
     ("sdr_white_nits", Schema::Leaf),
