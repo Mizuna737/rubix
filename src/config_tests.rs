@@ -297,14 +297,33 @@
 
     #[test]
     fn chord_parses_modifiers_and_keysym() {
-        let kb = parse_chord("Alt+Return", NavAction::MoveToNewColumnRight).unwrap();
+        let kb = parse_chord("Alt+Return", vec![NavAction::MoveToNewColumnRight]).unwrap();
         assert!(kb.alt && !kb.logo && !kb.ctrl && !kb.shift);
         assert_eq!(kb.keysym, keysym_from_name("Return", KEYSYM_NO_FLAGS).raw());
     }
 
     #[test]
     fn unknown_key_drops_the_bind() {
-        assert!(parse_chord("Alt+Nonsense", NavAction::MoveToNewColumnRight).is_none());
+        assert!(parse_chord("Alt+Nonsense", vec![NavAction::MoveToNewColumnRight]).is_none());
+    }
+
+    #[test]
+    fn a_binding_may_be_one_action_or_a_list_in_order() {
+        let text = r#"
+            [layout]
+            visible_columns = 3
+            [keybinds]
+            "Alt+a" = "StackNext"
+            "Alt+b" = ["StackNext", "FocusWindowRight"]
+            "Alt+c" = { Spawn = "kitty" }
+            "Alt+d" = [{ Spawn = "kitty" }]
+        "#;
+        let cfg = Config::resolve(toml::from_str(text).expect("parses"));
+        let chain = |chord: &str| {
+            let sym = keysym_from_name(&chord[4..], KEYSYM_NO_FLAGS).raw();
+            cfg.keybinds.iter().find(|k| k.keysym == sym).expect("bound").chain.len()
+        };
+        assert_eq!((chain("Alt+a"), chain("Alt+b"), chain("Alt+c"), chain("Alt+d")), (1, 2, 1, 1));
     }
 
     // ---- per-output visible_columns ----
@@ -1179,7 +1198,7 @@
     #[test]
     fn a_dropped_bind_is_collected_as_a_diagnostic() {
         let _ = take_config_diagnostics();
-        assert!(parse_chord("Alt+nosuchkey", NavAction::RotateColumnsLeft).is_none());
+        assert!(parse_chord("Alt+nosuchkey", vec![NavAction::RotateColumnsLeft]).is_none());
         let problems = take_config_diagnostics();
         assert_eq!(problems.len(), 1, "the dropped bind must be reported");
         assert!(
@@ -1937,4 +1956,19 @@ fn bar_reference_file_matches_the_built_in_defaults() {
     let builtin = bar_config("");
     assert_eq!(reference.bar.defaults, builtin.bar.defaults);
     assert_eq!(reference.bar.module_configs, builtin.bar.module_configs);
+}
+
+#[test]
+fn stacked_style_overrides_only_what_it_names() {
+    let mut deco = DecorationConfig::default();
+    deco.inactive.opacity = 0.8;
+    deco.stacked_inactive = StyleOverride { glow_margin: Some(6), ..Default::default() };
+    let plain = deco.style_for_stacked(None, None, false, false, None, false);
+    let stacked = deco.style_for_stacked(None, None, false, false, None, true);
+    assert_eq!(plain, deco.style_for(None, None, false, false));
+    assert_eq!(stacked.glow_margin, 6);
+    assert_eq!(stacked.opacity, 0.8);
+    assert_eq!(stacked.color, plain.color);
+    let focused = deco.style_for_stacked(None, None, true, false, None, true);
+    assert_eq!(focused, deco.style_for(None, None, true, false));
 }

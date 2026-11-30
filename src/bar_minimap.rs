@@ -29,12 +29,16 @@ const TIP_ALPHA: f32 = 0.4;
 const KEY_FRAME: u64 = 1 << 61;
 const KEY_GLOW: u64 = (1 << 61) + 1;
 const GHOST: u64 = 1 << 62;
+/// Set on the key of the extra outline a stacked group's cell wears.
+const STACK_RING: u64 = 1 << 60;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ColumnSnap {
     pub id: u32,
     /// Per group, top to bottom: whether it holds windows.
     pub filled: Vec<bool>,
+    /// Per group, top to bottom: whether it is stacked.
+    pub stacked: Vec<bool>,
     pub active: usize,
 }
 
@@ -46,7 +50,7 @@ pub(crate) struct Snapshot {
     pub focus_col: usize,
 }
 
-pub(crate) fn snapshot_of(grid: Option<&Monitor>) -> Snapshot {
+pub(crate) fn snapshot_of(grid: Option<&Monitor>, stacked: &std::collections::HashSet<u32>) -> Snapshot {
     let Some(m) = grid else { return Snapshot::default() };
     Snapshot {
         columns: m
@@ -55,6 +59,7 @@ pub(crate) fn snapshot_of(grid: Option<&Monitor>) -> Snapshot {
             .map(|c| ColumnSnap {
                 id: c.id(),
                 filled: c.groups().iter().map(|g| g.count_windows() > 0).collect(),
+                stacked: c.groups().iter().map(|g| g.window_ids().first().is_some_and(|id| stacked.contains(id))).collect(),
                 active: c.active_row(),
             })
             .collect(),
@@ -119,7 +124,7 @@ pub(crate) fn cell_rects(grid: Option<&Monitor>, cfg: &BarMinimapConfig, edge: &
         extent: edge.thickness,
         max_depth: cfg.max_depth.map(|d| d as usize),
     };
-    layout_cells(&snapshot_of(grid), &m)
+    layout_cells(&snapshot_of(grid, &Default::default()), &m)
         .iter()
         .map(|c| (c.key, to_local(edge.orientation, c.along, c.across, m.along, m.across)))
         .collect()
@@ -299,7 +304,7 @@ fn group_tooltip(col: usize, row: usize, lines: &[String]) -> String {
 
 impl BarModule for MinimapModule {
     fn tick(&mut self, ctx: &ModuleContext) {
-        let now = snapshot_of(ctx.grid);
+        let now = snapshot_of(ctx.grid, ctx.stacked);
         if now == self.snap {
             return;
         }
@@ -422,6 +427,20 @@ impl BarModule for MinimapModule {
                 }
                 _ => {}
             }
+            if snap.columns.get(cell.col).and_then(|c| c.stacked.get(self.group_row(snap, cell))).copied().unwrap_or(false) {
+                // A stacked group wears a second outline, like cards piled up.
+                let (color, radii) = match &kind {
+                    ItemKind::Shape { radii, color, .. } | ItemKind::Outline { radii, color, .. } => (*color, *radii),
+                    _ => ([0.0; 4], [0.0; 4]),
+                };
+                let ring = local(cell, 0.0, 0.0);
+                let grow = 1.5;
+                scene.push(
+                    cell.key | STACK_RING,
+                    LocalRect::new(ring.x - grow, ring.y - grow, ring.w + 2.0 * grow, ring.h + 2.0 * grow),
+                    ItemKind::Outline { radii: radii.map(|r| r + grow), color, width: 1.0, nits: None },
+                );
+            }
             scene.push_hinted(cell.key, local(cell, 0.0, 0.0), kind, hint);
         }
 
@@ -450,6 +469,13 @@ impl BarModule for MinimapModule {
 }
 
 impl MinimapModule {
+    /// The group row a drawn cell stands for.
+    fn group_row(&self, snap: &Snapshot, cell: &Cell) -> usize {
+        let Some(col) = snap.columns.get(cell.col) else { return usize::MAX };
+        let active = col.active.min(col.filled.len().saturating_sub(1)) as i32;
+        usize::try_from(active + cell.offset).unwrap_or(usize::MAX)
+    }
+
     /// Whether the column at current index `col` has a different active group than before.
     fn column_scrolled(&self, col: usize) -> bool {
         let (Some(prev), Some(now)) = (self.prev.as_ref(), self.snap.columns.get(col)) else { return false };

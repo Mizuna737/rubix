@@ -44,6 +44,7 @@ const ELLIPSIS: &str = "\u{2026}";
 
 const K_PANEL: u64 = 1 << 60;
 const K_WIN: u64 = 1 << 59;
+const K_STACK: u64 = 1 << 57;
 const K_MISC: u64 = 1 << 58;
 const K_BG: u64 = K_MISC;
 const K_FRAME: u64 = K_MISC + 8;
@@ -100,6 +101,8 @@ pub(crate) struct MapData {
     /// Every tiled window's rect inside its group's slot, as the compositor would tile it
     /// (x, y, w, h). Computed for all groups, on screen or not.
     pub rects: HashMap<u32, [f32; 4]>,
+    /// Every window that sits in a stacked group.
+    pub stacked: std::collections::HashSet<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -123,7 +126,11 @@ pub(crate) fn collect_inputs(state: &RubixState, output: &str, grid: Option<&cra
         let (app_id, title) = state.window_identity(id);
         windows.insert(id, WindowInfo { app_id, title });
     };
-    let mut data = MapData { focused: state.focused_window_id(), ..MapData::default() };
+    let mut data = MapData {
+        focused: state.focused_window_id(),
+        stacked: state.stacked.iter().flatten().copied().collect(),
+        ..MapData::default()
+    };
     if let Some(m) = grid {
         data.band = m.band();
         data.focus_col = m.active_column();
@@ -1063,6 +1070,15 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
             AnimHint::default()
         };
         grid.push_hinted(K_PANEL | panel.key, panel.rect, panel_kind(panel, colors, p.panel_fade(panel)), hint);
+        if panel.rows.first().is_some_and(|r| p.data.stacked.contains(&r.id)) {
+            // A stacked group wears a second outline, like cards piled up.
+            let grow = 2.0;
+            grid.push(
+                K_STACK | panel.key,
+                LocalRect::new(panel.rect.x - grow, panel.rect.y - grow, panel.rect.w + 2.0 * grow, panel.rect.h + 2.0 * grow),
+                ItemKind::Outline { radii: [PANEL_RADIUS + grow; 4], color: alpha(colors.accent, 0.8 * p.panel_fade(panel)), width: 1.0, nits: None },
+            );
+        }
     }
     if let Some(panel) = layout.panels.iter().find(|pn| !pn.filled && p.group_sel == Some((pn.col, pn.row))) {
         grid.push_hinted(

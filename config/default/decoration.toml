@@ -322,3 +322,23 @@ inactive_color = "#45475a"
 # active_effect_luminance_nits = 700.0
 # effect_speed = 0.5
 # effect_depth = 0.0
+
+# Stacked groups. A window in a stacked group can be dressed differently from
+# an unstacked one. Every key mirrors its non-stacked twin above with a
+# `stacked_` prefix, and every one is optional: a key left out keeps whatever
+# the window would have had unstacked, so nothing changes until you set one.
+# Applied after the rules, so a stack reads as a stack whichever app is in it.
+# "active" / "inactive" still mean focused / unfocused.
+#   stacked_active_color / stacked_inactive_color
+#   stacked_active_luminance_nits / stacked_inactive_luminance_nits
+#   stacked_active_glow_margin / stacked_inactive_glow_margin
+#   stacked_active_opacity / stacked_inactive_opacity
+#   stacked_active_backdrop_tonemap / stacked_inactive_backdrop_tonemap
+#   stacked_active_backdrop_blur / stacked_inactive_backdrop_blur
+#   stacked_active_refract / stacked_inactive_refract
+#   stacked_active_effect / stacked_inactive_effect
+#   stacked_active_effect_luminance_nits / stacked_inactive_effect_luminance_nits
+# Shared across both states, like their non-stacked twins:
+#   stacked_glow_falloff, stacked_effect_speed, stacked_effect_depth, stacked_effect_fps
+# stacked_active_color = "#f9e2af"
+# stacked_inactive_color = "#7f6e4a"

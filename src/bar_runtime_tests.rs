@@ -68,6 +68,7 @@ fn inputs<'a>(
         lines: None,
         map: None,
         windows: Box::leak(Box::new(HashMap::new())),
+        stacked: Box::leak(Box::new(std::collections::HashSet::new())),
     }
 }
 

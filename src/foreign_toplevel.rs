@@ -40,7 +40,6 @@ use smithay::{
 };
 
 use crate::RubixState;
-use crate::state::MaximizeState;
 
 /// Advertise the manager global. Version 3 (adds `parent`; rofi binds 3).
 pub fn init(dh: &DisplayHandle) {
@@ -177,17 +176,13 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ToplevelHandleData> for RubixState {
                 state.apply_layout();
                 state.ipc_dirty = true;
             }
-            // A client asking to be maximized means the whole work area -- the
-            // Group stage is a Rubix-internal step in the keybind's cycle, not
-            // anything the protocol can express.
+            // A client asking to be maximized means the whole work area.
             zwlr_foreign_toplevel_handle_v1::Request::SetMaximized => {
-                state.maximized = MaximizeState::Monitor(id);
-                state.apply_layout();
-                state.ipc_dirty = true;
+                state.set_maximized(id);
             }
             zwlr_foreign_toplevel_handle_v1::Request::UnsetMaximized => {
                 if state.maximized.window() == Some(id) {
-                    state.maximized = MaximizeState::None;
+                    state.release_maximize();
                     state.apply_layout();
                     state.ipc_dirty = true;
                 }

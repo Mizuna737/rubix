@@ -5,7 +5,7 @@ fn metrics(extent: f32, max_depth: Option<usize>) -> Metrics {
 }
 
 fn column(id: u32, groups: usize, active: usize) -> ColumnSnap {
-    ColumnSnap { id, filled: vec![true; groups], active }
+    ColumnSnap { id, filled: vec![true; groups], stacked: vec![false; groups], active }
 }
 
 fn snap(columns: Vec<ColumnSnap>) -> Snapshot {

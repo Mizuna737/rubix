@@ -60,6 +60,8 @@ pub(crate) struct ModuleContext<'a> {
     pub spacing: f32,
     /// (app id, title) of the windows on this output's grid.
     pub windows: &'a std::collections::HashMap<u32, (Option<String>, Option<String>)>,
+    /// Every window that sits in a stacked group.
+    pub stacked: &'a std::collections::HashSet<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

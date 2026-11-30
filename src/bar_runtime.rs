@@ -156,6 +156,8 @@ pub(crate) struct OutputInputs<'a> {
     pub map: Option<&'a crate::bar_map::MapInputs>,
     /// (app id, title) of every window on the grid, for module tooltips.
     pub windows: &'a HashMap<u32, (Option<String>, Option<String>)>,
+    /// Every window that sits in a stacked group.
+    pub stacked: &'a std::collections::HashSet<u32>,
 }
 
 /// The earliest of several optional deadlines.
@@ -242,6 +244,7 @@ impl BarRuntime {
                 .as_ref()
                 .filter(|m| m.output == name)
                 .map(|m| crate::bar_map::collect_inputs(state, &name, grid, !m.query.is_empty()));
+            let stacked: std::collections::HashSet<u32> = state.stacked.iter().flatten().copied().collect();
             let identities: HashMap<u32, (Option<String>, Option<String>)> = grid
                 .map(|m| {
                     m.columns().iter().flat_map(|c| c.groups().iter().flat_map(|g| g.window_ids())).map(|id| (id, state.window_identity(id))).collect()
@@ -249,6 +252,7 @@ impl BarRuntime {
                 .unwrap_or_default();
             let inputs = OutputInputs {
                 windows: &identities,
+                stacked: &stacked,
                 map: map_inputs.as_ref(),
                 transition,
                 inner_radius,
@@ -291,6 +295,7 @@ impl BarRuntime {
             custom: inp.custom,
             spacing: inp.cfg.style.spacing,
             windows: inp.windows,
+            stacked: inp.stacked,
         };
         let mut dirty = false;
 

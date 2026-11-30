@@ -43,6 +43,7 @@ mod portal;
 mod rounding;
 mod foreign_toplevel;
 mod screencopy;
+mod stack;
 mod state;
 mod text;
 mod udev;

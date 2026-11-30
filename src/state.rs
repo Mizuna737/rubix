@@ -216,33 +216,31 @@ pub(crate) enum Transition {
     Reveal,
 }
 
-/// How much space the maximized window takes, if any.
+/// The maximize state: a temporary stack of one window's group, filling the
+/// monitor's work area.
 ///
 /// Compositor-only state: unlike fullscreen this involves no client protocol
-/// negotiation, no connector or scanout involvement. The window keeps its grid
-/// slot -- only the rect `apply_layout` hands it changes -- and it releases
-/// itself as soon as focus moves elsewhere.
+/// negotiation, no connector or scanout involvement. Every window in the group
+/// keeps its grid slot -- only the rect `apply_layout` hands them changes -- and
+/// it releases itself when focus leaves the group (see
+/// [`crate::stack::maximize_survives`]).
 ///
-/// `ToggleMaximize` cycles `Group` -> `Monitor` -> `None`. `Group` covers only
-/// the window's own split tree, hiding its tiling siblings while the rest of
-/// the grid stays visible; `Monitor` takes the whole work area. A window alone
-/// in its group skips `Group`, where its tile already *is* the group rect and
-/// the first press would look dead.
+/// `was_stacked` records whether the group was already a persistent stack
+/// before maximizing, so releasing removes only the temporary part: a group
+/// that was stacked returns to its normal stack, one that was not to its tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaximizeState {
     None,
-    Group(u32),
-    Monitor(u32),
+    Active { window: u32, was_stacked: bool },
 }
 
 impl MaximizeState {
     /// The window this applies to, if any. The common question -- every caller
-    /// outside `apply_layout` cares *whether* a window is blown up, not by how
-    /// much.
+    /// outside `apply_layout` cares *whether* a window is blown up.
     pub(crate) fn window(self) -> Option<u32> {
         match self {
             MaximizeState::None => None,
-            MaximizeState::Group(id) | MaximizeState::Monitor(id) => Some(id),
+            MaximizeState::Active { window, .. } => Some(window),
         }
     }
 }
@@ -462,6 +460,17 @@ pub struct RubixState {
     // How far the focused window is currently blown up, if at all. See
     // [`MaximizeState`].
     pub(crate) maximized: MaximizeState,
+    /// Persistent stacked groups, each remembered as the set of windows it held
+    /// (a group has no id of its own); kept in step with the real groups by
+    /// `apply_layout` via [`crate::stack::reconcile_stack_sets`]. A maximize adds
+    /// its group here for as long as it lasts.
+    pub(crate) stacked: Vec<HashSet<u32>>,
+    /// The stacked groups the last layout pass produced, for the indicator and
+    /// the stack walk.
+    pub(crate) stack_views: Vec<crate::stack::StackView>,
+    /// Mark buffers for the stack indicator, keyed by (output, mark index) so a
+    /// mark keeps its element identity between frames.
+    pub(crate) stack_buffers: std::cell::RefCell<HashMap<(String, usize), smithay::backend::renderer::element::solid::SolidColorBuffer>>,
 
     // Track the last configured geometry and fullscreen state for each window
     // to avoid redundant configure resends when layout is recomputed but geometry
@@ -812,6 +821,9 @@ impl RubixState {
             iconified: HashSet::new(),
             pending_x11_focus: None,
             maximized: MaximizeState::None,
+            stacked: Vec::new(),
+            stack_views: Vec::new(),
+            stack_buffers: std::cell::RefCell::new(HashMap::new()),
             last_configured: HashMap::new(),
 
             compositor_state,
@@ -1417,7 +1429,7 @@ impl RubixState {
         let focused = self.focused_window_id();
         let migrated = self.workspace.migrate_monitor_windows(src_id, dest_id, focused);
         if self.maximized.window().is_some_and(|w| migrated.contains(&w)) {
-            self.maximized = MaximizeState::None;
+            self.release_maximize();
         }
         let stranded: Vec<u32> = self
             .fullscreen_outputs
@@ -1641,6 +1653,7 @@ impl RubixState {
         // Covers colors, rules and per-rule luminance in one go.
         self.config.decoration = new.decoration;
         self.config.indicators = new.indicators;
+        self.config.stack_indicator = new.stack_indicator;
         // Only a change in what the cap reserves moves tiled windows; a color
         // or material edit just repaints.
         let bar_reservation_changed = new.bar.reservation_key() != self.config.bar.reservation_key();
@@ -2357,42 +2370,102 @@ impl RubixState {
         self.nudge_render();
     }
 
-    /// Step the focused window through the maximize cycle.
+    /// Maximize the focused window's group to the monitor's work area, or
+    /// restore it if it already is.
     ///
-    /// Forward is `Group` -> `Monitor` -> `None`; reverse walks the same ring
-    /// the other way, so it enters straight at `Monitor` and steps back down to
-    /// `Group`. Both directions leave the cycle at `None`. See
-    /// [`MaximizeState`].
-    ///
-    /// The reverse direction exists because the two stages serve different
-    /// intents: filling the group is the incremental "give this window its
-    /// column" move, while filling the monitor is the one you want *now*.
-    /// Binding both directions means neither intent has to press through the
-    /// other to get what it wanted.
-    ///
-    /// Deliberately not tree surgery. An earlier sketch had the first press
-    /// *promote* the window to the front of its group's split tree, but that
-    /// mutates the layout permanently -- un-maximizing would leave the window
-    /// sitting in its new position with nothing to undo it. Covering the group
-    /// is a pure layout override, so releasing it is just clearing this field.
-    pub fn cycle_maximize(&mut self, forward: bool) {
+    /// A temporary stack, not tree surgery: every window of the group is handed
+    /// the work-area rect by `apply_layout` and the focused one is on top, so
+    /// releasing is just clearing state. An earlier sketch *promoted* the window
+    /// to the front of its split tree, which mutates the layout permanently --
+    /// un-maximizing would leave it sitting in its new position.
+    pub fn toggle_maximize(&mut self) {
+        if self.maximized.window().is_some() {
+            self.release_maximize();
+            self.apply_layout();
+            self.ipc_dirty = true;
+            return;
+        }
         let Some(id) = self.focused_window_id() else {
             return;
         };
+        self.set_maximized(id);
+    }
+
+    /// Maximize `id`'s group, unless `id` is fullscreen or not in the grid.
+    pub(crate) fn set_maximized(&mut self, id: u32) {
         // Fullscreen already owns the whole output; maximizing under it would be
         // a no-op the user can't see, and un-maximizing later would look random.
         if self.fullscreen_windows.contains(&id) {
             return;
         }
-
-        self.maximized = next_maximize(
-            self.maximized,
-            id,
-            forward,
-            self.group_window_ids(id).len() > 1,
-        );
+        let group = self.group_window_ids(id);
+        if group.is_empty() {
+            return;
+        }
+        if self.maximized.window().is_some() {
+            self.release_maximize();
+        }
+        let was_stacked = self.stacked.iter().any(|set| set.contains(&id));
+        if !was_stacked {
+            self.stacked.push(group.into_iter().collect());
+        }
+        self.maximized = MaximizeState::Active { window: id, was_stacked };
         self.apply_layout();
         self.ipc_dirty = true;
+    }
+
+    /// End a maximize, removing only its temporary stack. The caller re-lays out.
+    pub(crate) fn release_maximize(&mut self) {
+        let MaximizeState::Active { window, was_stacked } = self.maximized else {
+            return;
+        };
+        self.maximized = MaximizeState::None;
+        if !was_stacked {
+            self.stacked.retain(|set| !set.contains(&window));
+        }
+    }
+
+    /// Stack the focused window's group, or unstack it. During a maximize this
+    /// decides what the group returns to when the maximize releases.
+    pub fn toggle_stack(&mut self) {
+        let Some(id) = self.focused_window_id() else {
+            return;
+        };
+        if let MaximizeState::Active { window, was_stacked } = self.maximized
+            && self.group_window_ids(window).contains(&id)
+        {
+            self.maximized = MaximizeState::Active { window, was_stacked: !was_stacked };
+            self.ipc_dirty = true;
+            return;
+        }
+        if self.stacked.iter().any(|set| set.contains(&id)) {
+            self.stacked.retain(|set| !set.contains(&id));
+        } else {
+            let group = self.group_window_ids(id);
+            if group.is_empty() {
+                return;
+            }
+            self.stacked.push(group.into_iter().collect());
+        }
+        self.apply_layout();
+        self.ipc_dirty = true;
+    }
+
+    /// The window `StackNext`/`StackPrev` would focus, or `None` when the
+    /// focused window is not in a stack or is at its end. This is what the
+    /// bindings' fallback chain asks to decide whether the action applies.
+    pub(crate) fn stack_neighbor(&self, forward: bool) -> Option<u32> {
+        let focused = self.focused_window_id()?;
+        let view = self.stack_views.iter().find(|v| v.order.contains(&focused))?;
+        crate::stack::stack_step(&view.order, focused, forward)
+    }
+
+    /// Whether the stack top shown by the last layout pass no longer matches
+    /// who should be on top -- focus moved inside a stack, or its top closed.
+    fn stack_top_stale(&self) -> bool {
+        self.stack_views.iter().any(|v| {
+            crate::stack::stack_top(&v.order, self.focus_history.recent().map(|e| e.id)) != Some(v.top)
+        })
     }
 
     /// Every window sharing the group that holds `id`, including `id` itself.
@@ -2617,8 +2690,7 @@ impl RubixState {
 
     /// Reconcile focus-dependent window state after keyboard focus moves.
     ///
-    /// Maximize releases on any focus change, mirroring the `unfocus` handler in
-    /// Max's AwesomeWM config. Fullscreen does not release on focus change, for
+    /// Maximize releases when focus leaves its group. Fullscreen does not release on focus change, for
     /// either client type: a window that loses focus while fullscreen stays
     /// fullscreen and is merely hidden (it gets no rect from `apply_layout`), so
     /// `FocusFullscreen` and `ToggleFullscreen` can bring it back and direct
@@ -2631,8 +2703,15 @@ impl RubixState {
 
         self.release_pointer_constraints(focused);
 
-        if self.maximized.window().is_some() && self.maximized.window() != focused {
-            self.maximized = MaximizeState::None;
+        if let Some(anchor) = self.maximized.window()
+            && !crate::stack::maximize_survives(&self.group_window_ids(anchor), focused)
+        {
+            self.release_maximize();
+            dirty = true;
+        }
+        // The window on top of a stack is the one focus last touched, so a focus
+        // move inside a stack (or its top closing) changes what should show.
+        if self.stack_top_stale() {
             dirty = true;
         }
 
@@ -2774,18 +2853,33 @@ impl RubixState {
         }
         let old_lines = std::mem::replace(&mut self.line_laid, new_lines.clone());
 
-        // Maximize: keep the grid slot, take a bigger rect. Only applies while
-        // the window is actually on screen -- a maximized window scrolled out of
-        // view has no entry to override and stays out of view. Both stages work
-        // by overwriting that one entry, which is why neither disturbs the grid.
-        let maximize_rect = match self.maximized {
-            MaximizeState::None => None,
-            MaximizeState::Group(id) => group_bounds(&targets, &self.group_window_ids(id)),
-            MaximizeState::Monitor(_) => self
-                .workspace
-                .active_monitor()
-                .and_then(|m| self.output_bounds_for(m.id))
-                .map(|bounds| {
+        // Stacking: keep every window's grid slot, but hand every member of a
+        // stacked group the group's whole rect. Only applies while the group is
+        // actually on screen -- one scrolled out of view has no entries to
+        // override and stays out of view. A maximize is the same override with
+        // the monitor's work area as the rect. Overwriting entries is why none
+        // of this disturbs the grid.
+        let groups: Vec<(u32, Vec<u32>)> = self
+            .workspace
+            .monitors
+            .iter()
+            .flat_map(|m| {
+                m.columns().iter().flat_map(move |c| c.groups().iter().map(move |g| (m.id, g.window_ids())))
+            })
+            .filter(|(_, ids)| !ids.is_empty())
+            .collect();
+        let group_ids: Vec<Vec<u32>> = groups.iter().map(|(_, ids)| ids.clone()).collect();
+        self.stacked = crate::stack::reconcile_stack_sets(&self.stacked, &group_ids);
+        let maximized = self.maximized.window();
+        let mut stack_views = Vec::new();
+        let mut hidden_by_stack: HashSet<u32> = HashSet::new();
+        for (monitor_id, ids) in &groups {
+            if !self.stacked.iter().any(|set| set.contains(&ids[0])) {
+                continue;
+            }
+            let is_maximized = maximized.is_some_and(|w| ids.contains(&w));
+            let rect = if is_maximized {
+                self.output_bounds_for(*monitor_id).map(|bounds| {
                     let gap = self.config.outer_gap;
                     Rect {
                         x: bounds.x + gap,
@@ -2793,13 +2887,26 @@ impl RubixState {
                         width: bounds.width.saturating_sub(2 * gap),
                         height: bounds.height.saturating_sub(2 * gap),
                     }
-                }),
-        };
-        if let (Some(id), Some(rect)) = (self.maximized.window(), maximize_rect) {
-            if let Some(entry) = targets.iter_mut().find(|(tid, _)| *tid == id) {
+                })
+            } else {
+                group_bounds(&targets, ids)
+            };
+            // A group with no entry is off screen.
+            let Some(rect) = rect.filter(|_| targets.iter().any(|(tid, _)| ids.contains(tid))) else { continue };
+            for entry in targets.iter_mut().filter(|(tid, _)| ids.contains(tid)) {
                 entry.1 = rect;
             }
+            let top = crate::stack::stack_top(ids, self.focus_history.recent().map(|e| e.id)).unwrap_or(ids[0]);
+            hidden_by_stack.extend(crate::stack::hidden_members(ids, top));
+            stack_views.push(crate::stack::StackView {
+                monitor: *monitor_id,
+                rect,
+                order: ids.clone(),
+                top,
+                maximized: is_maximized,
+            });
         }
+        self.stack_views = stack_views;
 
         // Fullscreen windows are OUT of the grid (`set_window_fullscreen`), so
         // `compute_layout` never emits them and their rect comes from here --
@@ -2830,6 +2937,12 @@ impl RubixState {
                 }
             }
         }
+
+        // The non-top members of a stack are not shown at all, the same as a
+        // fullscreen window that lost focus: leaving `targets` unmaps them from
+        // the Space (no surface, backdrop, border or shadow is drawn, no pointer
+        // hit, no frame callbacks) and iconifies X11 clients below.
+        targets.retain(|(id, _)| !hidden_by_stack.contains(id));
 
         // Whatever `targets` holds now is exactly what the grid intends to show,
         // on both the snap and the animate path, so this is the one place that
@@ -2960,6 +3073,25 @@ impl RubixState {
                         current.insert(*id, Pos { x: loc.x, y: loc.y });
                     }
                 }
+                // Stack members that just became hidden vanish at once rather
+                // than sliding away, and a top taking over from a sibling that
+                // was showing swaps in place instead of entering from off
+                // screen. A stack entering view as a whole still tweens.
+                for view in &self.stack_views {
+                    let shown_before = view.order.iter().any(|m| current.contains_key(m));
+                    if !shown_before || current.contains_key(&view.top) {
+                        continue;
+                    }
+                    if let Some((_, r)) = targets.iter().find(|(t, _)| *t == view.top) {
+                        current.insert(view.top, Pos { x: r.x as i32, y: r.y as i32 });
+                    }
+                }
+                for id in &hidden_by_stack {
+                    current.remove(id);
+                    if let Some(window) = self.windows.get(id).cloned() {
+                        self.space.unmap_elem(&window);
+                    }
+                }
 
                 // 3. For every target id: send the size configure.
                 for (id, rect) in &targets {
@@ -3042,15 +3174,20 @@ impl RubixState {
             }
         }
 
-        // A maximized window overlaps its neighbours' tiles, so stack order is
-        // what decides whether it reads as maximized or as half-buried. Raising
-        // it within `Space` puts it above every other toplevel and no higher:
-        // layer-shell Top/Overlay (the bar, notifications) are composited from
-        // separate lists that always sit in front of space elements, so this
-        // cannot paint over them. Raised before fullscreen so that if both
-        // somehow apply at once, fullscreen still wins the top slot.
-        if let Some(window) = self.maximized.window().and_then(|id| self.windows.get(&id).cloned()) {
-            self.space.raise_element(&window, false);
+        // A stacked group's members overlap each other (and a maximized one
+        // its neighbours' tiles), so stack order decides which one shows.
+        // Raising the top one within `Space` puts it above every other toplevel
+        // and no higher: layer-shell Top/Overlay (the bar, notifications) are
+        // composited from separate lists that always sit in front of space
+        // elements, so this cannot paint over them. Raised before fullscreen so
+        // that if both somehow apply at once, fullscreen still wins the top slot.
+        // A maximized group goes last so it ends up above any other stack.
+        let mut tops: Vec<(bool, u32)> = self.stack_views.iter().map(|v| (v.maximized, v.top)).collect();
+        tops.sort();
+        for (_, id) in tops {
+            if let Some(window) = self.windows.get(&id).cloned() {
+                self.space.raise_element(&window, false);
+            }
         }
 
         // A fullscreen window must be topmost in the Space stack or a tiled
@@ -3344,43 +3481,6 @@ pub(crate) fn group_bounds(targets: &[(u32, Rect)], ids: &[u32]) -> Option<Rect>
                 }
             })
         })
-}
-
-/// The next stage in the maximize ring for `id`.
-///
-/// Split out from [`RubixState::cycle_maximize`] so the ring itself is testable
-/// without a live compositor -- it is the part with the interesting edges.
-///
-/// `has_siblings` gates the `Group` stage in both directions: a window alone in
-/// its group already fills it, so landing there would look like a dead press.
-/// Forward that means entering at `Monitor`; reverse it means stepping from
-/// `Monitor` past `Group` to `None`.
-///
-/// A press whose `current` names a *different* window takes the cycle over from
-/// it rather than continuing its position, which is why those cases fall through
-/// to the same entry arms as starting from rest.
-pub(crate) fn next_maximize(
-    current: MaximizeState,
-    id: u32,
-    forward: bool,
-    has_siblings: bool,
-) -> MaximizeState {
-    let group_or = |fallback| {
-        if has_siblings {
-            MaximizeState::Group(id)
-        } else {
-            fallback
-        }
-    };
-    match (current, forward) {
-        (MaximizeState::Group(c), true) if c == id => MaximizeState::Monitor(id),
-        (MaximizeState::Monitor(c), true) if c == id => MaximizeState::None,
-        (MaximizeState::Group(c), false) if c == id => MaximizeState::None,
-        (MaximizeState::Monitor(c), false) if c == id => group_or(MaximizeState::None),
-        // Entering the ring: from rest, or taking it over from another window.
-        (_, true) => group_or(MaximizeState::Monitor(id)),
-        (_, false) => MaximizeState::Monitor(id),
-    }
 }
 
 /// Escape the three characters Pango treats as markup.

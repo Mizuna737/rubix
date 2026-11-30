@@ -25,7 +25,7 @@ use smithay::{
 use serde::{Deserialize, Serialize};
 
 use crate::focus::KeyboardFocusTarget;
-use crate::state::{MaximizeState, PointerWarp, RubixState, Transition};
+use crate::state::{PointerWarp, RubixState, Transition};
 use crate::model::grid::{Direction, RevealKind};
 
 /// A Rubix navigation chord. Bound to a chord in `config.toml`, where the value
@@ -85,8 +85,15 @@ pub enum NavAction {
     FocusWindowDown,
     FocusWindowLeft,
     FocusWindowRight,
-    ToggleMaximize,        // cycle the focused window group -> monitor -> none; releases on focus change
-    ToggleMaximizeReverse, // the same cycle walked backwards: straight to monitor, then group, then none
+    ToggleMaximize,        // the focused window's group as a temporary stack at monitor size; releases when focus leaves the group
+    // Stack the focused window's group (every window takes the group's whole
+    // rect, the focused one on top), or unstack it. Persists until toggled.
+    ToggleStack,
+    // Focus the next/previous window in the stack's order. Not applicable on an
+    // unstacked group or at either end of the stack (no wrap), so a binding
+    // list falls through to its next action.
+    StackNext,
+    StackPrev,
     FocusFullscreen,   // return to a fullscreen window (they sit outside the grid)
     ToggleFullscreen,  // put the focused window into fullscreen, or take it out; works whether or not the client asked
     RemoveWindow,      // close (politely) then unconditionally detach the focused window
@@ -122,7 +129,8 @@ const SDR_WHITE_STEP: f32 = 10.0;
 /// keymap turns Ctrl+Alt+Fn into an `XF86Switch_VT_n` keysym) instead of
 /// re-deriving modifiers in the backend.
 enum KeyAction {
-    Nav(NavAction),
+    /// A binding's actions in order; the first that applies runs.
+    Chain(Vec<NavAction>),
     SwitchVt(i32),
 }
 
@@ -286,7 +294,7 @@ impl RubixState {
                         }
 
                         match matched_kb {
-                            Some(kb) => FilterResult::Intercept(KeyAction::Nav(kb.action.clone())),
+                            Some(kb) => FilterResult::Intercept(KeyAction::Chain(kb.chain.clone())),
                             None => FilterResult::Forward,
                         }
                     },
@@ -302,7 +310,7 @@ impl RubixState {
                 // to keep the client's key state consistent.
                 if key_state == KeyState::Pressed {
                     match action {
-                        Some(KeyAction::Nav(action)) => self.dispatch_nav(action),
+                        Some(KeyAction::Chain(chain)) => self.dispatch_chain(chain),
                         // Backend-neutral hand-off: the udev input source picks this
                         // up after the event and calls `session.change_vt`. winit has
                         // no session, so it simply never reads the field.
@@ -732,6 +740,21 @@ impl RubixState {
     /// interception path only -- the model is still a single Group, so this just
     /// confirms the chord reached us (and never reached the client). Steps 2-3
     /// promote the model to a Monitor and wire scroll/rotate/move here.
+    /// Run the first action of a binding's chain that applies. Most actions
+    /// always do; `StackNext`/`StackPrev` do not on an unstacked group or at
+    /// either end of a stack, which is what lets a binding fall through to
+    /// directional focus.
+    pub(crate) fn dispatch_chain(&mut self, chain: Vec<NavAction>) {
+        let applies = |action: &NavAction| match action {
+            NavAction::StackNext => self.stack_neighbor(true).is_some(),
+            NavAction::StackPrev => self.stack_neighbor(false).is_some(),
+            _ => true,
+        };
+        if let Some(action) = crate::stack::first_applicable(&chain, applies).cloned() {
+            self.dispatch_nav(action);
+        }
+    }
+
     pub(crate) fn dispatch_nav(&mut self, action: NavAction) {
         self.dispatch_nav_with(action, PointerWarp::Follow);
     }
@@ -785,31 +808,6 @@ impl RubixState {
                 | NavAction::FocusNextMonitor
                 | NavAction::MoveWindowToNextMonitor
         );
-
-        // Maximize is transient: anything that moves through the layout drops it,
-        // without waiting on a focus change to notice. Rotating onto an EMPTY
-        // group is the case that forces this -- there is no new window to take
-        // focus, so a focus-driven release never fires and the maximized window
-        // sits over the top of everything that rotated in.
-        //
-        // Excluded: the toggle itself (it would clear the state it is about to
-        // read, so a second press could never un-maximize) and the display
-        // adjustments, which don't move anything.
-        let keeps_maximize = matches!(
-            action,
-            NavAction::ToggleMaximize
-                | NavAction::ToggleMaximizeReverse
-                | NavAction::IncreaseSdrWhite
-                | NavAction::DecreaseSdrWhite
-                | NavAction::ToggleHdr
-                | NavAction::ToggleFocusFollowsMouse
-                | NavAction::ToggleMouseFollowsFocus
-                | NavAction::ToggleEffectsLock
-                | NavAction::Quit
-        );
-        if !keeps_maximize {
-            self.maximized = MaximizeState::None;
-        }
 
         match action {
             NavAction::RotateColumnsLeft => {
@@ -879,8 +877,18 @@ impl RubixState {
             NavAction::DecrementVisibleColumns => {
                 if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.zoom_visible_columns(-1); }
             },
-            NavAction::ToggleMaximize => self.cycle_maximize(true),
-            NavAction::ToggleMaximizeReverse => self.cycle_maximize(false),
+            NavAction::ToggleMaximize => self.toggle_maximize(),
+            NavAction::ToggleStack => self.toggle_stack(),
+            NavAction::StackNext => {
+                if let Some(id) = self.stack_neighbor(true) {
+                    self.focus_window_by_id(id);
+                }
+            }
+            NavAction::StackPrev => {
+                if let Some(id) = self.stack_neighbor(false) {
+                    self.focus_window_by_id(id);
+                }
+            }
             NavAction::FocusFullscreen => self.focus_next_fullscreen(),
             NavAction::ToggleFullscreen => {
                 if let Some(id) = self.focused_window_id() {

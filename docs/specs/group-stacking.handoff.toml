@@ -1,0 +1,54 @@
+# Handoff for docs/specs/group-stacking.md. Implemented 2026-11-30, uncommitted on dev.
+status = "implemented; cargo test 860 pass, clippy no new warnings, compositor not launched"
+
+[files]
+new = ["src/stack.rs", "src/stack_tests.rs"]
+state = "src/state.rs"                 # MaximizeState, stacked/stack_views, toggle_stack/toggle_maximize/set_maximized/release_maximize/stack_neighbor, apply_layout override + raise, reconcile_focus_state
+input = "src/input.rs"                 # NavAction ToggleStack/StackNext/StackPrev (ToggleMaximizeReverse removed), dispatch_chain, keeps_maximize removed
+config = ["src/config.rs", "src/config_loader.rs", "config/default/indicators.toml"]
+render = ["src/compose.rs"]            # stack_indicator_elements
+map_minimap = ["src/bar_map.rs", "src/bar_minimap.rs", "src/bar_modules.rs", "src/bar_runtime.rs"]
+other = ["src/foreign_toplevel.rs", "src/handlers/xdg_shell.rs", "src/main.rs"]
+tests_touched = ["src/state_tests.rs", "src/config_tests.rs", "src/bar_minimap_tests.rs", "src/bar_modules_tests.rs", "src/bar_runtime_tests.rs"]
+src_model = "untouched"
+
+[types]
+MaximizeState = "None | Active{window, was_stacked}; window() accessor"
+StackView = "stack.rs; per stacked on-screen group: monitor, rect, order (walk), top, maximized"
+Keybind = "gained chain: Vec<NavAction>; action stays the first"
+RawBinding = "untagged One(NavAction) | Chain(Vec<NavAction>)"
+StackIndicatorConfig = "config.rs; Config.stack_indicator, hot-swapped in reload_config"
+
+[functions]
+pure = ["stack_step", "stack_top", "reconcile_stack_sets", "maximize_survives", "first_applicable", "mark_rects"]
+identity = "stacked group = Vec<HashSet<u32>> of window ids; reconcile_stack_sets re-maps each set to the group holding most of its members every apply_layout"
+top = "stateless: most recent FocusHistory entry in the group, else first in walk order; reconcile_focus_state relayouts when stale"
+chain = "dispatch_chain runs first_applicable; only StackNext/StackPrev can be inapplicable (stack_neighbor is None)"
+directional_focus = "focus_window_by_direction skips hidden siblings of the focused stack and redirects entry into another stack to its top"
+
+[config]
+table = "[stack_indicator]"
+keys = ["enabled=true", "edge=Top|Bottom|Left|Right (Top)", "placement=Gap|Inside (Gap)", "align=Start|Center|End (Center)", "mark_length=16", "mark_thickness=3", "spacing=4", "offset=0 (positive outward)", "active_color=accent", "inactive_color=muted", "active_opacity=1.0", "inactive_opacity=0.6"]
+colors = "theme palette names foreground|accent|muted|glow or hex (BarPaletteColor)"
+bindings = "value may be a list: \"Key\" = [\"StackNext\", \"FocusWindowRight\"]"
+
+[known_gaps]
+items = [
+  "not run in a live compositor; rendering of marks/minimap/map ring untested visually",
+  "hidden stack members are unmapped, so a revealed top is configured and mapped in the same pass but may paint one stale-size frame until its client commits",
+  "map view thumbnails/screencast of a hidden member not verified live",
+  "marks use the layout target rect, so they jump rather than tween during animated transitions",
+  "Gap placement centers marks inner_gap/2 outside the group edge; at a monitor edge the gap is outer_gap, tune with offset",
+  "dispatch_chain only; IPC Request::Action still takes a single NavAction",
+  "map view stack marker is an extra accent outline on the panel; minimap stacked cell wears a second outline",
+  "invalid list entries in a binding fail the whole value with serde's generic untagged error",
+]
+
+[batch2]
+hiding = "apply_layout: hidden_by_stack = stack::hidden_members(order, top) per stacked on-screen group; dropped from `targets` before `visible` -> unmapped from Space (no draw/decor/shadow/pointer/frame callbacks), X11 iconified via sync_x11_iconic, same as hidden fullscreen. Wayland has no iconic state; unmapping is the whole mechanism"
+animate_path = "newly hidden members unmapped immediately (no Leave tween); a top replacing a shown sibling gets current=target (in-place swap, no Enter slide); a stack entering as a whole still tweens"
+atomic = "hide+show happen in one apply_layout pass; every top-change path already relayouts"
+map_view = "lists from model, unaffected (not changed)"
+chrome = "DecorationConfig.stacked_active/stacked_inactive: StyleOverride, applied in style_for_stacked after rules, before lock pins; style_for_window passes stacked = id in any stack_views order"
+chrome_keys = "[decoration] stacked_{active,inactive}_{color,luminance_nits,glow_margin,opacity,backdrop_tonemap,backdrop_blur,refract,effect,effect_luminance_nits}; shared stacked_{glow_falloff,effect_speed,effect_depth,effect_fps}; all optional, unset = non-stacked value; any_effect includes them"
+tests = "stack_tests: only_the_top_member_stays_visible; config_tests: stacked_style_overrides_only_what_it_names"

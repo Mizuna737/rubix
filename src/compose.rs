@@ -372,6 +372,16 @@ where
         WrapMode::Sdr { .. } => indicator_elements,
     };
 
+    // Stack marks: one per window of each stacked group, above the windows.
+    let stack_elements = stack_indicator_elements::<R>(state, output, &opts);
+    let stack_elements: Vec<RubixRenderElement<R>> = match opts.wrap {
+        WrapMode::HdrComposite { round, .. } => stack_elements
+            .into_iter()
+            .map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, state.sdr_white_nits))
+            .collect(),
+        WrapMode::Sdr { .. } => stack_elements,
+    };
+
     // Cursor prepended -- front of the Vec is topmost, and it must draw above
     // everything else, including overlay layers. The DnD icon goes directly
     // after it (under the cursor, above everything else) and is never merged
@@ -386,6 +396,7 @@ where
     elements.extend(bar);
     elements.extend(tweens);
     elements.extend(tween_backdrops);
+    elements.extend(stack_elements);
     elements.extend(indicator_elements);
     elements.extend(space_elements);
     // Per-window backdrop quads (see src/wallpaper.rs). Deliberately below
@@ -439,7 +450,7 @@ where
     use smithay::utils::{Physical, Point};
 
     let cfg = &state.config.indicators;
-    // A maximized window hides the grid entirely.
+    // A maximized group hides the grid entirely.
     if !cfg.enabled || opts.suppress_chrome || state.maximized.window().is_some() {
         return Vec::new();
     }
@@ -509,6 +520,79 @@ where
             Kind::Unspecified,
         )));
     }
+    out
+}
+
+/// The stack indicator: one solid mark per window of every stacked group on
+/// this output, the visible window's mark lit. Where and how they draw is all
+/// `[stack_indicator]` config; this only resolves colors and converts to
+/// physical pixels.
+fn stack_indicator_elements<R>(
+    state: &RubixState,
+    output: &smithay::output::Output,
+    opts: &ComposeOptions<'_>,
+) -> Vec<RubixRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem + GlesAccess,
+    R::TextureId: Texture + Clone + Send + 'static,
+{
+    use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
+    use smithay::backend::renderer::element::Kind;
+    use smithay::backend::renderer::Color32F;
+    use smithay::utils::{Physical, Point};
+
+    let cfg = &state.config.stack_indicator;
+    if !cfg.enabled || opts.suppress_chrome {
+        return Vec::new();
+    }
+    let Some(monitor_id) = output.user_data().get::<crate::state::MonitorId>().map(|m| m.0) else {
+        return Vec::new();
+    };
+    let Some(geo) = state.space.output_geometry(output) else { return Vec::new() };
+    let maximized = state.stack_views.iter().any(|v| v.monitor == monitor_id && v.maximized);
+    let name = output.name();
+    let palette = crate::bar_runtime::bar_palette(
+        state.theme(),
+        &state.config.bar.for_output(&name).style,
+        state.config.theme.sdr_white_nits,
+    );
+    let tint = |color, opacity: f32| {
+        let c = crate::bar_minimap::palette_color(color, &palette);
+        let a = c[3] * opacity;
+        Color32F::new(c[0] * a, c[1] * a, c[2] * a, a)
+    };
+    let active = tint(cfg.active_color, cfg.active_opacity);
+    let inactive = tint(cfg.inactive_color, cfg.inactive_opacity);
+    let gap_half = state.config.inner_gap / 2;
+
+    let mut buffers = state.stack_buffers.borrow_mut();
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    // A maximize covers the monitor, so it is the only stack worth marking.
+    for view in state.stack_views.iter().filter(|v| v.monitor == monitor_id && (v.maximized || !maximized)) {
+        let rects = crate::stack::mark_rects(view.rect, cfg, gap_half, view.order.len());
+        for (id, (x, y, w, h)) in view.order.iter().zip(rects) {
+            let color = if *id == view.top { active } else { inactive };
+            let x0 = ((x as f64 - geo.loc.x as f64) * opts.scale).round() as i32;
+            let y0 = ((y as f64 - geo.loc.y as f64) * opts.scale).round() as i32;
+            let x1 = ((x as f64 + w as f64 - geo.loc.x as f64) * opts.scale).round() as i32;
+            let y1 = ((y as f64 + h as f64 - geo.loc.y as f64) * opts.scale).round() as i32;
+            let size = ((x1 - x0).max(1), (y1 - y0).max(1));
+            let buffer = buffers
+                .entry((name.clone(), index))
+                .and_modify(|b| b.update(size, color))
+                .or_insert_with(|| SolidColorBuffer::new(size, color));
+            out.push(RubixRenderElement::Solid(SolidColorRenderElement::from_buffer(
+                buffer,
+                Point::<i32, Physical>::from((x0, y0)),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            )));
+            index += 1;
+        }
+    }
+    buffers.retain(|(n, i), _| *n != name || *i < index);
     out
 }
 

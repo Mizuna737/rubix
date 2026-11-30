@@ -218,6 +218,56 @@ pub struct Config {
     pub bar: BarConfig,
     /// Offscreen-content lines drawn in the outer gap. On by default.
     pub indicators: IndicatorsConfig,
+    /// The marks showing where you are in a stacked group. On by default.
+    pub stack_indicator: StackIndicatorConfig,
+}
+
+/// Which edge of a stacked group's rect its marks sit along.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum StackEdge {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// Whether the marks sit in the gap just outside the group's rect or inside it.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum StackPlacement {
+    #[default]
+    Gap,
+    Inside,
+}
+
+/// Where along its edge the row of marks sits.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum StackAlign {
+    Start,
+    #[default]
+    Center,
+    End,
+}
+
+/// Resolved `[stack_indicator]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StackIndicatorConfig {
+    pub enabled: bool,
+    pub edge: StackEdge,
+    pub placement: StackPlacement,
+    pub align: StackAlign,
+    /// Size of one mark along the edge, logical px.
+    pub mark_length: u32,
+    /// Size of one mark across the edge, logical px.
+    pub mark_thickness: u32,
+    /// Gap between neighboring marks, logical px.
+    pub spacing: u32,
+    /// Shift away from the group's edge, logical px: positive moves outward, negative inward.
+    pub offset: i32,
+    pub active_color: BarPaletteColor,
+    pub inactive_color: BarPaletteColor,
+    pub active_opacity: f32,
+    pub inactive_opacity: f32,
 }
 
 /// Resolved `[indicators]`.
@@ -904,7 +954,11 @@ pub struct Keybind {
     ctrl: bool,
     shift: bool,
     keysym: u32,
+    /// The first action of the chain: what chord echo and the map-cycle checks see.
     pub action: NavAction,
+    /// Every action in binding order (the first is `action`). Run in order,
+    /// stopping at the first one that applies; a plain bind is a chain of one.
+    pub chain: Vec<NavAction>,
 }
 
 impl Keybind {
@@ -923,6 +977,25 @@ impl Keybind {
 }
 
 // ---- deserialization (raw string form) ----
+
+/// A keybind's value: one action, or a list of them tried in order. Untagged,
+/// so `"Super+h" = "FocusWindowLeft"` and `"F14" = ["StackNext", "FocusWindowRight"]`
+/// both read without a wrapper.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawBinding {
+    One(NavAction),
+    Chain(Vec<NavAction>),
+}
+
+impl RawBinding {
+    fn into_chain(self) -> Vec<NavAction> {
+        match self {
+            RawBinding::One(action) => vec![action],
+            RawBinding::Chain(actions) => actions,
+        }
+    }
+}
 
 // No serde renames anywhere: config keys mirror the Rust identifiers exactly
 // (snake_case fields, PascalCase NavAction variants). The less translation
@@ -950,7 +1023,7 @@ struct RawConfig {
     // value is clamped to [80, 300] in `Config::resolve`.
     #[serde(default = "default_sdr_white_nits")]
     sdr_white_nits: f32,
-    keybinds: HashMap<String, NavAction>,
+    keybinds: HashMap<String, RawBinding>,
     // Optional: a config omitting `startup` parses fine (empty list = run nothing).
     #[serde(default)]
     startup: Vec<String>,
@@ -990,6 +1063,105 @@ struct RawConfig {
     bar: RawBar,
     #[serde(default)]
     indicators: RawIndicators,
+    #[serde(default)]
+    stack_indicator: RawStackIndicator,
+}
+
+#[derive(Deserialize)]
+struct RawStackIndicator {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    edge: StackEdge,
+    #[serde(default)]
+    placement: StackPlacement,
+    #[serde(default)]
+    align: StackAlign,
+    #[serde(default = "default_stack_mark_length")]
+    mark_length: u32,
+    #[serde(default = "default_stack_mark_thickness")]
+    mark_thickness: u32,
+    #[serde(default = "default_stack_spacing")]
+    spacing: u32,
+    #[serde(default)]
+    offset: i32,
+    #[serde(default = "default_stack_active_color")]
+    active_color: String,
+    #[serde(default = "default_stack_inactive_color")]
+    inactive_color: String,
+    #[serde(default = "default_stack_active_opacity")]
+    active_opacity: f32,
+    #[serde(default = "default_stack_inactive_opacity")]
+    inactive_opacity: f32,
+}
+
+impl Default for RawStackIndicator {
+    fn default() -> Self {
+        RawStackIndicator {
+            enabled: true,
+            edge: StackEdge::default(),
+            placement: StackPlacement::default(),
+            align: StackAlign::default(),
+            mark_length: default_stack_mark_length(),
+            mark_thickness: default_stack_mark_thickness(),
+            spacing: default_stack_spacing(),
+            offset: 0,
+            active_color: default_stack_active_color(),
+            inactive_color: default_stack_inactive_color(),
+            active_opacity: default_stack_active_opacity(),
+            inactive_opacity: default_stack_inactive_opacity(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_stack_mark_length() -> u32 {
+    16
+}
+fn default_stack_mark_thickness() -> u32 {
+    3
+}
+fn default_stack_spacing() -> u32 {
+    4
+}
+fn default_stack_active_color() -> String {
+    "accent".to_string()
+}
+fn default_stack_inactive_color() -> String {
+    "muted".to_string()
+}
+fn default_stack_active_opacity() -> f32 {
+    1.0
+}
+fn default_stack_inactive_opacity() -> f32 {
+    0.6
+}
+
+fn resolve_stack_color(field: &str, text: &str, fallback: BarPaletteColor) -> BarPaletteColor {
+    BarPaletteColor::parse(text).unwrap_or_else(|| {
+        note_config_problem(format!("stack_indicator.{field} {text:?} is not a theme color name or a hex color; using the default"));
+        fallback
+    })
+}
+
+fn resolve_stack_indicator(raw: RawStackIndicator) -> StackIndicatorConfig {
+    let opacity = |v: f32, default: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { default };
+    StackIndicatorConfig {
+        enabled: raw.enabled,
+        edge: raw.edge,
+        placement: raw.placement,
+        align: raw.align,
+        mark_length: raw.mark_length.max(1),
+        mark_thickness: raw.mark_thickness.max(1),
+        spacing: raw.spacing,
+        offset: raw.offset,
+        active_color: resolve_stack_color("active_color", &raw.active_color, BarPaletteColor::Accent),
+        inactive_color: resolve_stack_color("inactive_color", &raw.inactive_color, BarPaletteColor::Muted),
+        active_opacity: opacity(raw.active_opacity, 1.0),
+        inactive_opacity: opacity(raw.inactive_opacity, 0.6),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1581,7 +1753,7 @@ impl Config {
         let keybinds = raw
             .keybinds
             .into_iter()
-            .filter_map(|(chord, action)| parse_chord(&chord, action))
+            .filter_map(|(chord, binding)| parse_chord(&chord, binding.into_chain()))
             .collect();
 
         let outputs = raw
@@ -1641,6 +1813,7 @@ impl Config {
                 width: raw.indicators.width,
                 color: resolve_indicator_color(&raw.indicators.color),
             },
+            stack_indicator: resolve_stack_indicator(raw.stack_indicator),
         }
     }
 
@@ -1777,7 +1950,11 @@ fn parse_transform(transform: &str) -> Option<Transform> {
 /// Parse a chord like `"Alt+Return"` into a resolved [`Keybind`]. Modifier tokens
 /// are case-insensitive; the final token is an xkb keysym name. An unknown key
 /// name drops the bind (with a warning) rather than aborting startup.
-fn parse_chord(chord: &str, action: NavAction) -> Option<Keybind> {
+fn parse_chord(chord: &str, chain: Vec<NavAction>) -> Option<Keybind> {
+    let Some(action) = chain.first().cloned() else {
+        note_config_problem(format!("chord '{chord}' has an empty action list; ignoring bind"));
+        return None;
+    };
     let (mut logo, mut alt, mut ctrl, mut shift) = (false, false, false, false);
     let mut keysym = None;
 
@@ -1805,6 +1982,7 @@ fn parse_chord(chord: &str, action: NavAction) -> Option<Keybind> {
         shift,
         keysym: keysym?,
         action,
+        chain,
     })
 }
 
@@ -1887,6 +2065,11 @@ pub struct DecorationConfig {
     pub active: WindowStyle,
     pub inactive: WindowStyle,
     pub rules: Vec<BorderRule>,
+    /// Layered over the resolved style (after the rules) for a focused /
+    /// unfocused window that sits in a stacked group. Empty by default, which
+    /// leaves a stacked window dressed exactly like an unstacked one.
+    pub stacked_active: StyleOverride,
+    pub stacked_inactive: StyleOverride,
     /// Opacity for a window covered by others. `1.0` (the default) disables
     /// the whole occlusion check, including its per-frame geometry work.
     pub obscured_opacity: f32,
@@ -2179,6 +2362,23 @@ impl DecorationConfig {
         effects_locked: bool,
         theme_color: Option<Color32F>,
     ) -> WindowStyle {
+        self.style_for_stacked(app_id, title, focused, effects_locked, theme_color, false)
+    }
+
+    /// `style_for_themed` for a window that may sit in a stacked group.
+    ///
+    /// The stacked override goes on after every rule, so a stack looks like a
+    /// stack whichever app is in it; a field it leaves unset keeps whatever the
+    /// base style and rules produced. The lock pins below still win last.
+    pub fn style_for_stacked(
+        &self,
+        app_id: Option<&str>,
+        title: Option<&str>,
+        focused: bool,
+        effects_locked: bool,
+        theme_color: Option<Color32F>,
+        stacked: bool,
+    ) -> WindowStyle {
         let mut style = if focused { self.active.clone() } else { self.inactive.clone() };
         if let Some(themed) = theme_color {
             style.color = Color32F::new(themed.r(), themed.g(), themed.b(), style.color.a());
@@ -2188,6 +2388,10 @@ impl DecorationConfig {
                 let over = if focused { &rule.active } else { &rule.inactive };
                 over.apply(&mut style);
             }
+        }
+        if stacked {
+            let over = if focused { &self.stacked_active } else { &self.stacked_inactive };
+            over.apply(&mut style);
         }
         if effects_locked {
             style.opacity = 1.0;
@@ -2266,6 +2470,53 @@ struct RawDecoration {
     effect_depth: f32,
     #[serde(default = "default_effect_fps")]
     effect_fps: u32,
+    // Stacked-group overrides, layered over the resolved active/inactive style
+    // for windows in a stacked group. All optional: unset falls back to the
+    // non-stacked value, so an untouched config looks the same.
+    #[serde(default)]
+    stacked_active_color: Option<String>,
+    #[serde(default)]
+    stacked_active_luminance_nits: Option<f32>,
+    #[serde(default)]
+    stacked_active_glow_margin: Option<u32>,
+    #[serde(default)]
+    stacked_active_opacity: Option<f32>,
+    #[serde(default)]
+    stacked_active_backdrop_tonemap: Option<bool>,
+    #[serde(default)]
+    stacked_active_backdrop_blur: Option<bool>,
+    #[serde(default)]
+    stacked_active_refract: Option<bool>,
+    #[serde(default)]
+    stacked_active_effect: Option<BorderEffect>,
+    #[serde(default)]
+    stacked_active_effect_luminance_nits: Option<f32>,
+    #[serde(default)]
+    stacked_inactive_color: Option<String>,
+    #[serde(default)]
+    stacked_inactive_luminance_nits: Option<f32>,
+    #[serde(default)]
+    stacked_inactive_glow_margin: Option<u32>,
+    #[serde(default)]
+    stacked_inactive_opacity: Option<f32>,
+    #[serde(default)]
+    stacked_inactive_backdrop_tonemap: Option<bool>,
+    #[serde(default)]
+    stacked_inactive_backdrop_blur: Option<bool>,
+    #[serde(default)]
+    stacked_inactive_refract: Option<bool>,
+    #[serde(default)]
+    stacked_inactive_effect: Option<BorderEffect>,
+    #[serde(default)]
+    stacked_inactive_effect_luminance_nits: Option<f32>,
+    #[serde(default)]
+    stacked_glow_falloff: Option<f32>,
+    #[serde(default)]
+    stacked_effect_speed: Option<f32>,
+    #[serde(default)]
+    stacked_effect_depth: Option<f32>,
+    #[serde(default)]
+    stacked_effect_fps: Option<u32>,
     // Singular to match the `[[decoration.rule]]` array-of-tables header
     // exactly, same convention as `[[output]]`.
     #[serde(default)]
@@ -2306,6 +2557,28 @@ impl Default for RawDecoration {
             inactive_effect_luminance_nits: None,
             effect_depth: default_effect_depth(),
             effect_fps: default_effect_fps(),
+            stacked_active_color: None,
+            stacked_active_luminance_nits: None,
+            stacked_active_glow_margin: None,
+            stacked_active_opacity: None,
+            stacked_active_backdrop_tonemap: None,
+            stacked_active_backdrop_blur: None,
+            stacked_active_refract: None,
+            stacked_active_effect: None,
+            stacked_active_effect_luminance_nits: None,
+            stacked_inactive_color: None,
+            stacked_inactive_luminance_nits: None,
+            stacked_inactive_glow_margin: None,
+            stacked_inactive_opacity: None,
+            stacked_inactive_backdrop_tonemap: None,
+            stacked_inactive_backdrop_blur: None,
+            stacked_inactive_refract: None,
+            stacked_inactive_effect: None,
+            stacked_inactive_effect_luminance_nits: None,
+            stacked_glow_falloff: None,
+            stacked_effect_speed: None,
+            stacked_effect_depth: None,
+            stacked_effect_fps: None,
             rule: Vec::new(),
         }
     }
@@ -3013,7 +3286,40 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
         })
         .collect::<Vec<BorderRule>>();
 
+    let stacked_active = StyleOverride {
+        color: raw.stacked_active_color.as_deref().map(|c| resolve_color(c, active_fallback)),
+        luminance_nits: raw.stacked_active_luminance_nits.map(|n| resolve_luminance(Some(n))),
+        glow_margin: raw.stacked_active_glow_margin,
+        glow_falloff: raw.stacked_glow_falloff,
+        opacity: raw.stacked_active_opacity.map(resolve_opacity),
+        backdrop_tonemap: raw.stacked_active_backdrop_tonemap,
+        backdrop_blur: raw.stacked_active_backdrop_blur,
+        refract: raw.stacked_active_refract,
+        effect: raw.stacked_active_effect,
+        effect_speed: raw.stacked_effect_speed.map(resolve_effect_speed),
+        effect_luminance_nits: raw.stacked_active_effect_luminance_nits.map(|n| resolve_luminance(Some(n))),
+        effect_depth: raw.stacked_effect_depth.map(resolve_effect_depth),
+        effect_fps: raw.stacked_effect_fps.map(resolve_effect_fps),
+    };
+    let stacked_inactive = StyleOverride {
+        color: raw.stacked_inactive_color.as_deref().map(|c| resolve_color(c, inactive_fallback)),
+        luminance_nits: raw.stacked_inactive_luminance_nits.map(|n| resolve_luminance(Some(n))),
+        glow_margin: raw.stacked_inactive_glow_margin,
+        glow_falloff: raw.stacked_glow_falloff,
+        opacity: raw.stacked_inactive_opacity.map(resolve_opacity),
+        backdrop_tonemap: raw.stacked_inactive_backdrop_tonemap,
+        backdrop_blur: raw.stacked_inactive_backdrop_blur,
+        refract: raw.stacked_inactive_refract,
+        effect: raw.stacked_inactive_effect,
+        effect_speed: raw.stacked_effect_speed.map(resolve_effect_speed),
+        effect_luminance_nits: raw.stacked_inactive_effect_luminance_nits.map(|n| resolve_luminance(Some(n))),
+        effect_depth: raw.stacked_effect_depth.map(resolve_effect_depth),
+        effect_fps: raw.stacked_effect_fps.map(resolve_effect_fps),
+    };
+
     let any_effect = raw.active_effect != BorderEffect::None
+        || stacked_active.effect.is_some_and(|e| e != BorderEffect::None)
+        || stacked_inactive.effect.is_some_and(|e| e != BorderEffect::None)
         || raw.inactive_effect != BorderEffect::None
         || rules.iter().any(|r| {
             r.active.effect.is_some_and(|e| e != BorderEffect::None)
@@ -3054,6 +3360,8 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
             effect_fps: resolve_effect_fps(raw.effect_fps),
         },
         rules,
+        stacked_active,
+        stacked_inactive,
         obscured_opacity: resolve_opacity(raw.obscured_opacity),
         obscured_threshold: resolve_opacity(raw.obscured_threshold),
         backdrop_blur_radius: raw.backdrop_blur_radius,

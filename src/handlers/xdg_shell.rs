@@ -574,7 +574,27 @@ impl RubixState {
         let focused_id = self.focused_window_id();
         let Some(monitor) = self.workspace.active_monitor() else { return };
         let Some(bounds) = self.output_bounds_for(monitor.id) else { return };
-        let Some(target) = find_target_by_direction(monitor, bounds, focused_id, direction) else { return };
+        let Some(mut target) = find_target_by_direction(monitor, bounds, focused_id, direction) else { return };
+        // A stacked group's windows all share one rect, but the cube still sees
+        // their tiles: stepping off the shown window must not land on a hidden
+        // sibling, and entering another stack must land on the window it shows.
+        if let Some(view) = focused_id.and_then(|id| self.stack_views.iter().find(|v| v.order.contains(&id))) {
+            for _ in 0..view.order.len() {
+                match target.window {
+                    Some(w) if view.order.contains(&w) => {
+                        let Some(next) = find_target_by_direction(monitor, bounds, Some(w), direction) else { return };
+                        target = next;
+                    }
+                    _ => break,
+                }
+            }
+            if target.window.is_some_and(|w| view.order.contains(&w)) {
+                return;
+            }
+        }
+        if let Some(view) = target.window.and_then(|w| self.stack_views.iter().find(|v| v.order.contains(&w))) {
+            target.window = Some(view.top);
+        }
 
         let Some(monitor) = self.workspace.active_monitor_mut() else { return };
         // Reveal first, THEN place the cursor: the rotation branch relocates the

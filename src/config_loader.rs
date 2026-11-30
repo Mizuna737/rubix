@@ -356,6 +356,28 @@ const DECORATION_SCHEMA: &[(&str, Schema)] = &[
     ("inactive_effect_luminance_nits", Schema::Leaf),
     ("effect_depth", Schema::Leaf),
     ("effect_fps", Schema::Leaf),
+    ("stacked_active_color", Schema::Leaf),
+    ("stacked_active_luminance_nits", Schema::Leaf),
+    ("stacked_active_glow_margin", Schema::Leaf),
+    ("stacked_active_opacity", Schema::Leaf),
+    ("stacked_active_backdrop_tonemap", Schema::Leaf),
+    ("stacked_active_backdrop_blur", Schema::Leaf),
+    ("stacked_active_refract", Schema::Leaf),
+    ("stacked_active_effect", Schema::Leaf),
+    ("stacked_active_effect_luminance_nits", Schema::Leaf),
+    ("stacked_inactive_color", Schema::Leaf),
+    ("stacked_inactive_luminance_nits", Schema::Leaf),
+    ("stacked_inactive_glow_margin", Schema::Leaf),
+    ("stacked_inactive_opacity", Schema::Leaf),
+    ("stacked_inactive_backdrop_tonemap", Schema::Leaf),
+    ("stacked_inactive_backdrop_blur", Schema::Leaf),
+    ("stacked_inactive_refract", Schema::Leaf),
+    ("stacked_inactive_effect", Schema::Leaf),
+    ("stacked_inactive_effect_luminance_nits", Schema::Leaf),
+    ("stacked_glow_falloff", Schema::Leaf),
+    ("stacked_effect_speed", Schema::Leaf),
+    ("stacked_effect_depth", Schema::Leaf),
+    ("stacked_effect_fps", Schema::Leaf),
     ("rule", Schema::ArrayOfTables(RULE_SCHEMA)),
 ];
 
@@ -571,6 +593,21 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
 const INDICATORS_SCHEMA: &[(&str, Schema)] =
     &[("enabled", Schema::Leaf), ("width", Schema::Leaf), ("color", Schema::Leaf)];
 
+const STACK_INDICATOR_SCHEMA: &[(&str, Schema)] = &[
+    ("enabled", Schema::Leaf),
+    ("edge", Schema::Leaf),
+    ("placement", Schema::Leaf),
+    ("align", Schema::Leaf),
+    ("mark_length", Schema::Leaf),
+    ("mark_thickness", Schema::Leaf),
+    ("spacing", Schema::Leaf),
+    ("offset", Schema::Leaf),
+    ("active_color", Schema::Leaf),
+    ("inactive_color", Schema::Leaf),
+    ("active_opacity", Schema::Leaf),
+    ("inactive_opacity", Schema::Leaf),
+];
+
 const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("layout", Schema::Table(LAYOUT_SCHEMA)),
     ("animation", Schema::Table(ANIMATION_SCHEMA)),
@@ -587,6 +624,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("theme", Schema::Table(THEME_SCHEMA)),
     ("bar", Schema::Table(BAR_SCHEMA)),
     ("indicators", Schema::Table(INDICATORS_SCHEMA)),
+    ("stack_indicator", Schema::Table(STACK_INDICATOR_SCHEMA)),
 ];
 
 /// Report every key in `table` that `RawConfig` does not recognise, naming

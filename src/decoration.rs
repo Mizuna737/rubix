@@ -560,12 +560,14 @@ pub(crate) fn style_for_window(state: &RubixState, id: u32, covered: f32) -> Win
     let theme_color = state
         .theme_border_colors
         .map(|(focused_color, unfocused_color)| if focused { focused_color } else { unfocused_color });
-    let mut style = deco.style_for_themed(
+    let stacked = state.stack_views.iter().any(|v| v.order.contains(&id));
+    let mut style = deco.style_for_stacked(
         app_id.as_deref(),
         title.as_deref(),
         focused,
         locked,
         theme_color,
+        stacked,
     );
     // `min`, not assignment: a window a rule already made more transparent
     // stays that way, and being covered can only ever fade it further. That

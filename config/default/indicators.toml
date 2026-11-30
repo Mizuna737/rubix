@@ -10,3 +10,41 @@ width = 2
 
 # Line color, "#rgb", "#rrggbb" or "#rrggbbaa".
 color = "#ffffff"
+
+# Marks showing where you are in a stacked group (ToggleStack, or a maximized
+# group): one mark per window in the group's order, with the visible window's
+# mark lit. Live: edit + save takes effect immediately.
+[stack_indicator]
+enabled = true
+
+# Which edge of the group the row of marks sits along: "Top", "Bottom", "Left"
+# or "Right".
+edge = "Top"
+
+# "Gap" draws the marks in the gap just outside the group; "Inside" draws them
+# inside the group's rect, over the top window's edge.
+placement = "Gap"
+
+# Where along the edge the row sits: "Start", "Center" or "End".
+align = "Center"
+
+# Size of one mark along the edge, and across it, in logical pixels. Equal
+# values make squares.
+mark_length = 16
+mark_thickness = 3
+
+# Gap between neighboring marks, in logical pixels.
+spacing = 4
+
+# Shift away from the group's edge in logical pixels: positive moves outward,
+# negative inward.
+offset = 0
+
+# The visible window's mark and the others'. A theme color name ("foreground",
+# "accent", "muted", "glow", which follow the wallpaper theme) or a hex color.
+active_color = "accent"
+inactive_color = "muted"
+
+# Opacity of each, 0.0 to 1.0.
+active_opacity = 1.0
+inactive_opacity = 0.6
