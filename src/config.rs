@@ -377,6 +377,11 @@ pub struct LearnConfig {
     pub key_opacity: f32,
     pub highlight_color: LearnColor,
     pub highlight_opacity: f32,
+    /// Color of the Remap, Modifier and Typing group labels.
+    pub role_color: LearnColor,
+    pub remap_label: String,
+    pub modifier_label: String,
+    pub typing_label: String,
 }
 
 impl Default for LearnConfig {
@@ -415,6 +420,10 @@ struct RawLearn {
     key_opacity: f32,
     highlight_color: String,
     highlight_opacity: f32,
+    role_color: String,
+    remap_label: String,
+    modifier_label: String,
+    typing_label: String,
 }
 
 impl Default for RawLearn {
@@ -447,6 +456,10 @@ impl Default for RawLearn {
             key_opacity: 0.25,
             highlight_color: "accent".to_string(),
             highlight_opacity: 0.3,
+            role_color: "accent".to_string(),
+            remap_label: "Remap".to_string(),
+            modifier_label: "Modifier".to_string(),
+            typing_label: "Typing".to_string(),
         }
     }
 }
@@ -460,6 +473,7 @@ fn resolve_learn(raw: RawLearn) -> LearnConfig {
     };
     let fraction = |v: f32, lo: f32, default: f32| if v.is_finite() { v.clamp(lo, 1.0) } else { default };
     let length = |v: f32, default: f32| if v.is_finite() { v.max(0.0) } else { default };
+    let label = |text: String, default: &str| if text.trim().is_empty() { default.to_owned() } else { text };
     use BarPaletteColor::*;
     LearnConfig {
         output: raw.output,
@@ -489,6 +503,10 @@ fn resolve_learn(raw: RawLearn) -> LearnConfig {
         key_opacity: fraction(raw.key_opacity, 0.0, 0.25),
         highlight_color: color("highlight_color", &raw.highlight_color, LearnColor::Palette(Accent)),
         highlight_opacity: fraction(raw.highlight_opacity, 0.0, 0.3),
+        role_color: color("role_color", &raw.role_color, LearnColor::Palette(Accent)),
+        remap_label: label(raw.remap_label, "Remap"),
+        modifier_label: label(raw.modifier_label, "Modifier"),
+        typing_label: label(raw.typing_label, "Typing"),
     }
 }
 
@@ -2719,6 +2737,15 @@ fn resolve_typing_table(
         out.insert(code, kind.map(|kind| TypingSpec { kind, term_ms: term, streak_ms: key.streak_ms, dwell_ms: key.dwell_ms }));
     }
     out
+}
+
+/// Whether the config loader would accept `key = value` in a `[typing]` key
+/// table; the error is its message.
+pub(crate) fn validate_typing_entry(key: &str, value: &toml::Value) -> Result<(), String> {
+    let raw = RawTypingKey::deserialize(value.clone()).map_err(|e| e.to_string())?;
+    let mut problems = Vec::new();
+    let table = resolve_typing_table(HashMap::from([(key.to_owned(), raw)]), "typing", &mut problems);
+    if table.is_empty() || !problems.is_empty() { Err(problems.join("; ")) } else { Ok(()) }
 }
 
 struct BindTable {

@@ -7,7 +7,8 @@ use crate::bar_modules::BarPalette;
 use crate::bar_scene::{BarScene, FontStyle, ItemKind, LocalRect, Rgba};
 use crate::config::{LearnColor, LearnConfig};
 use crate::device_profile::{DeviceProfile, KeyShape};
-use crate::learn::{LearnState, Screen};
+use crate::learn_rows::Group;
+use crate::learn::{typing_items, EntryStep, LearnState, Screen};
 
 pub(crate) struct LearnColors {
     pub backdrop: Rgba,
@@ -17,6 +18,8 @@ pub(crate) struct LearnColors {
     pub muted: Rgba,
     pub key: Rgba,
     pub highlight: Rgba,
+    /// The Remap, Modifier and Typing labels.
+    pub role: Rgba,
     /// `highlight` at its row-tint opacity.
     pub tint: Rgba,
 }
@@ -36,6 +39,7 @@ pub(crate) fn resolve_colors(cfg: &LearnConfig, surface: Rgba, palette: &BarPale
         muted: pick(cfg.muted_color),
         key: faded(pick(cfg.key_color), cfg.key_opacity),
         highlight,
+        role: pick(cfg.role_color),
         tint: faded(highlight, cfg.highlight_opacity),
     }
 }
@@ -160,6 +164,9 @@ pub(crate) fn learn_scene(inp: &SceneInputs) -> BarScene {
         Screen::Browse { .. } => "Any key or button: inspect   Up/Down: slot   Enter: assign   Delete: clear   Esc: close",
         Screen::Choose { .. } => "Type to filter   Up/Down: move   Enter: pick   Esc: back",
         Screen::Param { .. } | Screen::Script { .. } | Screen::Name { .. } => "Type the text   Enter: confirm   Esc: back",
+        Screen::TypingChoose { .. } => "Up/Down: move   Enter: pick   Esc: back",
+        Screen::Entry { step: EntryStep::RemapTarget, .. } => "Press the target key or type its name   Enter: confirm   Esc: back",
+        Screen::Entry { .. } => "Type the text   Enter: confirm   Esc: back",
     };
     let hint_y = inner.y + inner.h - line_h;
     p.text(KEY_HINT, inner.x, hint_y, &fit(hint, inner.w, &inp.font, inp.measure), colors.muted, &inp.font);
@@ -231,6 +238,16 @@ fn paint_picture(p: &mut Painter, area: LocalRect) {
     }
 }
 
+/// A group's heading, with the three configurable ones taken from `[learn]`.
+fn group_label<'a>(cfg: &'a LearnConfig, group: Group) -> &'a str {
+    match group {
+        Group::Remap => &cfg.remap_label,
+        Group::Role => &cfg.modifier_label,
+        Group::Typing => &cfg.typing_label,
+        other => other.label(),
+    }
+}
+
 fn paint_screen(p: &mut Painter, area: LocalRect, line_h: f32) {
     let (cfg, colors, state) = (p.inp.cfg, p.inp.colors, p.inp.state);
     let font = p.inp.font.clone();
@@ -248,14 +265,15 @@ fn paint_screen(p: &mut Painter, area: LocalRect, line_h: f32) {
         Screen::Browse { cursor } => {
             let visible = ((area.h / row_h) as usize).clamp(1, cfg.max_rows);
             let start = cursor.saturating_sub(visible - 1).min(state.rows.len().saturating_sub(visible));
-            let label_w = state.rows.iter().map(|r| measure(r.group.label(), &font).0).fold(0.0_f32, f32::max) + cfg.padding;
+            let label_w = state.rows.iter().map(|r| measure(group_label(cfg, r.group), &font).0).fold(0.0_f32, f32::max) + cfg.padding;
             if let Some(i) = cursor.checked_sub(start).filter(|_| state.rows.get(*cursor).is_some_and(|r| r.editable)) {
                 p.shape(KEY_CURSOR_ROW, LocalRect::new(area.x, y + i as f32 * row_h, area.w, row_h), cfg.key_radius, colors.tint);
             }
             for row in state.rows.iter().skip(start).take(visible) {
                 let ty = y + cfg.row_padding;
                 let dim = if row.shadowed { colors.muted } else { colors.text };
-                put(p, ty, area.x + cfg.row_padding, 0, row.group.label(), colors.muted, line);
+                let label_color = if matches!(row.group, Group::Remap | Group::Role | Group::Typing) { colors.role } else { colors.muted };
+                put(p, ty, area.x + cfg.row_padding, 0, group_label(cfg, row.group), label_color, line);
                 let mut x = area.x + cfg.row_padding + label_w;
                 if row.chord.contains('+') {
                     let w = put(p, ty, x, 1, &row.chord, colors.highlight, line).0;
@@ -316,6 +334,25 @@ fn paint_screen(p: &mut Painter, area: LocalRect, line_h: f32) {
             let heading = format!("Assign {} {}", row.chord, row.group.label());
             y += put(p, y, area.x, 0, &fit(&heading, area.w, &font, measure), colors.text, line).1 + cfg.row_padding;
             y += put(p, y, area.x, 1, "Command to run (through sh -c)", colors.muted, line).1 + cfg.row_padding;
+            put(p, y, area.x, 2, &fit(&format!("> {}|", field.text), area.w, &font, measure), colors.highlight, line);
+        }
+        Screen::TypingChoose { row, cursor, .. } => {
+            let heading = format!("Typing for {}", row.chord);
+            y += put(p, y, area.x, 0, &fit(&heading, area.w, &font, measure), colors.text, line).1 + cfg.row_padding;
+            line += 1;
+            let items = typing_items(row);
+            let current = (*cursor).min(items.len() - 1);
+            p.shape(KEY_CURSOR_ROW, LocalRect::new(area.x, y + current as f32 * row_h, area.w, row_h), cfg.key_radius, colors.tint);
+            for (label, _) in &items {
+                put(p, y + cfg.row_padding, area.x + cfg.row_padding, 0, &fit(label, area.w - 2.0 * cfg.row_padding, &font, measure), colors.text, line);
+                y += row_h;
+                line += 1;
+            }
+        }
+        Screen::Entry { row, step, field, .. } => {
+            let heading = format!("{} {}", group_label(cfg, row.group), row.chord);
+            y += put(p, y, area.x, 0, &fit(&heading, area.w, &font, measure), colors.text, line).1 + cfg.row_padding;
+            y += put(p, y, area.x, 1, &fit(step.prompt(), area.w, &font, measure), colors.muted, line).1 + cfg.row_padding;
             put(p, y, area.x, 2, &fit(&format!("> {}|", field.text), area.w, &font, measure), colors.highlight, line);
         }
         Screen::Name { field, .. } => {

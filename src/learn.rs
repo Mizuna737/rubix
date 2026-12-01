@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::device_profile::DeviceProfile;
 use crate::input::NavAction;
-use crate::learn_rows::Row;
+use crate::learn_rows::{Group, Row};
 
 // ---- text field ----
 
@@ -246,14 +246,91 @@ pub(crate) struct DeviceCard {
     pub seen: Vec<u16>,
 }
 
+/// What a one-line field of the remap, role and typing editors is asking for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EntryStep {
+    /// The key to remap to: typed, or captured from the pressed key.
+    RemapTarget,
+    LongChord,
+    RoleName,
+    /// The role's name is settled; ask for the real modifier it also holds.
+    RoleAlso(String),
+}
+
+impl EntryStep {
+    pub(crate) fn prompt(&self) -> &'static str {
+        match self {
+            EntryStep::RemapTarget => "Press the key to remap to (on this device), or type its name",
+            EntryStep::LongChord => "Key sent on a long press, e.g. f1 or Control+x",
+            EntryStep::RoleName => "Modifier name, e.g. M5",
+            EntryStep::RoleAlso(_) => "Real modifier it also holds (Super, Alt, Control, Shift); empty for none",
+        }
+    }
+}
+
+/// The real modifiers a hold key can become.
+pub(crate) const HOLD_MODS: [&str; 4] = ["Shift", "Control", "Alt", "Super"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TypingChoice {
+    Hold(&'static str),
+    Long,
+    /// Drop the entry: the key types normally.
+    Remove,
+}
+
+/// The typing editor's list for `row`.
+pub(crate) fn typing_items(row: &Row) -> Vec<(String, TypingChoice)> {
+    let mut items: Vec<(String, TypingChoice)> = HOLD_MODS.iter().map(|m| (format!("Hold: acts as {m}"), TypingChoice::Hold(m))).collect();
+    items.push(("Long press: sends another key...".to_owned(), TypingChoice::Long));
+    if row.source.is_some() {
+        items.push(("None: type normally (remove the entry)".to_owned(), TypingChoice::Remove));
+    }
+    items
+}
+
+/// The typing entry for `row` with a new behavior, keeping the timings that still apply.
+pub(crate) fn typing_value(row: &Row, choice: &TypingChoice, chord: &str) -> toml::Value {
+    let mut table = toml::Table::new();
+    let (term_key, kind_key, kind_value) = match choice {
+        TypingChoice::Hold(m) => ("tapping_term_ms", "hold", (*m).to_owned()),
+        _ => ("long_ms", "long", chord.to_owned()),
+    };
+    if let Some(old) = row.current.as_ref().and_then(toml::Value::as_table) {
+        for key in [term_key, "streak_ms", "dwell_ms"] {
+            if let Some(v) = old.get(key) {
+                table.insert(key.to_owned(), v.clone());
+            }
+        }
+    }
+    table.insert(kind_key.to_owned(), toml::Value::String(kind_value));
+    toml::Value::Table(table)
+}
+
+/// A modifier role's value: the name alone, or `{ name, also }`.
+pub(crate) fn role_value(name: &str, also: &str) -> toml::Value {
+    if also.is_empty() {
+        return toml::Value::String(name.to_owned());
+    }
+    let mut table = toml::Table::new();
+    table.insert("name".to_owned(), toml::Value::String(name.to_owned()));
+    table.insert("also".to_owned(), toml::Value::String(also.to_owned()));
+    toml::Value::Table(table)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Screen {
     Browse { cursor: usize },
     Choose { row: Row, filter: TextField, cursor: usize, chain: Option<Vec<NavAction>>, browse_cursor: usize },
     Param { row: Row, name: &'static str, prompt: &'static str, field: TextField, chain: Option<Vec<NavAction>>, browse_cursor: usize },
     Script { row: Row, field: TextField, chain: Option<Vec<NavAction>>, browse_cursor: usize },
-    /// The device has no file of its own: ask what to call the new one.
-    Name { row: Row, chain: Vec<NavAction>, field: TextField, browse_cursor: usize },
+    /// The device has no file of its own: ask what to call the new one. `entry` is
+    /// the value of a remap, role or typing row; `chain` that of a binding.
+    Name { row: Row, chain: Vec<NavAction>, entry: Option<toml::Value>, field: TextField, browse_cursor: usize },
+    /// Pick what a typing key does.
+    TypingChoose { row: Row, cursor: usize, browse_cursor: usize },
+    /// A remap target, a long-press chord or a modifier role.
+    Entry { row: Row, step: EntryStep, field: TextField, browse_cursor: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +350,9 @@ pub(crate) enum WriteRequest {
     Clear { row: Row },
     /// The chain goes into a new `<stem>.toml`.
     NewFile { row: Row, chain: Vec<NavAction>, stem: String },
+    /// A remap, role or typing value, validated: set it where the row lives, or in the device's table.
+    SetEntry { row: Row, value: toml::Value },
+    NewFileEntry { row: Row, value: toml::Value, stem: String },
 }
 
 #[derive(Clone, Debug)]
@@ -356,8 +436,8 @@ impl LearnState {
     pub(crate) fn field(&self) -> Option<&TextField> {
         match &self.screen {
             Screen::Choose { filter, .. } => Some(filter),
-            Screen::Param { field, .. } | Screen::Script { field, .. } | Screen::Name { field, .. } => Some(field),
-            Screen::Browse { .. } => None,
+            Screen::Param { field, .. } | Screen::Script { field, .. } | Screen::Name { field, .. } | Screen::Entry { field, .. } => Some(field),
+            Screen::Browse { .. } | Screen::TypingChoose { .. } => None,
         }
     }
 
@@ -405,7 +485,7 @@ impl LearnState {
                 }
                 Outcome::Stay
             }
-            Screen::Name { row, chain, mut field, browse_cursor } => {
+            Screen::Name { row, chain, entry, mut field, browse_cursor } => {
                 match key {
                     LearnKey::Escape => self.screen = Screen::Browse { cursor: browse_cursor },
                     LearnKey::Enter => {
@@ -414,15 +494,21 @@ impl LearnState {
                             return Outcome::Stay;
                         };
                         self.screen = Screen::Browse { cursor: browse_cursor };
-                        return Outcome::Write(Box::new(WriteRequest::NewFile { row, chain, stem }));
+                        let request = match entry {
+                            Some(value) => WriteRequest::NewFileEntry { row, value, stem },
+                            None => WriteRequest::NewFile { row, chain, stem },
+                        };
+                        return Outcome::Write(Box::new(request));
                     }
                     other => {
                         edit(&mut field, other);
-                        self.screen = Screen::Name { row, chain, field, browse_cursor };
+                        self.screen = Screen::Name { row, chain, entry, field, browse_cursor };
                     }
                 }
                 Outcome::Stay
             }
+            Screen::TypingChoose { row, cursor, browse_cursor } => self.typing_key(key, row, cursor, browse_cursor),
+            Screen::Entry { row, step, field, browse_cursor } => self.entry_key(key, row, step, field, browse_cursor),
         }
     }
 
@@ -432,8 +518,20 @@ impl LearnState {
             LearnKey::Up => self.step_cursor(false),
             LearnKey::Down => self.step_cursor(true),
             LearnKey::Enter => {
-                if let Some(row) = self.rows.get(cursor).filter(|r| r.editable) {
-                    self.screen = Screen::Choose { row: row.clone(), filter: TextField::default(), cursor: 0, chain: None, browse_cursor: cursor };
+                if let Some(row) = self.rows.get(cursor).filter(|r| r.editable).cloned() {
+                    self.notice = None;
+                    self.screen = match row.group {
+                        Group::Remap => {
+                            let target = row.current.as_ref().and_then(toml::Value::as_str).unwrap_or("");
+                            Screen::Entry { field: TextField::with(target), row, step: EntryStep::RemapTarget, browse_cursor: cursor }
+                        }
+                        Group::Role => {
+                            let name = row.current.as_ref().and_then(crate::learn_rows::modifier_parts).map_or_else(String::new, |(n, _)| n);
+                            Screen::Entry { field: TextField::with(&name), row, step: EntryStep::RoleName, browse_cursor: cursor }
+                        }
+                        Group::Typing => Screen::TypingChoose { row, cursor: 0, browse_cursor: cursor },
+                        _ => Screen::Choose { row, filter: TextField::default(), cursor: 0, chain: None, browse_cursor: cursor },
+                    };
                 }
             }
             LearnKey::Backspace | LearnKey::Delete => {
@@ -444,6 +542,124 @@ impl LearnState {
             LearnKey::Char(_) => {}
         }
         Outcome::Stay
+    }
+
+    fn typing_key(&mut self, key: LearnKey, row: Row, cursor: usize, browse_cursor: usize) -> Outcome {
+        let items = typing_items(&row);
+        let last = items.len() - 1;
+        match key {
+            LearnKey::Escape => self.screen = Screen::Browse { cursor: browse_cursor },
+            LearnKey::Up => self.screen = Screen::TypingChoose { row, cursor: cursor.saturating_sub(1), browse_cursor },
+            LearnKey::Down => self.screen = Screen::TypingChoose { row, cursor: (cursor + 1).min(last), browse_cursor },
+            LearnKey::Enter => match &items[cursor.min(last)].1 {
+                TypingChoice::Remove => {
+                    self.screen = Screen::Browse { cursor: browse_cursor };
+                    return Outcome::Write(Box::new(WriteRequest::Clear { row }));
+                }
+                TypingChoice::Long => {
+                    let chord = row.current.as_ref().and_then(|v| v.get("long")).and_then(toml::Value::as_str).unwrap_or("").to_owned();
+                    self.screen = Screen::Entry { field: TextField::with(&chord), row, step: EntryStep::LongChord, browse_cursor };
+                }
+                choice => {
+                    let value = typing_value(&row, choice, "");
+                    return self.settle_entry(row, value, browse_cursor);
+                }
+            },
+            _ => {}
+        }
+        Outcome::Stay
+    }
+
+    fn entry_key(&mut self, key: LearnKey, row: Row, step: EntryStep, mut field: TextField, browse_cursor: usize) -> Outcome {
+        match key {
+            LearnKey::Escape => self.screen = Screen::Browse { cursor: browse_cursor },
+            LearnKey::Enter => {
+                let text = field.text.trim().to_owned();
+                let stay = |s: &mut Self, row: Row, step: EntryStep, field: TextField| s.screen = Screen::Entry { row, step, field, browse_cursor };
+                if text.is_empty() && !matches!(step, EntryStep::RoleAlso(_)) {
+                    stay(self, row, step, field);
+                    return Outcome::Stay;
+                }
+                match &step {
+                    EntryStep::RoleName => {
+                        let valid = crate::input_bindings::validate_modifier_entry(&row.trigger, &toml::Value::String(text.clone()));
+                        if let Err(e) = valid {
+                            self.notice = Some(e);
+                            stay(self, row, step, field);
+                            return Outcome::Stay;
+                        }
+                        let also = row.current.as_ref().and_then(crate::learn_rows::modifier_parts).and_then(|(_, a)| a).unwrap_or_default();
+                        self.notice = None;
+                        self.screen = Screen::Entry { row, step: EntryStep::RoleAlso(text), field: TextField::with(&also), browse_cursor };
+                        return Outcome::Stay;
+                    }
+                    EntryStep::RoleAlso(name) => {
+                        let value = role_value(name, &text);
+                        return self.settle_entry_or_stay(row, step.clone(), field, value, browse_cursor);
+                    }
+                    EntryStep::RemapTarget => {
+                        let value = toml::Value::String(text);
+                        return self.settle_entry_or_stay(row, step, field, value, browse_cursor);
+                    }
+                    EntryStep::LongChord => {
+                        let value = typing_value(&row, &TypingChoice::Long, &text);
+                        return self.settle_entry_or_stay(row, step, field, value, browse_cursor);
+                    }
+                }
+            }
+            other => {
+                edit(&mut field, other);
+                self.screen = Screen::Entry { row, step, field, browse_cursor };
+            }
+        }
+        Outcome::Stay
+    }
+
+    /// A remap target the user pressed on the keyboard: the field takes its name.
+    /// False when no remap editor is waiting for one.
+    pub(crate) fn capture(&mut self, name: &str) -> bool {
+        match &mut self.screen {
+            Screen::Entry { step: EntryStep::RemapTarget, field, .. } => {
+                field.text = name.to_owned();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn capturing(&self) -> bool {
+        matches!(self.screen, Screen::Entry { step: EntryStep::RemapTarget, .. })
+    }
+
+    /// The value for a remap, role or typing row, checked the way the config
+    /// loader checks it. An error stays in the editor with its message shown.
+    fn validate_entry(row: &Row, value: &toml::Value) -> Result<(), String> {
+        match row.group {
+            Group::Remap => value.as_str().ok_or_else(|| "a remap target is a key name".to_owned()).and_then(|to| crate::remap::validate_entry(&row.trigger, to)),
+            Group::Role => crate::input_bindings::validate_modifier_entry(&row.trigger, value),
+            _ => crate::config::validate_typing_entry(&row.trigger, value),
+        }
+    }
+
+    fn settle_entry_or_stay(&mut self, row: Row, step: EntryStep, field: TextField, value: toml::Value, browse_cursor: usize) -> Outcome {
+        match Self::validate_entry(&row, &value) {
+            Ok(()) => self.settle_entry(row, value, browse_cursor),
+            Err(e) => {
+                self.notice = Some(e);
+                self.screen = Screen::Entry { row, step, field, browse_cursor };
+                Outcome::Stay
+            }
+        }
+    }
+
+    fn settle_entry(&mut self, row: Row, value: toml::Value, browse_cursor: usize) -> Outcome {
+        if let Err(e) = Self::validate_entry(&row, &value) {
+            self.notice = Some(e);
+            return Outcome::Stay;
+        }
+        self.notice = None;
+        self.screen = Screen::Browse { cursor: browse_cursor };
+        Outcome::Write(Box::new(WriteRequest::SetEntry { row, value }))
     }
 
     fn choose_key(&mut self, key: LearnKey, row: Row, mut filter: TextField, cursor: usize, chain: Option<Vec<NavAction>>, browse_cursor: usize) -> Outcome {
@@ -528,7 +744,16 @@ impl LearnState {
             Screen::Browse { cursor } => cursor,
             _ => 0,
         };
-        self.screen = Screen::Name { row, chain, field: TextField::with(suggested), browse_cursor };
+        self.screen = Screen::Name { row, chain, entry: None, field: TextField::with(suggested), browse_cursor };
+    }
+
+    /// `ask_file_name` for a remap, role or typing value.
+    pub(crate) fn ask_entry_file_name(&mut self, row: Row, value: toml::Value, suggested: &str) {
+        let browse_cursor = match self.screen {
+            Screen::Browse { cursor } => cursor,
+            _ => 0,
+        };
+        self.screen = Screen::Name { row, chain: Vec::new(), entry: Some(value), field: TextField::with(suggested), browse_cursor };
     }
 }
 

@@ -83,6 +83,13 @@ fn resolve_table(raw: HashMap<String, String>, scope: &str, problems: &mut Vec<S
     table
 }
 
+/// Whether the config loader would accept `from = "to"`; the error is its message.
+pub(crate) fn validate_entry(from: &str, to: &str) -> Result<(), String> {
+    let mut problems = Vec::new();
+    let table = resolve_table(HashMap::from([(from.to_owned(), to.to_owned())]), "remap", &mut problems);
+    if table.is_empty() { Err(problems.join("; ")) } else { Ok(()) }
+}
+
 impl RemapConfig {
     pub fn from_raw(raw: RawRemap, problems: &mut Vec<String>) -> RemapConfig {
         let global = resolve_table(raw.global, "global", problems);

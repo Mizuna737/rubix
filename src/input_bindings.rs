@@ -144,6 +144,16 @@ fn parse_modifier_table(raw: HashMap<String, RawModifier>, table: &str, problems
     keyed
 }
 
+/// Whether the config loader would accept `key = value` in a `[modifiers]` table;
+/// the error is its message.
+pub(crate) fn validate_modifier_entry(key: &str, value: &toml::Value) -> Result<(), String> {
+    let role = RawModifier::deserialize(value.clone()).map_err(|e| e.to_string())?;
+    let mut problems = Vec::new();
+    let entries = parse_modifier_table(HashMap::from([(key.to_owned(), role)]), "modifiers", &mut problems);
+    // `also` problems drop only the `also`; for an edit they refuse the whole entry.
+    if entries.is_empty() || !problems.is_empty() { Err(problems.join("; ")) } else { Ok(()) }
+}
+
 /// `[modifiers]`: named virtual modifiers, each realized by one or more keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VirtualMods {

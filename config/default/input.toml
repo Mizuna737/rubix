@@ -391,8 +391,9 @@ mouse_follows_focus = false
 # Learn overlay: press any key or button on any device to see its picture and what
 # it does (tap, long tap, double tap, hold, analog points) in the current layer
 # state, with the table and file each binding comes from. Enter assigns the
-# highlighted slot (an action from a filterable list, a fallback chain, or a script),
-# Delete clears it, Escape steps back or closes. Needs [bar] enabled: the bar's popup
+# highlighted slot (an action from a filterable list, a fallback chain, or a script;
+# for a Remap, Modifier or Typing row, the key to remap to, a modifier name and `also`,
+# or hold/long), Delete clears it, Escape steps back or closes. Needs [bar] enabled: the bar's popup
 # layer draws it. While it is open every device belongs to it. See input-bindings.md.
 # "Super+Alt+L" = "ToggleLearn"
 
@@ -426,3 +427,7 @@ mouse_follows_focus = false
 # key_opacity = 0.25
 # highlight_color = "accent"  # the pressed key, the cursor row and text fields
 # highlight_opacity = 0.3     # tint of the cursor row
+# role_color = "accent"       # the Remap, Modifier and Typing labels
+# remap_label = "Remap"       # what those three groups are called
+# modifier_label = "Modifier"
+# typing_label = "Typing"

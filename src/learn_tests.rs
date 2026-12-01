@@ -12,6 +12,7 @@ fn row(trigger: &str, group: Group, bound: bool, editable: bool) -> Row {
         source: bound.then(|| Source { table: vec!["keybinds".into()], key: trigger.to_owned(), file: PathBuf::from("a.toml") }),
         editable,
         shadowed: false,
+        current: None,
     }
 }
 
@@ -188,4 +189,81 @@ fn naming_a_new_file_validates_the_stem() {
     let Outcome::Write(request) = s.key(LearnKey::Enter) else { panic!("expected a write") };
     let WriteRequest::NewFile { stem, .. } = *request else { panic!("expected a new file") };
     assert_eq!(stem, "pad");
+}
+
+fn entry_row(group: Group, trigger: &str, current: Option<&str>) -> Row {
+    let mut r = row(trigger, group, current.is_some(), true);
+    r.current = current.map(|text| toml::from_str::<toml::Table>(&format!("v = {text}")).unwrap()["v"].clone());
+    r
+}
+
+#[test]
+fn a_remap_validates_its_target_before_it_writes() {
+    let mut s = state(vec![entry_row(Group::Remap, "capslock", None)]);
+    s.key(LearnKey::Enter);
+    assert!(matches!(s.screen, Screen::Entry { step: EntryStep::RemapTarget, .. }));
+    type_text(&mut s, "nokey");
+    assert!(matches!(s.key(LearnKey::Enter), Outcome::Stay));
+    assert!(s.notice.as_deref().is_some_and(|n| n.contains("unknown key")));
+    assert!(s.capture("f24"));
+    let Outcome::Write(request) = s.key(LearnKey::Enter) else { panic!("expected a write") };
+    let WriteRequest::SetEntry { value, .. } = *request else { panic!("expected an entry") };
+    assert_eq!(value, toml::Value::String("f24".into()));
+}
+
+#[test]
+fn a_hold_is_a_pick_and_a_bad_chord_is_refused() {
+    let mut s = state(vec![entry_row(Group::Typing, "a", Some("{ hold = \"Shift\", tapping_term_ms = 200, long_ms = 99, streak_ms = 120 }"))]);
+    s.key(LearnKey::Enter);
+    assert!(matches!(s.screen, Screen::TypingChoose { .. }));
+    s.key(LearnKey::Down);
+    let Outcome::Write(request) = s.key(LearnKey::Enter) else { panic!("expected a write") };
+    let WriteRequest::SetEntry { value, .. } = *request else { panic!("expected an entry") };
+    assert_eq!(value["hold"].as_str(), Some("Control"));
+    assert_eq!(value["tapping_term_ms"].as_integer(), Some(200), "timings that still apply survive");
+    assert!(value.get("long_ms").is_none());
+
+    s.key(LearnKey::Enter);
+    for _ in 0..4 {
+        s.key(LearnKey::Down);
+    }
+    s.key(LearnKey::Enter);
+    assert!(matches!(s.screen, Screen::Entry { step: EntryStep::LongChord, .. }));
+    type_text(&mut s, "Control+nokey");
+    assert!(matches!(s.key(LearnKey::Enter), Outcome::Stay));
+    assert!(s.notice.is_some());
+    for _ in 0..20 {
+        s.key(LearnKey::Backspace);
+    }
+    type_text(&mut s, "Control+x");
+    let Outcome::Write(request) = s.key(LearnKey::Enter) else { panic!("expected a write") };
+    let WriteRequest::SetEntry { value, .. } = *request else { panic!("expected an entry") };
+    assert_eq!(value["long"].as_str(), Some("Control+x"));
+    assert_eq!(value["streak_ms"].as_integer(), Some(120));
+    assert!(value.get("hold").is_none() && value.get("tapping_term_ms").is_none());
+}
+
+#[test]
+fn a_role_takes_a_name_then_an_optional_also() {
+    let mut s = state(vec![entry_row(Group::Role, "5", None)]);
+    s.key(LearnKey::Enter);
+    type_text(&mut s, "Super");
+    assert!(matches!(s.key(LearnKey::Enter), Outcome::Stay));
+    assert!(matches!(s.screen, Screen::Entry { step: EntryStep::RoleName, .. }), "a real modifier name is not a role name");
+    for _ in 0..5 {
+        s.key(LearnKey::Backspace);
+    }
+    type_text(&mut s, "M5");
+    s.key(LearnKey::Enter);
+    assert!(matches!(s.screen, Screen::Entry { step: EntryStep::RoleAlso(_), .. }));
+    type_text(&mut s, "Hyper");
+    assert!(matches!(s.key(LearnKey::Enter), Outcome::Stay));
+    assert!(s.notice.is_some());
+    for _ in 0..5 {
+        s.key(LearnKey::Backspace);
+    }
+    type_text(&mut s, "Super");
+    let Outcome::Write(request) = s.key(LearnKey::Enter) else { panic!("expected a write") };
+    let WriteRequest::SetEntry { value, .. } = *request else { panic!("expected an entry") };
+    assert_eq!((value["name"].as_str(), value["also"].as_str()), (Some("M5"), Some("Super")));
 }

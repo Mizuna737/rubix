@@ -31,6 +31,10 @@ pub(crate) struct ScopeRef {
     pub table: Vec<String>,
     /// The matching `[typing]` table's path.
     pub typing: Vec<String>,
+    /// The matching `[modifiers]` table's path.
+    pub modifiers: Vec<String>,
+    /// The matching `[remap]` table's path.
+    pub remap: Vec<String>,
 }
 
 fn path(parts: &[&str]) -> Vec<String> {
@@ -45,65 +49,133 @@ fn sub<'a>(table: &'a toml::Table, parts: &[&str]) -> Option<&'a toml::Table> {
     Some(cur)
 }
 
-/// The selectors of `<base>.device` that parse and apply, most specific first.
-fn applicable_selectors<'a>(device_tables: &'a toml::Table, applies: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
-    let mut found: Vec<(u8, &str)> = device_tables
-        .iter()
-        .filter(|(_, v)| v.is_table())
-        .filter_map(|(sel, _)| Some((BindingSelector::parse(sel)?.rank(), sel.as_str())))
-        .filter(|(_, sel)| applies(sel))
-        .collect();
+/// The selectors in the `device` sub-tables of `<base>.<kind>` for every kind in `kinds`
+/// that parse and apply, most specific first, each once.
+fn applicable_selectors(raw: &toml::Table, base: &[&str], kinds: &[&str], applies: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let mut found: Vec<(u8, String)> = Vec::new();
+    for kind in kinds {
+        let mut at: Vec<&str> = base.to_vec();
+        at.extend([*kind, "device"]);
+        let Some(devices) = sub(raw, &at) else { continue };
+        for (sel, value) in devices {
+            let Some(rank) = value.is_table().then(|| BindingSelector::parse(sel)).flatten().map(|s| s.rank()) else { continue };
+            if applies(sel) && !found.iter().any(|(_, s)| s == sel) {
+                found.push((rank, sel.clone()));
+            }
+        }
+    }
     found.sort();
     found.into_iter().map(|(_, sel)| sel).collect()
 }
 
-/// Every table that can bind a key for this device, highest precedence first.
-/// `layers` are the active layers, highest precedence first; a passthrough layer
-/// ends the chain after its own tables.
-pub(crate) fn scope_chain(raw: &toml::Table, layers: &[LayerRef], applies: &dyn Fn(&str) -> bool) -> Vec<ScopeRef> {
-    let mut chain = Vec::new();
+const KINDS: &[&str] = &["keybinds", "typing", "modifiers", "remap"];
+
+fn extend(base: &[&str], more: &[&str]) -> Vec<String> {
+    base.iter().chain(more).map(|s| s.to_string()).collect()
+}
+
+/// The tables that can hold anything for this device, in precedence order.
+/// `visible` of them are consulted by bindings, typing keys and modifier roles;
+/// the rest sit under a passthrough layer, which switches those off (remaps
+/// are the exception and still reach through).
+pub(crate) struct Chain {
+    pub scopes: Vec<ScopeRef>,
+    pub visible: usize,
+    /// The passthrough layer that cut the chain.
+    pub cut: Option<String>,
+}
+
+impl Chain {
+    pub(crate) fn visible(&self) -> &[ScopeRef] {
+        &self.scopes[..self.visible]
+    }
+
+    pub(crate) fn hidden(&self) -> &[ScopeRef] {
+        &self.scopes[self.visible..]
+    }
+}
+
+/// Every table that can hold anything for this device, highest precedence first.
+/// `layers` are the active layers, highest precedence first.
+pub(crate) fn scope_chain_full(raw: &toml::Table, layers: &[LayerRef], applies: &dyn Fn(&str) -> bool) -> Chain {
+    let mut scopes = Vec::new();
+    let mut visible = None;
+    let mut cut = None;
     for layer in layers {
         let name = layer.name.as_str();
-        if let Some(devices) = sub(raw, &["layer", name, "keybinds", "device"]) {
-            for sel in applicable_selectors(devices, applies) {
-                chain.push(ScopeRef {
-                    label: format!("layer {name}, device {sel}"),
-                    table: vec!["layer".into(), name.into(), "keybinds".into(), "device".into(), sel.into()],
-                    typing: vec!["layer".into(), name.into(), "typing".into(), "device".into(), sel.into()],
-                });
-            }
-        }
-        chain.push(ScopeRef {
-            label: format!("layer {name}"),
-            table: path(&["layer", name, "keybinds"]),
-            typing: path(&["layer", name, "typing", "global"]),
-        });
-        if layer.passthrough {
-            return chain;
-        }
-    }
-    if let Some(devices) = sub(raw, &["keybinds", "device"]) {
-        for sel in applicable_selectors(devices, applies) {
-            chain.push(ScopeRef {
-                label: format!("device {sel}"),
-                table: path(&["keybinds", "device", sel]),
-                typing: path(&["typing", "device", sel]),
+        for sel in applicable_selectors(raw, &["layer", name], KINDS, applies) {
+            scopes.push(ScopeRef {
+                label: format!("layer {name}, device {sel}"),
+                table: extend(&["layer", name, "keybinds", "device"], &[&sel]),
+                typing: extend(&["layer", name, "typing", "device"], &[&sel]),
+                modifiers: extend(&["layer", name, "modifiers", "device"], &[&sel]),
+                remap: extend(&["layer", name, "remap", "device"], &[&sel]),
             });
         }
+        scopes.push(ScopeRef {
+            label: format!("layer {name}"),
+            table: extend(&["layer", name, "keybinds"], &[]),
+            typing: extend(&["layer", name, "typing", "global"], &[]),
+            modifiers: extend(&["layer", name, "modifiers"], &[]),
+            remap: extend(&["layer", name, "remap", "global"], &[]),
+        });
+        if layer.passthrough && visible.is_none() {
+            visible = Some(scopes.len());
+            cut = Some(layer.name.clone());
+        }
     }
-    chain.push(ScopeRef { label: "global".into(), table: path(&["keybinds"]), typing: path(&["typing", "global"]) });
-    chain
+    for sel in applicable_selectors(raw, &[], KINDS, applies) {
+        scopes.push(ScopeRef {
+            label: format!("device {sel}"),
+            table: extend(&["keybinds", "device"], &[&sel]),
+            typing: extend(&["typing", "device"], &[&sel]),
+            modifiers: extend(&["modifiers", "device"], &[&sel]),
+            remap: extend(&["remap", "device"], &[&sel]),
+        });
+    }
+    scopes.push(ScopeRef {
+        label: "global".into(),
+        table: extend(&["keybinds"], &[]),
+        typing: extend(&["typing", "global"], &[]),
+        modifiers: extend(&["modifiers"], &[]),
+        remap: extend(&["remap", "global"], &[]),
+    });
+    let visible = visible.unwrap_or(scopes.len());
+    Chain { scopes, visible, cut }
+}
+
+/// The tables bindings consult, highest precedence first: a passthrough layer
+/// ends the chain after its own tables.
+#[cfg(test)]
+pub(crate) fn scope_chain(raw: &toml::Table, layers: &[LayerRef], applies: &dyn Fn(&str) -> bool) -> Vec<ScopeRef> {
+    scope_chain_full(raw, layers, applies).visible().to_vec()
 }
 
 /// The default device table a new binding for this device goes into, and the
 /// file that holds it. `None` when the device has no table of its own yet.
 pub(crate) fn device_table(raw: &toml::Table, prov: &Provenance, applies: &dyn Fn(&str) -> bool) -> Option<(Vec<String>, PathBuf)> {
-    let devices = sub(raw, &["keybinds", "device"])?;
-    applicable_selectors(devices, applies).into_iter().find_map(|sel| {
-        let table = path(&["keybinds", "device", sel]);
+    applicable_selectors(raw, &[], &["keybinds"], applies).into_iter().find_map(|sel| {
+        let table = path(&["keybinds", "device", &sel]);
         let file = prov.get(&table.join("."))?.clone();
         Some((table, file))
     })
+}
+
+/// Where a new remap, modifier role or typing key for this device goes: the
+/// `device` table of its kind for the most specific selector any of the device's
+/// tables use, in the file holding that selector's table of that kind, else the
+/// file of its other tables. `None` when the device has no table at all.
+pub(crate) fn entry_table(raw: &toml::Table, prov: &Provenance, applies: &dyn Fn(&str) -> bool, group: Group) -> Option<(Vec<String>, PathBuf)> {
+    let kind = match group {
+        Group::Remap => "remap",
+        Group::Role => "modifiers",
+        Group::Typing => "typing",
+        _ => "keybinds",
+    };
+    let sel = applicable_selectors(raw, &[], KINDS, applies).into_iter().next()?;
+    let table = path(&[kind, "device", &sel]);
+    let file = std::iter::once(kind).chain(KINDS.iter().copied().filter(|k| *k != kind)).find_map(|k| prov.get(&format!("{k}.device.{sel}")))?.clone();
+    Some((table, file))
 }
 
 /// The file that holds the global `[keybinds]` table.
@@ -115,6 +187,9 @@ pub(crate) fn global_table(prov: &Provenance) -> Option<(Vec<String>, PathBuf)> 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Group {
+    Remap,
+    Role,
+    Typing,
     Tap,
     LongTap,
     DoubleTap,
@@ -122,7 +197,6 @@ pub(crate) enum Group {
     Analog,
     Chord,
     Pointer,
-    Typing,
 }
 
 impl Group {
@@ -135,6 +209,8 @@ impl Group {
             Group::Analog => "Analog",
             Group::Chord => "Key",
             Group::Pointer => "Pointer",
+            Group::Remap => "Remap",
+            Group::Role => "Modifier",
             Group::Typing => "Typing",
         }
     }
@@ -261,6 +337,8 @@ pub(crate) struct Row {
     pub editable: bool,
     /// Another table earlier in the chain already binds the same trigger.
     pub shadowed: bool,
+    /// The entry's raw value, for editing a remap, role or typing key in place.
+    pub current: Option<toml::Value>,
 }
 
 /// What identifies a key in trigger text: every spelling it may have as the
@@ -296,8 +374,8 @@ pub(crate) fn collect_rows(raw: &toml::Table, prov: &Provenance, chain: &[ScopeR
     let mut rows: Vec<Row> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for scope in chain {
-        let Some(table) = sub(raw, &scope.table.iter().map(String::as_str).collect::<Vec<_>>()) else { continue };
-        for (key, value) in table {
+        let table = sub(raw, &scope.table.iter().map(String::as_str).collect::<Vec<_>>());
+        for (key, value) in table.into_iter().flatten() {
             if key == "device" && value.is_table() {
                 continue;
             }
@@ -322,21 +400,8 @@ pub(crate) fn collect_rows(raw: &toml::Table, prov: &Provenance, chain: &[ScopeR
                 editable: source.is_some() && group != Group::Hold,
                 source,
                 shadowed,
+                current: None,
             });
-        }
-        let typing = sub(raw, &scope.typing.iter().map(String::as_str).collect::<Vec<_>>());
-        for (key, value) in typing.into_iter().flatten() {
-            if (key == "device" && value.is_table()) || !query.names.contains(&key.to_ascii_lowercase()) {
-                continue;
-            }
-            let hold = value.get("hold").map(describe_value);
-            let long = value.get("long").map(describe_value);
-            let summary = match (hold, long) {
-                (Some(h), _) => format!("hold = {h}"),
-                (None, Some(l)) => format!("long press = {l}"),
-                (None, None) => "typed normally".to_owned(),
-            };
-            rows.push(Row { group: Group::Typing, trigger: key.clone(), chord: key.clone(), scope: scope.label.clone(), summary, source: None, editable: false, shadowed: false });
         }
     }
     rows.sort_by_key(|r| r.group);
@@ -408,10 +473,187 @@ pub(crate) fn with_standard_slots(mut rows: Vec<Row>, standard: Vec<(String, Gro
             source: None,
             editable: true,
             shadowed: false,
+            current: None,
         });
     }
     rows.sort_by_key(|r| (r.group, r.source.is_none()));
     rows
+}
+
+// ---- remaps, modifier roles and typing keys ----
+
+fn table_at<'a>(raw: &'a toml::Table, path: &[String]) -> Option<&'a toml::Table> {
+    sub(raw, &path.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn source_of(prov: &Provenance, table: &[String], key: &str) -> Option<Source> {
+    let file_key = table.iter().cloned().chain(std::iter::once(key.to_owned())).collect::<Vec<_>>().join(".");
+    prov.get(&file_key).map(|file| Source { table: table.to_vec(), key: key.to_owned(), file: file.clone() })
+}
+
+/// `[typing]`'s default for a timing, from the merged config.
+fn typing_default(raw: &toml::Table, name: &str, default: u64) -> u64 {
+    raw.get("typing").and_then(|t| t.get(name)).and_then(toml::Value::as_integer).and_then(|v| u64::try_from(v).ok()).unwrap_or(default)
+}
+
+/// A typing key as a list reads it: what it does, then the timings in force,
+/// those set on the key itself marked `(key)`.
+pub(crate) fn describe_typing(raw: &toml::Table, value: &toml::Value) -> String {
+    use crate::typing::{DEFAULT_DWELL_MS, DEFAULT_LONG_MS, DEFAULT_STREAK_MS, DEFAULT_TAPPING_TERM_MS};
+    let get = |k: &str| value.get(k).and_then(toml::Value::as_integer).and_then(|v| u64::try_from(v).ok());
+    let timing = |label: &str, own: Option<u64>, default: u64| match own {
+        Some(v) => format!("{label} {v}ms (key)"),
+        None => format!("{label} {default}ms"),
+    };
+    let (what, term) = match (value.get("hold"), value.get("long")) {
+        (Some(h), _) => (format!("hold = {}", describe_value(h)), timing("term", get("tapping_term_ms"), typing_default(raw, "tapping_term_ms", DEFAULT_TAPPING_TERM_MS))),
+        (None, Some(l)) => (format!("long = {}", describe_value(l)), timing("after", get("long_ms"), typing_default(raw, "long_ms", DEFAULT_LONG_MS))),
+        (None, None) => return "typed normally (explicit)".to_owned(),
+    };
+    let streak = timing("streak", get("streak_ms"), typing_default(raw, "streak_ms", DEFAULT_STREAK_MS));
+    let dwell = timing("dwell", get("dwell_ms"), typing_default(raw, "dwell_ms", DEFAULT_DWELL_MS));
+    format!("{what}  {term}, {streak}, {dwell}")
+}
+
+/// A `[modifiers]` value as `(name, also)`.
+pub(crate) fn modifier_parts(value: &toml::Value) -> Option<(String, Option<String>)> {
+    match value {
+        toml::Value::String(name) => Some((name.clone(), None)),
+        toml::Value::Table(t) => Some((t.get("name")?.as_str()?.to_owned(), t.get("also").and_then(toml::Value::as_str).map(str::to_owned))),
+        _ => None,
+    }
+}
+
+fn entry_row(group: Group, scope: &ScopeRef, key: &str, summary: String, source: Option<Source>, current: &toml::Value, shadowed: bool) -> Row {
+    Row {
+        group,
+        trigger: key.to_owned(),
+        chord: key.to_owned(),
+        scope: scope.label.clone(),
+        summary,
+        editable: source.is_some(),
+        source,
+        shadowed,
+        current: Some(current.clone()),
+    }
+}
+
+/// The remap, modifier role and typing rows for a key, in the order the input
+/// path applies them: `physical` is the key as pressed (remaps name it), `code`
+/// the key after remapping (roles and typing keys name that one).
+pub(crate) fn collect_entry_rows(raw: &toml::Table, prov: &Provenance, chain: &Chain, physical: u16, code: u16) -> Vec<Row> {
+    use crate::evdev_keys::key_code;
+    let mut rows = Vec::new();
+    let mut seen = false;
+    for scope in &chain.scopes {
+        for (key, value) in table_at(raw, &scope.remap).into_iter().flatten() {
+            if key_code(key) != Some(physical) {
+                continue;
+            }
+            let Some(target) = value.as_str() else { continue };
+            rows.push(entry_row(Group::Remap, scope, key, format!("\u{2192} {target}"), source_of(prov, &scope.remap, key), value, seen));
+            seen = true;
+        }
+    }
+    let mut seen = false;
+    for scope in chain.visible() {
+        for (key, value) in table_at(raw, &scope.modifiers).into_iter().flatten() {
+            if (key == "device" && value.is_table()) || key_code(key) != Some(code) {
+                continue;
+            }
+            let Some((name, also)) = modifier_parts(value) else { continue };
+            let summary = match also {
+                Some(also) => format!("{name}, also holds {also}"),
+                None => name,
+            };
+            rows.push(entry_row(Group::Role, scope, key, summary, source_of(prov, &scope.modifiers, key), value, seen));
+            seen = true;
+        }
+    }
+    let mut seen = false;
+    for scope in chain.visible() {
+        for (key, value) in table_at(raw, &scope.typing).into_iter().flatten() {
+            if key_code(key) != Some(code) {
+                continue;
+            }
+            rows.push(entry_row(Group::Typing, scope, key, describe_typing(raw, value), source_of(prov, &scope.typing, key), value, seen));
+            seen = true;
+        }
+    }
+    if let (false, Some(layer)) = (seen, &chain.cut) {
+        let hidden = chain.hidden().iter().find_map(|scope| {
+            table_at(raw, &scope.typing)?.iter().find(|(k, _)| key_code(k) == Some(code)).map(|(k, v)| (scope, k, v))
+        });
+        if let Some((scope, key, value)) = hidden {
+            rows.push(Row {
+                group: Group::Typing,
+                trigger: key.clone(),
+                chord: key.clone(),
+                scope: scope.label.clone(),
+                summary: format!("off in layer {layer} (would be {})", describe_typing(raw, value)),
+                source: None,
+                editable: false,
+                shadowed: false,
+                current: None,
+            });
+        }
+    }
+    rows
+}
+
+/// `rows` plus an unset slot for the remap, modifier role and typing key of a
+/// keyboard key that has none in force.
+pub(crate) fn with_entry_slots(mut rows: Vec<Row>, physical_name: &str, key_name: &str) -> Vec<Row> {
+    let covered = |rows: &[Row], group: Group| rows.iter().any(|r| r.group == group && !r.shadowed && (r.editable || group == Group::Typing));
+    for (group, trigger) in [(Group::Remap, physical_name), (Group::Role, key_name), (Group::Typing, key_name)] {
+        if covered(&rows, group) {
+            continue;
+        }
+        rows.push(Row {
+            group,
+            trigger: trigger.to_owned(),
+            chord: trigger.to_owned(),
+            scope: String::new(),
+            summary: String::new(),
+            source: None,
+            editable: true,
+            shadowed: false,
+            current: None,
+        });
+    }
+    rows.sort_by_key(|r| (r.group, r.source.is_none()));
+    rows
+}
+
+/// The key as the overlay selects it.
+pub(crate) struct KeySel<'a> {
+    pub physical: u16,
+    /// After remapping: the key bindings, roles and typing keys name.
+    pub code: u16,
+    pub key_name: &'a str,
+    pub sym_name: Option<&'a str>,
+    pub button: bool,
+}
+
+/// Everything the overlay lists for a key in the current layer state, in the
+/// order the input path meets it: remap, modifier role, typing key, bindings.
+pub(crate) fn build_rows(raw: &toml::Table, prov: &Provenance, layers: &[LayerRef], applies: &dyn Fn(&str) -> bool, sel: &KeySel) -> Vec<Row> {
+    let chain = scope_chain_full(raw, layers, applies);
+    let entries = if sel.button { Vec::new() } else { collect_entry_rows(raw, prov, &chain, sel.physical, sel.code) };
+    let vmod = entries.iter().find(|r| r.group == Group::Role && !r.shadowed).and_then(|r| r.current.as_ref()).and_then(modifier_parts).map(|(name, _)| name);
+    let names = if sel.button {
+        button_names(sel.code, sel.key_name)
+    } else {
+        std::iter::once(sel.key_name.to_ascii_lowercase()).chain(sel.sym_name.map(str::to_ascii_lowercase)).collect()
+    };
+    let mut rows = collect_rows(raw, prov, chain.visible(), &KeyQuery { names, vmod });
+    rows.extend(entries);
+    let rows = with_standard_slots(rows, standard_triggers(sel.button.then_some(sel.code), sel.key_name));
+    if sel.button {
+        return rows;
+    }
+    let physical_name = crate::evdev_keys::key_name(sel.physical).unwrap_or(sel.key_name);
+    with_entry_slots(rows, physical_name, sel.key_name)
 }
 
 #[cfg(test)]

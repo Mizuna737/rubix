@@ -99,3 +99,42 @@ fn names_become_camel_case_stems() {
     assert_eq!(file_stem(".hidden"), None);
     assert_eq!(file_stem("  "), None);
 }
+
+const ENTRIES: &str = r#"[remap.device."1532:0244"]
+leftshift = "f13" # T16
+capslock = "f20"
+
+[typing.device."3554:fa09"]
+# home row
+a = { hold = "Shift" } # keep
+"1" = { long = "f1", streak_ms = 150 }
+
+[modifiers.device."1b1c:2b00"]
+"1" = "M1"
+"#;
+
+fn inline(text: &str) -> toml::Value {
+    toml::from_str::<toml::Table>(&format!("v = {text}")).unwrap()["v"].clone()
+}
+
+#[test]
+fn remap_typing_and_role_entries_land_in_their_own_tables_with_comments_kept() {
+    let (out, _) = edit_text(ENTRIES, &path(&["remap", "device", "1532:0244"]), &Edit::Set { key: "leftshift", value: &toml::Value::String("f14".into()) }).unwrap();
+    assert!(out.contains("leftshift = \"f14\" # T16"), "{out}");
+    let (out, _) = edit_text(&out, &path(&["remap", "device", "1532:0244"]), &Edit::Set { key: "tab", value: &toml::Value::String("f15".into()) }).unwrap();
+    let (out, _) = edit_text(&out, &path(&["typing", "device", "3554:fa09"]), &Edit::Set { key: "a", value: &inline("{ long = \"esc\" }") }).unwrap();
+    assert!(out.contains("a = { long = \"esc\" } # keep") && out.contains("# home row"), "{out}");
+    let (out, _) = edit_text(&out, &path(&["typing", "device", "3554:fa09"]), &Edit::Remove { key: "1" }).unwrap();
+    let (out, _) = edit_text(&out, &path(&["modifiers", "device", "1b1c:2b00"]), &Edit::Set { key: "5", value: &inline("{ name = \"M5\", also = \"Super\" }") }).unwrap();
+    let parsed: toml::Table = toml::from_str(&out).unwrap();
+    assert_eq!(parsed["remap"]["device"]["1532:0244"]["tab"].as_str(), Some("f15"));
+    assert!(parsed["typing"]["device"]["3554:fa09"].as_table().unwrap().get("1").is_none());
+    assert_eq!(parsed["modifiers"]["device"]["1b1c:2b00"]["5"]["also"].as_str(), Some("Super"));
+    assert_eq!(parsed["modifiers"]["device"]["1b1c:2b00"]["1"].as_str(), Some("M1"));
+}
+
+#[test]
+fn a_new_device_table_is_created_for_an_entry() {
+    let (out, _) = edit_text("[gestures]\nlong_tap_ms = 1\n", &path(&["remap", "device", "1234:abcd"]), &Edit::Set { key: "capslock", value: &toml::Value::String("f24".into()) }).unwrap();
+    assert!(out.contains("[remap.device.\"1234:abcd\"]") && out.contains("capslock = \"f24\""), "{out}");
+}
