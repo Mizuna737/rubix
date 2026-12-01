@@ -298,12 +298,11 @@ impl RubixState {
         }
     }
 
-    /// Does the device's profile give this key an analog axis?
-    pub(crate) fn key_has_axis(&self, device: Option<u32>, code: u16) -> bool {
-        let Some(d) = device.and_then(|id| self.devices.get(id)) else { return false };
-        self.device_profiles
-            .axes_for(d.vendor, d.product, &d.name)
-            .is_some_and(|p| p.axes.iter().any(|a| a.key_code == code))
+    /// Does the node the event came from carry an analog axis for this key?
+    /// Per node: a sibling node with the same vendor:product but no ABS gets no
+    /// samples, so its keys carry no depth.
+    pub(crate) fn key_has_axis(&self, node: Option<&str>, code: u16) -> bool {
+        node.and_then(|n| self.analog_open.get(n)).is_some_and(|o| o.has_key(code))
     }
 
     /// Run the gestures recognized so far, in order.
@@ -329,7 +328,7 @@ impl RubixState {
             self.gestures.other_input(now, Some(key), &mut fires);
             let facts = crate::input_bindings::device_facts(&self.devices, device);
             let also = self.gestures.also_active();
-            let axis = self.key_has_axis(device, code);
+            let axis = self.key_has_axis(self.input_device.as_ref().map(|d| d.node.as_str()), code);
             let setup = self.config.bindings.key_setup(facts.as_ref(), code, mods, self.gestures.active_mask(), &also, axis);
             match setup {
                 Some((cfg, tiers)) => {
@@ -658,6 +657,9 @@ impl RubixState {
             return FilterResult::Intercept(KeyAction::SwitchVt(vt));
         }
         let pressed = key_state == KeyState::Pressed;
+        if let Some(node) = self.input_device.as_ref().map(|d| d.node.clone()) {
+            self.analog_drain(&node);
+        }
         // A window drag owns the keyboard: only Escape (which cancels it)
         // reaches the drag grab; no binding runs half-way through a drag.
         // Releases still take the normal path so no key sticks.

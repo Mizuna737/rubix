@@ -216,7 +216,7 @@ impl RubixState {
 
     fn learn_select(&mut self, device: Option<u32>, physical: u16, code: u16, sym_name: Option<String>, button: bool) {
         let key_name = crate::evdev_keys::key_name(code).map_or_else(|| code.to_string(), str::to_owned);
-        let axis = !button && self.key_has_axis(device, physical);
+        let axis = !button && self.key_has_axis(self.input_device.as_ref().map(|d| d.node.as_str()), physical);
         let selected = Selected { device, physical, code, key_name, sym_name, button, axis };
         let card = self.learn_card(device);
         let (rows, notice) = self.learn_rows_for(&selected);
