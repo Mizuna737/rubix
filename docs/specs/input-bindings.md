@@ -208,6 +208,57 @@ event stream and two queries. All lines are `{"type": ...}` objects.
 - Events are queued on `RubixState::pending_ipc_events` and written once per
   loop cycle, in order.
 
+## Batch 9: depth-qualified gestures (done 2026-11-30)
+
+### Syntax
+`"[mods+]<key>:Tap@N"`, `LongTap@N`, `DoubleTap@N`, N a whole number 1..100, in any
+keybinds table, layer or device table. `Hold@N` is not supported: a hold is decided by
+other input arriving (it becomes a virtual modifier), not by the key's own travel, so
+there is no single press depth to qualify it by. `Press@N`/`Release@N` (batch 8) are
+unchanged and still fire mid-press.
+
+### Resolution rule
+Each press on a key that has an axis is tagged with its peak: the deepest depth sample
+from the press to its release. When a gesture resolves, among the bindings in force for
+that gesture kind whose N is at most the peak, the highest N wins (equal N: the earlier
+table in precedence order); with none, the plain (unqualified) binding; with neither,
+nothing fires. Double tap uses the shallower of its two taps ("both taps must reach N");
+a tap that waits out the double-tap window keeps its own peak. Long tap uses the peak of
+the whole hold. Modifiers, layers, passthrough and fallback chains behave as for any
+gesture; the qualified and plain bindings are separate triggers, each its own chain.
+
+### How the peak is tied to the press
+The gesture engine keeps the latest depth per key (`GestureEngine::note_depth`, fed by
+`analog_sample` for every axis sample) and starts a press's peak from it when the key goes
+down, then raises it with each later sample until release. So a sample read just before
+the key event still counts, and samples after release do not. The tiers are captured at
+key-down (`InputBindings::key_setup`, `depth_gesture::DepthTiers`) and resolved when the
+`Fire` arrives, so a layer change mid-press does not change the choice. A key "has an
+axis" when its device's profile has an `[[axis]]` for that key code; the key event and
+the axis samples come from the same uinput node, so the device (logical id) matches. A
+key without an axis ignores `@N` bindings entirely (a key bound only with `@N` is not a
+gesture key there and types normally); learn mode marks such rows. Timing of Long/Double
+is unchanged: keys wait for what they are bound to as before, and a key with only `@N`
+taps still resolves a tap on release.
+
+### Tradeoffs and gaps
+- The key press (libinput) and the axis samples (raw evdev) are separate fds. If both
+  are pending in one loop wakeup and the key edges are handled first, a very fast tap can
+  resolve with a low peak (falls back to a shallower binding). Not drained synchronously.
+- The Tartarus real (non-analog) node shares 1532:0244; its keys count as axis keys but
+  get no samples, so only plain bindings fire there.
+- Depth is 0..100 percent of the axis range; the addon's actuation point means the press
+  edge arrives at some depth already above 0.
+
+### Learn overlay
+Qualified rows (`Tap@40` ...) list under their gesture group. An axis key shows an
+"Add a depth slot" row: Enter, type `Tap@40`, `LongTap@60`, `DoubleTap@40`, `Press@30` or
+`Release@30`, then pick the action as usual (this also adds batch 8's new analog points).
+While an axis key is selected a live bar is drawn along the bottom of its cap and the
+caption under the schematic reads `Depth N   Last peak M` (the peak of the press in
+progress, else the last one), so thresholds can be picked by feel. `[learn]` adds
+`meter_color`, `meter_peak_color`, `meter_thickness` (hot reloaded).
+
 ## Batch 7: learn and assign overlay (done 2026-11-30)
 
 ### Opening and using it

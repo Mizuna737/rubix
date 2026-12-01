@@ -249,8 +249,16 @@ impl RubixState {
 
     fn queue_gesture_fires(&mut self, fires: Vec<crate::gesture::Fire>) {
         for fire in fires {
-            if let Some(chain) = self.config.bindings.gesture_chain(fire.binding).map(<[NavAction]>::to_vec) {
-                self.note_binding_fired(fire.key, format!("{:?}", fire.gesture), chain.clone());
+            let (binding, depth) = match (fire.peak, self.depth_tiers.get(&fire.key)) {
+                (Some(peak), Some(tiers)) => match tiers.select(fire.gesture, peak) {
+                    Some(hit) => hit,
+                    None => continue,
+                },
+                _ => (fire.binding, 0),
+            };
+            if let Some(chain) = self.config.bindings.gesture_chain(binding).map(<[NavAction]>::to_vec) {
+                let name = if depth > 0 { format!("{:?}@{depth}", fire.gesture) } else { format!("{:?}", fire.gesture) };
+                self.note_binding_fired(fire.key, name, chain.clone());
                 self.pending_gesture_fires.push(chain);
             }
         }
@@ -269,6 +277,8 @@ impl RubixState {
     pub(crate) fn analog_sample(&mut self, node: &str, code: u16, depth: u8) {
         let device = self.devices.for_node(node).map(|d| d.id);
         let key = crate::gesture::KeyId { device: device.unwrap_or(0), code };
+        self.gestures.note_depth(key, depth);
+        self.learn_note_depth(key, depth);
         let mut fires = Vec::new();
         if self.config.bindings.is_analog_key(code) && !self.learn_open() {
             let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
@@ -286,6 +296,14 @@ impl RubixState {
             self.note_binding_fired(fire.key, format!("{edge}@{}", fire.depth), chain.clone());
             self.dispatch_chain(chain);
         }
+    }
+
+    /// Does the device's profile give this key an analog axis?
+    pub(crate) fn key_has_axis(&self, device: Option<u32>, code: u16) -> bool {
+        let Some(d) = device.and_then(|id| self.devices.get(id)) else { return false };
+        self.device_profiles
+            .axes_for(d.vendor, d.product, &d.name)
+            .is_some_and(|p| p.axes.iter().any(|a| a.key_code == code))
     }
 
     /// Run the gestures recognized so far, in order.
@@ -311,9 +329,15 @@ impl RubixState {
             self.gestures.other_input(now, Some(key), &mut fires);
             let facts = crate::input_bindings::device_facts(&self.devices, device);
             let also = self.gestures.also_active();
-            let cfg = self.config.bindings.key_cfg_also(facts.as_ref(), code, mods, self.gestures.active_mask(), &also);
-            match cfg {
-                Some(cfg) => {
+            let axis = self.key_has_axis(device, code);
+            let setup = self.config.bindings.key_setup(facts.as_ref(), code, mods, self.gestures.active_mask(), &also, axis);
+            match setup {
+                Some((cfg, tiers)) => {
+                    if tiers.is_empty() {
+                        self.depth_tiers.remove(&key);
+                    } else {
+                        self.depth_tiers.insert(key, tiers);
+                    }
                     self.gestures.key_down(now, key, cfg, &mut fires);
                     true
                 }
@@ -353,6 +377,7 @@ impl RubixState {
     /// Config reload: forget every in-flight gesture without firing it.
     pub(crate) fn gesture_reset(&mut self) {
         self.gestures.reset();
+        self.depth_tiers.clear();
         self.scroll_accumulators = Default::default();
         self.pending_gesture_fires.clear();
         let mut out = Vec::new();

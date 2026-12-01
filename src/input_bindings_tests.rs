@@ -84,3 +84,15 @@ fn analog_triggers_parse_depth_modifiers_and_reject_nonsense() {
     }
     assert!(is_analog_trigger("f17:Press@5") && !is_analog_trigger("f17:Tap"));
 }
+
+#[test]
+fn depth_qualified_gesture_triggers_parse() {
+    let vm = vmods();
+    let t = parse_gesture_trigger("M5+1:LongTap@60", &vm).unwrap();
+    assert_eq!((t.gesture, t.depth, t.code), (Gesture::LongTap, 60, 2));
+    assert_eq!(parse_gesture_trigger("1:Tap", &vm).unwrap().depth, 0);
+    assert_eq!(parse_gesture_trigger("1:DoubleTap@100", &vm).unwrap().depth, 100);
+    for bad in ["1:Tap@0", "1:Tap@101", "1:Tap@x", "1:Tap@", "1:Hold@50", "1:Nope@5"] {
+        assert!(parse_gesture_trigger(bad, &vm).is_err(), "{bad}");
+    }
+}

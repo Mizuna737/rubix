@@ -1,5 +1,5 @@
 # Handoff through batch 7 (see the end for batch 7). Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures, batch 3 = pointer bindings + drags, batch 4 = layers. Batch 5 = keyd port (see end). Batch 6 = typing-grade tap/hold + also (see end). Next: test 4-6 live with keyd stopped, then remove keyd.
-batch = 8
+batch = 9
 branch = "feat/input-bindings"
 
 [files]
@@ -421,4 +421,30 @@ items = [
   "addons arrive over the device-control protocol; tie a descriptor to the card by DeviceCard.profile.name or usb id (LogicalDevice vendor:product); the scene and state stay pure, the runtime owns the socket client",
   "write-back for addon settings is the addon's own `set persist=true`, not config_writeback; config_writeback is for Rubix's own files",
   "bindings with a DeviceControl action would show in rows like any other value (describe_value prints the table), and ACTIONS in learn.rs needs the new NavAction variant (param_of fails to compile until it is listed)",
+]
+
+# ---------------------------------------------------------------- batch 9
+[batch9.files]
+new = [
+  "src/depth_gesture.rs, depth_gesture_tests.rs  # pure: Tier, DepthTiers::select (highest N <= peak, plain fallback)",
+]
+changed = [
+  "src/gesture.rs         # KeyCfg.axis, Fire.peak, GestureEngine::note_depth, per-press peak in Held/Pending (double tap = min of both)",
+  "src/input_bindings.rs  # GestureBinding.depth, Trigger.depth, parse Tap@N etc, key_setup(...)->(KeyCfg, DepthTiers); key_cfg_also unchanged (axis=false)",
+  "src/input.rs, state.rs # analog_sample feeds note_depth + learn meter; depth_tiers captured in gesture_filter; queue_gesture_fires resolves by peak; key_has_axis",
+  "src/learn*.rs          # Meter, Selected.axis, EntryStep::DepthSlot, depth_slot(), depth row suffixes, meter paint; config [learn] meter_*",
+  "config/default/devices/razerTartarus.toml  # 20 [[axis]] entries (ABS 27..46)",
+]
+
+[batch9.config]
+syntax = '"[mods+]key:Tap@N" | LongTap@N | DoubleTap@N, N 1..100; Hold@N unsupported'
+rule = "highest N <= peak among that gesture's qualified bindings, else plain, else nothing; double tap peak = min of both taps"
+learn = "[learn] meter_color, meter_peak_color, meter_thickness"
+
+[batch9.known_gaps]
+items = [
+  "key edge (libinput) and axis samples (raw fd) are separate sources: a very fast tap handled in the same wakeup before its samples can resolve with a low peak; no synchronous drain",
+  "not driven on real hardware here; unit tests cover peak tracking, tier selection, parsing and learn state",
+  "the real non-analog Tartarus node (same vid:pid) counts as an axis key but gets no samples",
+  "the learn meter needs a profile schematic; the no-profile grid shows no meter",
 ]

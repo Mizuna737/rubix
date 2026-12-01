@@ -2073,6 +2073,34 @@ fn stacked_style_overrides_only_what_it_names() {
     }
 
     #[test]
+    fn depth_qualified_gestures_resolve_by_peak_and_need_an_axis() {
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "f19:Tap" = "StackNext"
+            "f19:Tap@40" = "StackPrev"
+            "f19:Tap@70" = "Quit"
+            "f20:Tap@50" = "Quit"
+        "#,
+        );
+        let none = ModifiersState::default();
+        let code = |n: &str| crate::evdev_keys::key_code(n).unwrap();
+        let name = |id: u32| cfg.bindings.gesture_chain(id).map(|c| c[0].clone());
+        let (setup, tiers) = cfg.bindings.key_setup(None, code("f19"), &none, 0, &[], true).unwrap();
+        assert!(setup.axis && !tiers.is_empty());
+        assert!(matches!(tiers.select(crate::gesture::Gesture::Tap, 10).and_then(|(id, _)| name(id)), Some(NavAction::StackNext)));
+        assert!(matches!(tiers.select(crate::gesture::Gesture::Tap, 55).and_then(|(id, _)| name(id)), Some(NavAction::StackPrev)));
+        assert!(matches!(tiers.select(crate::gesture::Gesture::Tap, 90).and_then(|(id, _)| name(id)), Some(NavAction::Quit)));
+        let (plain, no_tiers) = cfg.bindings.key_setup(None, code("f19"), &none, 0, &[], false).unwrap();
+        assert!(no_tiers.is_empty() && !plain.axis);
+        assert!(matches!(name(plain.tap.unwrap()), Some(NavAction::StackNext)), "without an axis only the plain binding exists");
+        assert!(cfg.bindings.key_setup(None, code("f20"), &none, 0, &[], false).is_none(), "an @N-only key without an axis is not a gesture key");
+        let (only, tiers) = cfg.bindings.key_setup(None, code("f20"), &none, 0, &[], true).unwrap();
+        assert!(only.tap.is_some() && tiers.select(crate::gesture::Gesture::Tap, 20).is_none());
+        assert!(tiers.select(crate::gesture::Gesture::Tap, 50).is_some());
+    }
+
+    #[test]
     fn gesture_bindings_resolve_with_device_precedence_and_per_key_timing() {
         let cfg = bindings_cfg(
             r#"
