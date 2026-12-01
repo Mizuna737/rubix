@@ -2753,7 +2753,36 @@ impl StyleOverride {
 }
 
 fn contains_ignore_case(haystack: Option<&str>, needle: &str) -> bool {
-    haystack.is_some_and(|h| h.to_lowercase().contains(&needle.to_lowercase()))
+    haystack.is_some_and(|h| str_contains_ignore_case(h, needle))
+}
+
+/// Case-insensitive substring test. ASCII inputs (the overwhelmingly common case, and called per
+/// window per frame) take an allocation-free path; anything else falls back to full Unicode
+/// lowercasing so behavior is unchanged.
+fn str_contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if haystack.is_ascii() && needle.is_ascii() {
+        let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+        return n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+#[cfg(test)]
+mod contains_ignore_case_tests {
+    use super::str_contains_ignore_case;
+
+    #[test]
+    fn ascii_matches_ignoring_case() {
+        assert!(str_contains_ignore_case("Firefox Developer", "FOX d"));
+        assert!(str_contains_ignore_case("abc", ""));
+        assert!(!str_contains_ignore_case("ab", "abc"));
+        assert!(!str_contains_ignore_case("firefox", "chrome"));
+    }
+
+    #[test]
+    fn non_ascii_falls_back_to_unicode_lowercase() {
+        assert!(str_contains_ignore_case("ÉCOLE", "école"));
+    }
 }
 
 /// Shared substring-matcher semantics for every rule kind that matches on
