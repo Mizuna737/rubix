@@ -37,6 +37,16 @@ struct Axis {
 
 pub struct OpenAnalog {
     token: RegistrationToken,
+    /// A dup of the source's fd: same open file description, so reads from
+    /// either side consume the one queue.
+    fd: OwnedFd,
+    axes: Vec<Axis>,
+}
+
+impl OpenAnalog {
+    pub fn has_key(&self, code: u16) -> bool {
+        self.axes.iter().any(|a| a.key_code == code)
+    }
 }
 
 #[derive(Debug)]
@@ -184,6 +194,8 @@ impl RubixState {
                 continue;
             }
             let node = c.node.clone();
+            let Ok(drain_fd) = fd.try_clone() else { continue };
+            let drain_axes = axes.clone();
             let source = Generic::new(fd, Interest::READ, Mode::Level);
             let inserted = self.loop_handle.insert_source(source, move |_, fd, data: &mut RubixState| {
                 let mut samples = Vec::new();
@@ -213,7 +225,7 @@ impl RubixState {
                 .iter()
                 .find(|d| d.vendor == c.vendor && d.product == c.product)
                 .map_or(u64::MAX, |d| d.group);
-            self.analog_open.insert(c.node.clone(), OpenAnalog { token });
+            self.analog_open.insert(c.node.clone(), OpenAnalog { token, fd: drain_fd, axes: drain_axes });
             tracing::info!("analog: opened {} '{}' {:04x}:{:04x} with {} axes", c.node, c.name, c.vendor, c.product, profile.axes.len());
             self.device_added(crate::devices::NodeInfo {
                 node: c.node,
@@ -224,6 +236,17 @@ impl RubixState {
                 keyboard: false,
                 pointer: false,
             });
+        }
+    }
+
+    /// Apply the depth samples already queued on `node` ahead of a key edge
+    /// from it, so a fast tap's peak is not lost to loop wakeup ordering.
+    pub(crate) fn analog_drain(&mut self, node: &str) {
+        let Some(open) = self.analog_open.get(node) else { return };
+        let mut samples = Vec::new();
+        read_events(&open.fd, &open.axes, &mut samples);
+        for (key_code, depth) in samples {
+            self.analog_sample(node, key_code, depth);
         }
     }
 
