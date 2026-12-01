@@ -680,6 +680,15 @@ pub struct RubixState {
     /// Set while a withheld key event is run through the pipeline again.
     pub(crate) typing_replay: bool,
     pub(crate) typing_running: bool,
+    // Analog depth: the threshold engine, the raw evdev nodes it reads, and how
+    // to open one (None under winit: a plain open). See analog_devices.rs.
+    pub(crate) analog: crate::analog::AnalogEngine,
+    pub(crate) analog_open: HashMap<String, crate::analog_devices::OpenAnalog>,
+    pub(crate) analog_session: Option<crate::analog_devices::SessionOpen>,
+    // Events for `subscribe_events` clients, drained each loop cycle (ipc.rs).
+    pub(crate) pending_ipc_events: Vec<crate::ipc::IpcEvent>,
+    // The last solved theme as published over IPC, for `get_theme`.
+    pub(crate) last_theme_json: Option<serde_json::Value>,
     /// The key event being filtered right now, for withholding it.
     pub(crate) key_in_flight: Option<crate::input::ReplayKey>,
     /// Pointer buttons currently down, so motion while dragging counts as input
@@ -873,6 +882,11 @@ impl RubixState {
             typing_token: 0,
             typing_replay: false,
             typing_running: false,
+            analog: Default::default(),
+            analog_open: HashMap::new(),
+            analog_session: None,
+            pending_ipc_events: Vec::new(),
+            last_theme_json: None,
             key_in_flight: None,
             pointer_buttons_down: 0,
             pointer_clicks_consumed: HashSet::new(),
@@ -1590,6 +1604,7 @@ impl RubixState {
             )
         });
 
+        self.last_theme_json = Some(json.clone());
         if let Some(registry) = registry {
             crate::ipc::broadcast_theme_changed(registry, &json);
         }
@@ -1721,6 +1736,10 @@ impl RubixState {
         problems.extend(profile_problems);
         self.device_profiles = profiles;
         self.rematch_device_profiles();
+        // New profiles may declare axes for devices already plugged in, and the
+        // points in force came from the old bindings.
+        self.analog.reset_points();
+        self.analog_rescan();
         self.config.animation_duration = new.animation_duration;
         // Gaps are per-frame layout inputs, not structural like visible_columns --
         // safe to swap live. Swapping them is not enough to SEE them, though:

@@ -159,7 +159,7 @@ pub struct EventDevice {
     pub device: Option<u32>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct DeviceView {
     pub id: u32,
     pub name: String,

@@ -41,6 +41,8 @@ pub(crate) struct ClientEntry {
     // snapshot stream, the chord echo, both, or neither. See
     // `broadcast_chord`'s doc comment for why this is gated at all.
     chords_subscribed: Rc<Cell<bool>>,
+    // Third opt-in: the discrete state events of `IpcEvent`, for addons.
+    events_subscribed: Rc<Cell<bool>>,
 }
 
 /// Shared client registry: accept-loop inserts, per-client read callbacks
@@ -56,6 +58,7 @@ struct ClientIo {
     buf: Vec<u8>,
     subscribed: Rc<Cell<bool>>,
     chords_subscribed: Rc<Cell<bool>>,
+    events_subscribed: Rc<Cell<bool>>,
     registry: ClientRegistry,
 }
 
@@ -140,6 +143,15 @@ enum Request {
     // which `subscribe` pushes whenever it changes. Toggle one with
     //   {"type":"action","action":{"ToggleLayer":"game"}}   (or EnableLayer/DisableLayer)
     ListLayers,
+    // Opt in to `Reply::Event` lines (see `IpcEvent`): layers changed, binding
+    // fired, device added/removed. Independent of `subscribe`. Replies `Reply::Ok`.
+    SubscribeEvents,
+    // The bindings in force for one logical device (its id from `list_devices`;
+    // omit or null for none), in the current layer state; replies `Reply::Bindings`.
+    GetBindings { device: Option<u32> },
+    // The last solved theme, as `theme_changed` publishes it (null until one is
+    // solved or when `[theme]` is off); replies `Reply::Theme`.
+    GetTheme,
 }
 
 #[derive(Serialize)]
@@ -147,6 +159,9 @@ enum Request {
 enum Reply {
     Devices { devices: Vec<crate::devices::DeviceView> },
     Layers { layers: Vec<LayerView> },
+    Bindings { device: Option<u32>, layers: Vec<String>, bindings: Vec<crate::input_bindings::BindingView> },
+    Theme { theme: Option<serde_json::Value> },
+    Event(EventLine),
     State(StateSnapshot),
     // Struct variant (not a newtype-wrapping-a-Vec): internally-tagged
     // enums (`#[serde(tag = "type")]`) can only merge the tag into a
@@ -213,6 +228,28 @@ struct StateSnapshot {
     activity_source: ActivitySource,
     /// Names of the binding layers currently on, highest precedence first.
     active_layers: Vec<String>,
+}
+
+/// A discrete state change pushed to `subscribe_events` clients as
+/// `{"type":"event","event":"<name>", ...}`.
+#[derive(Clone, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub(crate) enum IpcEvent {
+    /// The set of active binding layers changed; `layers` is highest precedence first.
+    LayersChanged { layers: Vec<String> },
+    /// A gesture or analog binding fired. `device` is the logical device id when
+    /// known; `gesture` is Tap, LongTap, DoubleTap, Press@N or Release@N.
+    BindingFired { device: Option<u32>, key: String, gesture: String, actions: Vec<NavAction> },
+    DeviceAdded { device: crate::devices::DeviceView },
+    DeviceRemoved { id: u32 },
+}
+
+#[derive(Serialize)]
+pub(crate) struct EventLine {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(flatten)]
+    event: IpcEvent,
 }
 
 #[derive(Serialize)]
@@ -389,6 +426,19 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
                 devices: data.devices.all().iter().map(crate::devices::DeviceView::from).collect(),
             },
             Ok(Request::ListLayers) => Reply::Layers { layers: data.layer_views() },
+            Ok(Request::SubscribeEvents) => {
+                client.events_subscribed.set(true);
+                Reply::Ok
+            }
+            Ok(Request::GetBindings { device }) => {
+                let facts = crate::input_bindings::device_facts(&data.devices, device);
+                Reply::Bindings {
+                    device,
+                    layers: data.active_layer_names(),
+                    bindings: data.config.bindings.binding_views(&data.config.keybinds, facts.as_ref()),
+                }
+            }
+            Ok(Request::GetTheme) => Reply::Theme { theme: data.last_theme_json.clone() },
             Ok(Request::SubscribeChords) => {
                 client.chords_subscribed.set(true);
                 Reply::Ok
@@ -521,6 +571,20 @@ pub(crate) fn broadcast_chord(registry: &ClientRegistry, chord: &str, action: Op
     });
 }
 
+/// Push queued state events to every `subscribe_events` client, one line each,
+/// in order. Called once per loop cycle with `RubixState::pending_ipc_events`.
+pub(crate) fn broadcast_events(registry: &ClientRegistry, events: Vec<IpcEvent>) {
+    let mut clients = registry.borrow_mut();
+    if !clients.iter().any(|c| c.events_subscribed.get()) {
+        return;
+    }
+    for event in events {
+        let Ok(mut line) = serde_json::to_string(&Reply::Event(EventLine { kind: "event", event })) else { continue };
+        line.push('\n');
+        clients.retain_mut(|client| !client.events_subscribed.get() || client.write_stream.write_all(line.as_bytes()).is_ok());
+    }
+}
+
 /// Push config problems to every subscriber, out of band from the snapshot
 /// stream. Unlike `broadcast_snapshot` this is not coalesced: config errors are
 /// discrete events tied to a specific edit, and collapsing two edits' problems
@@ -638,11 +702,13 @@ pub fn init_ipc(
                         next_id.set(id + 1);
                         let subscribed = Rc::new(Cell::new(false));
                         let chords_subscribed = Rc::new(Cell::new(false));
+                        let events_subscribed = Rc::new(Cell::new(false));
                         registry_for_accept.borrow_mut().push(ClientEntry {
                             id,
                             write_stream,
                             subscribed: subscribed.clone(),
                             chords_subscribed: chords_subscribed.clone(),
+                            events_subscribed: events_subscribed.clone(),
                         });
                         let client_io = ClientIo {
                             id,
@@ -650,6 +716,7 @@ pub fn init_ipc(
                             buf: Vec::new(),
                             subscribed,
                             chords_subscribed,
+                            events_subscribed,
                             registry: registry_for_accept.clone(),
                         };
                         let insert = accept_handle.insert_source(

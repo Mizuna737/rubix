@@ -14,6 +14,7 @@ use smithay::input::keyboard::ModifiersState;
 use crate::config::Keybind;
 use crate::devices::DeviceRegistry;
 use crate::evdev_keys::key_code;
+use crate::analog::{Edge, Point, MAX_DEPTH};
 use crate::gesture::{Gesture, KeyCfg, Ms};
 use crate::input::NavAction;
 use crate::pointer_bindings::{PointerBinding, PointerTrigger};
@@ -285,11 +286,113 @@ pub fn parse_gesture_trigger(text: &str, vmods: &VirtualMods) -> Result<Trigger,
     Ok(trigger)
 }
 
+/// `"[mods+]key:Press@N"` / `"[mods+]key:Release@N"`: an actuation point of an
+/// analog key, depth N in 1..=100.
+#[derive(Clone, Debug)]
+pub struct AnalogBinding {
+    pub logo: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub vmods: u64,
+    pub code: u16,
+    pub edge: Edge,
+    pub depth: u8,
+    pub chain: Vec<NavAction>,
+    #[allow(dead_code)]
+    pub description: Option<String>,
+}
+
+impl AnalogBinding {
+    fn matches(&self, mods: &ModifiersState, vmask: u64) -> bool {
+        self.logo == mods.logo
+            && self.alt == mods.alt
+            && self.ctrl == mods.ctrl
+            && self.shift == mods.shift
+            && self.vmods == vmask
+    }
+}
+
+/// The `Press@N` / `Release@N` suffix of a trigger, if `text` has one.
+fn analog_suffix(text: &str) -> Option<(&str, &str)> {
+    let (chord, suffix) = text.rsplit_once(':')?;
+    let suffix = suffix.trim();
+    (suffix.starts_with("Press") || suffix.starts_with("Release")).then_some((chord, suffix))
+}
+
+pub fn is_analog_trigger(text: &str) -> bool {
+    analog_suffix(text).is_some()
+}
+
+/// Parse an analog trigger; the key, modifiers and error style are those of
+/// [`parse_gesture_trigger`].
+pub fn parse_analog_trigger(text: &str, vmods: &VirtualMods) -> Result<AnalogBinding, String> {
+    let (chord, suffix) = analog_suffix(text).ok_or_else(|| format!("'{text}' is not a Press@N or Release@N trigger"))?;
+    let (edge, rest) = match suffix.split_once('@') {
+        Some(("Press", n)) => (Edge::Press, n),
+        Some(("Release", n)) => (Edge::Release, n),
+        _ => return Err(format!("'{text}': expected Press@<depth> or Release@<depth>")),
+    };
+    let depth: u8 = rest
+        .trim()
+        .parse()
+        .ok()
+        .filter(|d| (1..=MAX_DEPTH).contains(d))
+        .ok_or_else(|| format!("'{text}': depth must be a whole number from 1 to {MAX_DEPTH}"))?;
+    let base = parse_gesture_trigger(&format!("{chord}:Tap"), vmods)?;
+    Ok(AnalogBinding {
+        logo: base.logo,
+        alt: base.alt,
+        ctrl: base.ctrl,
+        shift: base.shift,
+        vmods: base.vmods,
+        code: base.code,
+        edge,
+        depth,
+        chain: Vec::new(),
+        description: None,
+    })
+}
+
+pub const DEFAULT_ANALOG_HYSTERESIS: u8 = 5;
+
+/// One binding as `get_bindings` reports it.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BindingView {
+    /// `layer:<name>`, `device` or `global`.
+    pub scope: String,
+    /// The trigger without its gesture: modifiers then key, e.g. `M5+1`, `Super+Return`.
+    pub key: String,
+    /// `Chord` (a plain chord), `Tap`, `LongTap`, `DoubleTap`, `Press@30`, `Release@30`.
+    pub gesture: String,
+    pub actions: Vec<NavAction>,
+}
+
+/// `[analog]`: the default hysteresis and per-key overrides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnalogTiming {
+    pub hysteresis: u8,
+    pub per_key: HashMap<u16, u8>,
+}
+
+impl Default for AnalogTiming {
+    fn default() -> Self {
+        AnalogTiming { hysteresis: DEFAULT_ANALOG_HYSTERESIS, per_key: HashMap::new() }
+    }
+}
+
+impl AnalogTiming {
+    fn for_key(&self, code: u16) -> u8 {
+        self.per_key.get(&code).copied().unwrap_or(self.hysteresis)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DeviceScope {
     pub selector: BindingSelector,
     pub keybinds: Vec<Keybind>,
     pub gestures: Vec<GestureBinding>,
+    pub analog: Vec<AnalogBinding>,
     pub pointer: Vec<PointerBinding>,
     /// This device's `[modifiers.device."..."]` roles: key code -> modifier bit.
     pub modifiers: HashMap<u16, u8>,
@@ -307,6 +410,8 @@ pub struct DeviceScope {
 #[derive(Clone, Debug, Default)]
 pub struct GlobalTables {
     pub gestures: Vec<GestureBinding>,
+    pub analog: Vec<AnalogBinding>,
+    pub analog_timing: AnalogTiming,
     pub pointer: Vec<PointerBinding>,
     pub plain_keys: Vec<(String, u16)>,
     pub typing: HashMap<u16, Option<TypingSpec>>,
@@ -398,9 +503,11 @@ pub struct InputBindings {
     /// Most specific selector first; ties by selector text.
     pub devices: Vec<DeviceScope>,
     pub global_gestures: Vec<GestureBinding>,
+    pub global_analog: Vec<AnalogBinding>,
     pub global_pointer: Vec<PointerBinding>,
     pub mods: VirtualMods,
     pub timing: GestureTiming,
+    pub analog_timing: AnalogTiming,
     pub typing_timing: TypingTiming,
     global_typing: HashMap<u16, Option<TypingSpec>>,
     /// Defined layers, sorted by name; the index is a layer's identity.
@@ -408,6 +515,7 @@ pub struct InputBindings {
     /// Indices into `layers`, highest precedence first.
     active: Vec<usize>,
     gesture_keys: HashSet<u16>,
+    analog_keys: HashSet<u16>,
     has_pointer: bool,
     has_typing: bool,
 }
@@ -441,7 +549,7 @@ impl InputBindings {
         devices.sort_by(|a, b| a.1.selector.rank().cmp(&b.1.selector.rank()).then_with(|| a.0.cmp(&b.0)));
         let names: Vec<String> = devices.iter().map(|(n, _)| n.clone()).collect();
         let devices: Vec<DeviceScope> = devices.into_iter().map(|(_, scope)| scope).collect();
-        let GlobalTables { gestures: global_gestures, pointer: global_pointer, plain_keys, typing: global_typing } = global;
+        let GlobalTables { gestures: global_gestures, analog: global_analog, pointer: global_pointer, plain_keys, typing: global_typing, analog_timing } = global;
         for g in std::iter::once(&global_gestures).chain(devices.iter().map(|d| &d.gestures)) {
             if g.len() > MAX_BINDINGS_PER_SCOPE {
                 problems.push("more than 65535 gesture bindings in one table; the rest are ignored".to_string());
@@ -479,14 +587,17 @@ impl InputBindings {
         let mut bindings = InputBindings {
             devices,
             global_gestures,
+            global_analog,
             global_pointer,
             mods,
             timing,
+            analog_timing,
             typing_timing,
             global_typing,
             layers,
             active: Vec::new(),
             gesture_keys: HashSet::new(),
+            analog_keys: HashSet::new(),
             has_pointer: false,
             has_typing: false,
         };
@@ -533,21 +644,25 @@ impl InputBindings {
     fn recompute_derived(&mut self) {
         let (layers, barrier) = self.effective_layers();
         let mut keys: HashSet<u16> = HashSet::new();
+        let mut analog: HashSet<u16> = HashSet::new();
         let mut pointer = false;
         let mut typing = false;
         let mut add = |d: &DeviceScope| {
             typing |= d.typing.values().any(Option::is_some);
             keys.extend(d.gestures.iter().map(|g| g.code).chain(d.modifiers.keys().copied()));
+            analog.extend(d.analog.iter().map(|a| a.code));
             pointer |= !d.pointer.is_empty();
         };
         layers.iter().flat_map(|l| l.scopes.iter()).for_each(&mut add);
         if !barrier {
             self.devices.iter().for_each(&mut add);
             keys.extend(self.global_gestures.iter().map(|g| g.code).chain(self.mods.by_key.keys().copied()));
+            analog.extend(self.global_analog.iter().map(|a| a.code));
             pointer |= !self.global_pointer.is_empty();
             typing |= self.global_typing.values().any(Option::is_some);
         }
         self.gesture_keys = keys;
+        self.analog_keys = analog;
         self.has_pointer = pointer;
         self.has_typing = typing;
     }
@@ -740,6 +855,119 @@ impl InputBindings {
             long_tap_ms,
             double_tap_ms,
         })
+    }
+
+    /// Any analog binding on this key code in force for some device.
+    pub fn is_analog_key(&self, code: u16) -> bool {
+        self.analog_keys.contains(&code)
+    }
+
+    /// The actuation points in force for a key: for each (edge, depth) the
+    /// first table that binds it, walking layers, device tables, global (a
+    /// passthrough layer ends the walk), with the key's hysteresis.
+    pub fn analog_points(&self, facts: Option<&DeviceFacts>, code: u16, mods: &ModifiersState, vmask: u64, also: &[(u8, u16)]) -> Vec<Point> {
+        if !self.analog_keys.contains(&code) {
+            return Vec::new();
+        }
+        let views = Self::mod_views(mods, vmask, also);
+        let mut scopes: Vec<(u32, &[AnalogBinding])> = Vec::new();
+        let mut barrier = false;
+        for &li in &self.active {
+            let layer = &self.layers[li];
+            for (si, scope) in layer.scopes.iter().enumerate().filter(|(_, s)| s.selector.applies_to(facts)) {
+                scopes.push((layer_scope_id(li, si), scope.analog.as_slice()));
+            }
+            if layer.passthrough {
+                barrier = true;
+                break;
+            }
+        }
+        if !barrier {
+            for (i, d) in self.devices.iter().enumerate().filter(|(_, d)| d.selector.applies_to(facts)) {
+                scopes.push((i as u32, d.analog.as_slice()));
+            }
+            scopes.push((GLOBAL_SCOPE, self.global_analog.as_slice()));
+        }
+        let hysteresis = self.analog_timing.for_key(code);
+        let mut points: Vec<Point> = Vec::new();
+        for (scope, list) in &scopes {
+            for (i, b) in list.iter().enumerate().take(MAX_BINDINGS_PER_SCOPE).filter(|(_, b)| b.code == code) {
+                let hit = views.iter().any(|(m, v)| b.matches(m, *v));
+                if hit && !points.iter().any(|p| p.edge == b.edge && p.depth == b.depth) {
+                    points.push(Point { edge: b.edge, depth: b.depth, hysteresis, binding: pack(*scope, i) });
+                }
+            }
+        }
+        points
+    }
+
+    /// Every binding in force for a device, highest precedence first, one
+    /// entry per (trigger, gesture): what an addon needs to light or label
+    /// keys. Pointer bindings are left out.
+    pub fn binding_views(&self, global: &[Keybind], facts: Option<&DeviceFacts>) -> Vec<BindingView> {
+        let mut out: Vec<BindingView> = Vec::new();
+        let mut push = |scope: String, key: String, gesture: &str, actions: &[NavAction]| {
+            if !out.iter().any(|b| b.key == key && b.gesture == gesture) {
+                out.push(BindingView { scope, key, gesture: gesture.to_owned(), actions: actions.to_vec() });
+            }
+        };
+        let label = |logo: bool, alt: bool, ctrl: bool, shift: bool, vmods: u64, name: String| {
+            let mut text = String::new();
+            for (on, token) in [(logo, "Super"), (ctrl, "Control"), (alt, "Alt"), (shift, "Shift")] {
+                if on {
+                    text.push_str(token);
+                    text.push('+');
+                }
+            }
+            for vname in self.mods.names.iter().enumerate().filter(|(bit, _)| vmods >> bit & 1 == 1).map(|(_, n)| n) {
+                text.push_str(vname);
+                text.push('+');
+            }
+            text + &name
+        };
+        let key_text = |code: u16| crate::evdev_keys::key_name(code).map_or_else(|| code.to_string(), str::to_owned);
+        let mut add_scope = |scope: &str, keybinds: &[Keybind], gestures: &[GestureBinding], analog: &[AnalogBinding]| {
+            for kb in keybinds {
+                let (logo, alt, ctrl, shift, vmods, sym) = kb.trigger_parts();
+                let name = smithay::input::keyboard::xkb::keysym_get_name(smithay::input::keyboard::xkb::Keysym::new(sym));
+                push(scope.to_owned(), label(logo, alt, ctrl, shift, vmods, name), "Chord", &kb.chain);
+            }
+            for g in gestures {
+                let gesture = format!("{:?}", g.gesture);
+                push(scope.to_owned(), label(g.logo, g.alt, g.ctrl, g.shift, g.vmods, key_text(g.code)), &gesture, &g.chain);
+            }
+            for a in analog {
+                let gesture = format!("{}@{}", if a.edge == Edge::Press { "Press" } else { "Release" }, a.depth);
+                push(scope.to_owned(), label(a.logo, a.alt, a.ctrl, a.shift, a.vmods, key_text(a.code)), &gesture, &a.chain);
+            }
+        };
+        for &li in &self.active {
+            let layer = &self.layers[li];
+            for scope in layer.scopes.iter().filter(|s| s.selector.applies_to(facts)) {
+                add_scope(&format!("layer:{}", layer.name), &scope.keybinds, &scope.gestures, &scope.analog);
+            }
+            if layer.passthrough {
+                return out;
+            }
+        }
+        for scope in self.devices.iter().filter(|s| s.selector.applies_to(facts)) {
+            add_scope("device", &scope.keybinds, &scope.gestures, &scope.analog);
+        }
+        add_scope("global", global, &self.global_gestures, &self.global_analog);
+        out
+    }
+
+    /// The action chain behind a binding id handed out by `analog_points`.
+    pub fn analog_chain(&self, id: u32) -> Option<&[NavAction]> {
+        let list = match id >> 16 {
+            GLOBAL_SCOPE => &self.global_analog,
+            scope if scope >= LAYER_SCOPE_BASE => {
+                let flat = (scope - LAYER_SCOPE_BASE) as usize;
+                &self.layers.get(flat / MAX_SCOPES_PER_LAYER)?.scopes.get(flat % MAX_SCOPES_PER_LAYER)?.analog
+            }
+            scope => &self.devices.get(scope as usize)?.analog,
+        };
+        list.get((id & 0xFFFF) as usize).map(|b| b.chain.as_slice())
     }
 
     /// The action chain behind a binding id handed out by `key_cfg`.

@@ -1,0 +1,15 @@
+# Profile for tools/analogTestDevice.py. Copy to ~/.config/rubix/devices/ (any
+# name ending in .toml). It maps the fake device's ABS_X (code 0) to the key "1",
+# so bindings like "1:Press@30" react to it.
+ids = ["1209:7a11"]
+name = "Analog Test"
+kind = "Keypad"
+
+[[key]]
+key = "1"
+x = 0
+y = 0
+
+[[axis]]
+code = 0
+key = "1"

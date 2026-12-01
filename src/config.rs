@@ -974,6 +974,11 @@ pub struct Keybind {
 }
 
 impl Keybind {
+    /// (logo, alt, ctrl, shift, virtual-modifier mask, keysym), for labelling.
+    pub fn trigger_parts(&self) -> (bool, bool, bool, bool, u64, u32) {
+        (self.logo, self.alt, self.ctrl, self.shift, self.vmods, self.keysym)
+    }
+
     /// True when the live modifier state and resolved keysym match this bind.
     /// Modifiers must match *exactly*, so `Alt+h` is not fired by `Super+Alt+h`,
     /// and virtual modifiers likewise (`vmask` is the held set).
@@ -1115,6 +1120,31 @@ struct RawLayer {
     remap: crate::remap::RawRemap,
 }
 
+/// `[analog]`: default hysteresis in depth percent, with per-key overrides in
+/// `[analog.key.<key>]`.
+#[derive(Deserialize)]
+struct RawAnalog {
+    #[serde(default = "default_analog_hysteresis")]
+    hysteresis: u8,
+    #[serde(default)]
+    key: HashMap<String, RawAnalogKey>,
+}
+
+impl Default for RawAnalog {
+    fn default() -> Self {
+        RawAnalog { hysteresis: default_analog_hysteresis(), key: HashMap::new() }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawAnalogKey {
+    hysteresis: Option<u8>,
+}
+
+fn default_analog_hysteresis() -> u8 {
+    crate::input_bindings::DEFAULT_ANALOG_HYSTERESIS
+}
+
 /// `[gestures]`: global thresholds, with per-key overrides in `[gestures.key."<key>"]`.
 #[derive(Deserialize)]
 struct RawGestures {
@@ -1194,6 +1224,9 @@ struct RawConfig {
     modifiers: RawModifiers,
     #[serde(default)]
     gestures: RawGestures,
+    // Analog depth thresholds; see `analog.rs`.
+    #[serde(default)]
+    analog: RawAnalog,
     // Typing-grade tap/hold; see `typing.rs`.
     #[serde(default)]
     typing: RawTyping,
@@ -1955,6 +1988,8 @@ impl Config {
         let keybinds = global.keybinds;
         let global_tables = crate::input_bindings::GlobalTables {
             gestures: global.gestures,
+            analog: global.analog,
+            analog_timing: resolve_analog_timing(raw.analog, &mut problems),
             pointer: global.pointer,
             plain_keys: global.plain_keys,
             typing: resolve_typing_table(global_kb.typing, "typing.global", &mut problems),
@@ -1985,6 +2020,7 @@ impl Config {
                 selector: crate::input_bindings::BindingSelector::Any,
                 keybinds: own.keybinds,
                 gestures: own.gestures,
+                analog: own.analog,
                 pointer: own.pointer,
                 modifiers: own_roles.0,
                 modifier_also: own_roles.1,
@@ -2328,6 +2364,7 @@ fn make_scope(
         selector: parsed,
         keybinds: t.keybinds,
         gestures: t.gestures,
+        analog: t.analog,
         pointer: t.pointer,
         modifiers: roles.0,
         modifier_also: roles.1,
@@ -2411,6 +2448,7 @@ fn resolve_typing_table(
 struct BindTable {
     keybinds: Vec<Keybind>,
     gestures: Vec<crate::input_bindings::GestureBinding>,
+    analog: Vec<crate::input_bindings::AnalogBinding>,
     pointer: Vec<crate::pointer_bindings::PointerBinding>,
     plain_keys: Vec<(String, u16)>,
 }
@@ -2428,14 +2466,29 @@ fn resolve_bind_table(
     let mut entries: Vec<_> = raw.into_iter().collect();
     // Map order is arbitrary; first-match lookup must not depend on it.
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut table = BindTable { keybinds: Vec::new(), gestures: Vec::new(), pointer: Vec::new(), plain_keys: Vec::new() };
+    let mut table = BindTable { keybinds: Vec::new(), gestures: Vec::new(), analog: Vec::new(), pointer: Vec::new(), plain_keys: Vec::new() };
     for (chord, binding) in entries {
         let (chain, description) = binding.into_parts();
         if let Some(e) = bad_emit_key(&chain) {
             problems.push(format!("keybinds: '{chord}': {e}; ignoring bind"));
             continue;
         }
-        if chord.contains(':') {
+        if crate::input_bindings::is_analog_trigger(&chord) {
+            let mut binding = match crate::input_bindings::parse_analog_trigger(&chord, vmods) {
+                Ok(b) => b,
+                Err(e) => {
+                    problems.push(format!("keybinds: {e}; ignoring bind"));
+                    continue;
+                }
+            };
+            if chain.is_empty() {
+                problems.push(format!("chord '{chord}' has an empty action list; ignoring bind"));
+                continue;
+            }
+            binding.chain = chain;
+            binding.description = description;
+            table.analog.push(binding);
+        } else if chord.contains(':') {
             let trigger = match crate::input_bindings::parse_gesture_trigger(&chord, vmods) {
                 Ok(t) => t,
                 Err(e) => {
@@ -2499,6 +2552,32 @@ fn resolve_bind_table(
         }
     }
     table
+}
+
+fn resolve_analog_timing(raw: RawAnalog, problems: &mut Vec<String>) -> crate::input_bindings::AnalogTiming {
+    use crate::analog::MAX_DEPTH;
+    fn clamp(value: u8, what: String, problems: &mut Vec<String>) -> u8 {
+        if value >= MAX_DEPTH {
+            problems.push(format!("analog: {what} must be below {MAX_DEPTH}; using {}", MAX_DEPTH - 1));
+            MAX_DEPTH - 1
+        } else {
+            value
+        }
+    }
+    let hysteresis = clamp(raw.hysteresis, "hysteresis".into(), problems);
+    let mut per_key = HashMap::new();
+    let mut keys: Vec<_> = raw.key.into_iter().collect();
+    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, over) in keys {
+        let Some(code) = crate::evdev_keys::key_code(&name) else {
+            problems.push(format!("analog.key: unknown key '{name}'; ignoring it"));
+            continue;
+        };
+        if let Some(h) = over.hysteresis {
+            per_key.insert(code, clamp(h, format!("key '{name}' hysteresis"), problems));
+        }
+    }
+    crate::input_bindings::AnalogTiming { hysteresis, per_key }
 }
 
 fn resolve_gesture_timing(raw: RawGestures, problems: &mut Vec<String>) -> crate::input_bindings::GestureTiming {
