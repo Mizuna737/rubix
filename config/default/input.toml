@@ -84,6 +84,15 @@ mouse_follows_focus = false
 #   [modifiers.device."name:tartarus"]
 #   "f13" = "M5"
 #
+# A role can also hold a real modifier at the seat, so the key is a real Super
+# (or Alt/Ctrl/Shift) for keyboard chords, pointer bindings and the client:
+#   [modifiers]
+#   "5" = { name = "M5", also = "Super" }
+# The real modifier goes down with the first other input while the key is held
+# (not on a bare tap) and up when the key is released, on a config reload or on
+# a layer change. A binding may be written either way while it is held:
+# "M5+Return" or "Super+Return" both fire.
+#
 # Pointer bindings use the same tables, values and modifiers (real and virtual):
 # the last token names a pointer trigger instead of a key.
 #   ScrollUp ScrollDown ScrollLeft ScrollRight
@@ -141,6 +150,40 @@ mouse_follows_focus = false
 # [gestures.device."1532:0244"]      # same selectors as [keybinds.device."..."]
 # long_tap_ms = 220                  # per field: key override, then device, then global
 # scroll_distance = 30      # finger/continuous scroll that counts as one notch
+#
+# Typing keys: tap/hold that is safe on letters and numbers. A gesture key is
+# decided on release, which would delay every keystroke and kill key repeat; a
+# typing key is decided as typing allows. Opt in per key, per device:
+#   [typing]
+#   tapping_term_ms = 150   # held this long (alone) = hold      (hold keys)
+#   long_ms = 200           # held this long (alone) = alternate (long keys)
+#   streak_ms = 100         # pressed this soon after any key press = plain tap, undelayed
+#   [typing.device."3554:fa09"]       # same selectors as [keybinds.device."..."]
+#   a = { hold = "Shift" }                          # hold key: tap types a, hold is Shift
+#   f = { hold = "Alt", tapping_term_ms = 200 }
+#   x = { long = "Control+x", streak_ms = 150 }     # long key: tap types x, long press sends Ctrl+x
+#   "1" = { long = "f1", long_ms = 200 }
+#   q = {}                                          # explicitly plain (shadows another table)
+# [typing.global] applies to every device; a device table wins per key. Layers
+# take [layer.<name>.typing.global] and .device tables; a passthrough layer
+# switches every typing key below it off. Names are evdev key names. `hold` is
+# Super/Alt/Ctrl/Shift or a key name; `long` is an EmitKey chord. Pick one per key.
+# Resolution (QMK "permissive hold" with a tapping term, keyd overloadi's idle time):
+#   * a typing key pressed within streak_ms of the previous key press types
+#     at once: no delay, and a held key autorepeats (the client repeats from the
+#     held press);
+#   * otherwise its press is withheld and later keys are buffered, in order:
+#       hold key: another key pressed AND released while it is down, or held
+#         past tapping_term_ms, or any click/scroll/drag = hold (the modifier
+#         goes down before the buffered keys); released first = tap (types,
+#         then the buffered keys: a quick roll types in order);
+#       long key: a second key going down = tap, in order; held past long_ms =
+#         the alternate chord, once; released earlier = tap.
+# A withheld tap is delivered as press then release at decision time, so a
+# typing key pressed after a pause cannot autorepeat while it is still undecided
+# (it becomes a hold or an alternate instead); fast typing is covered by the
+# streak. Do not also bind a typing key as a gesture key. A reload or layer
+# change settles the undecided key as a tap and lets held modifiers go.
 #
 # [keybinds]
 # "F17:Tap" = { action = { Spawn = "rofi -show drun" }, description = "launcher" }

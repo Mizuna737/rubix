@@ -410,12 +410,21 @@ const LAYER_WHEN_SCHEMA: &[(&str, Schema)] = &[
     ("effects_locked", Schema::Leaf),
     ("fullscreen", Schema::Leaf),
 ];
+const TYPING_TABLES_SCHEMA: &[(&str, Schema)] = &[("global", Schema::FreeForm), ("device", Schema::FreeForm)];
+const TYPING_SCHEMA: &[(&str, Schema)] = &[
+    ("tapping_term_ms", Schema::Leaf),
+    ("long_ms", Schema::Leaf),
+    ("streak_ms", Schema::Leaf),
+    ("global", Schema::FreeForm),
+    ("device", Schema::FreeForm),
+];
 const LAYER_SCHEMA: &[(&str, Schema)] = &[
     ("priority", Schema::Leaf),
     ("passthrough", Schema::Leaf),
     ("when", Schema::ArrayOfTables(LAYER_WHEN_SCHEMA)),
     ("keybinds", Schema::FreeForm),
     ("modifiers", Schema::FreeForm),
+    ("typing", Schema::Table(TYPING_TABLES_SCHEMA)),
     ("remap", Schema::Table(REMAP_SCHEMA)),
 ];
 const GESTURES_SCHEMA: &[(&str, Schema)] =
@@ -636,6 +645,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("remap", Schema::Table(REMAP_SCHEMA)),
     ("modifiers", Schema::FreeForm),
     ("gestures", Schema::Table(GESTURES_SCHEMA)),
+    ("typing", Schema::Table(TYPING_SCHEMA)),
     ("layer", Schema::Keyed(LAYER_SCHEMA)),
     ("diagnostics", Schema::Table(DIAGNOSTICS_SCHEMA)),
     ("decoration", Schema::Table(DECORATION_SCHEMA)),

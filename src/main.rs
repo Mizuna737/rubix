@@ -33,6 +33,7 @@ mod evdev_keys;
 mod key_fates;
 mod remap;
 mod gesture;
+mod typing;
 mod input_bindings;
 mod layers;
 mod layer_runtime;

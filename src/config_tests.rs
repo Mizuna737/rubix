@@ -2439,6 +2439,116 @@ fn stacked_style_overrides_only_what_it_names() {
         assert_eq!(t.for_key(Some(&tartarus), code("f19")).0, 400);
     }
 
+    #[test]
+    fn typing_keys_resolve_with_device_precedence_defaults_and_opt_outs() {
+        use crate::typing::{TypingKind, TypingTiming};
+        let cfg = bindings_cfg(
+            r#"
+            [typing]
+            streak_ms = 90
+            [typing.global]
+            a = { hold = "Shift" }
+            e = { long = "esc", long_ms = 300 }
+            [typing.device."1b1c:1b3e"]
+            a = { hold = "Alt", tapping_term_ms = 200 }
+            e = {}
+            [layer.game]
+            passthrough = true
+            [layer.game.typing.global]
+            a = {}
+            [keybinds]
+        "#,
+        );
+        let f = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        let kb = facts(0x1b1c, 0x1b3e, "Corsair K70", None);
+        let other = facts(0x046d, 0xc52b, "Some Keyboard", None);
+        assert!(cfg.bindings.has_typing());
+        let a = cfg.bindings.typing_key(Some(&other), f("a")).unwrap();
+        assert_eq!((a.kind, a.term_ms, a.streak_ms), (TypingKind::HoldTap { hold: 42 }, 150, 90));
+        let a = cfg.bindings.typing_key(Some(&kb), f("a")).unwrap();
+        assert_eq!((a.kind, a.term_ms), (TypingKind::HoldTap { hold: 56 }, 200));
+        let e = cfg.bindings.typing_key(Some(&other), f("e")).unwrap();
+        assert_eq!(e.term_ms, 300);
+        assert!(matches!(e.kind, TypingKind::Long { .. }));
+        assert!(cfg.bindings.typing_key(Some(&kb), f("e")).is_none(), "{{}} opts a key out under a device table");
+        assert!(cfg.bindings.typing_key(Some(&other), f("z")).is_none());
+        assert_eq!(cfg.bindings.typing_timing, TypingTiming { streak_ms: 90, ..TypingTiming::default() });
+    }
+
+    #[test]
+    fn a_passthrough_layer_switches_typing_keys_off() {
+        let mut cfg = bindings_cfg(
+            r#"
+            [typing.global]
+            a = { hold = "Shift" }
+            [layer.game]
+            passthrough = true
+            [keybinds]
+        "#,
+        );
+        let a = crate::evdev_keys::key_code("a").unwrap();
+        assert!(cfg.bindings.typing_key(None, a).is_some());
+        cfg.bindings.set_active_layers(vec![0]);
+        assert!(cfg.bindings.typing_key(None, a).is_none());
+        assert!(!cfg.bindings.has_typing());
+    }
+
+    #[test]
+    fn typing_problems_are_reported_and_bad_keys_dropped() {
+        let _ = take_config_diagnostics();
+        let cfg = bindings_cfg(
+            r#"
+            [typing.global]
+            a = { hold = "Shift", long = "x" }
+            b = { hold = "nonsense" }
+            c = { long = "Control+nonsense" }
+            nonsense = { hold = "Shift" }
+            d = { hold = "Ctrl" }
+            [keybinds]
+        "#,
+        );
+        let problems = take_config_diagnostics();
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        let f = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        assert!(cfg.bindings.typing_key(None, f("a")).is_none());
+        assert!(cfg.bindings.typing_key(None, f("d")).is_some());
+    }
+
+    #[test]
+    fn a_modifier_role_can_assert_a_real_modifier() {
+        let cfg = bindings_cfg(
+            r#"
+            [modifiers]
+            "5" = { name = "M5", also = "Super" }
+            "6" = "M6"
+            [modifiers.device."1532:0244"]
+            "5" = { name = "M5", also = "Alt" }
+            [keybinds]
+        "#,
+        );
+        let f = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let other = facts(0x046d, 0xc52b, "Some Keyboard", None);
+        let bit = cfg.bindings.mods.bit("M5").unwrap();
+        assert_eq!(cfg.bindings.modifier_role(Some(&other), f("5")), Some((bit, Some(125))));
+        assert_eq!(cfg.bindings.modifier_role(Some(&tartarus), f("5")), Some((bit, Some(56))));
+        assert_eq!(cfg.bindings.modifier_role(Some(&other), f("6")).map(|r| r.1), Some(None));
+        let key = cfg.bindings.key_cfg(Some(&other), f("5"), &Default::default(), 0).unwrap();
+        assert_eq!((key.modifier, key.also), (Some(bit), Some(125)));
+    }
+
+    #[test]
+    fn also_views_accept_either_spelling() {
+        use crate::input_bindings::InputBindings;
+        let mods = smithay::input::keyboard::ModifiersState { logo: true, ..Default::default() };
+        let views = InputBindings::mod_views(&mods, 1 << 3, &[(3, 125)]);
+        assert_eq!(views.len(), 3);
+        assert!(views.iter().any(|(m, v)| m.logo && *v == 1 << 3), "as held");
+        assert!(views.iter().any(|(m, v)| !m.logo && *v == 1 << 3), "M5+x");
+        assert!(views.iter().any(|(m, v)| m.logo && *v == 0), "Super+x");
+        assert_eq!(InputBindings::mod_views(&mods, 0, &[]).len(), 1);
+    }
+
     /// Set RUBIX_TEST_CONFIG_DIR to a real config directory to check that it
     /// loads without a single problem; skipped otherwise.
     #[test]

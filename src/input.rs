@@ -141,6 +141,16 @@ pub enum NavAction {
     NoOp,
 }
 
+/// A key event as it reached the pipeline (after remapping), kept so it can be
+/// run through again once the typing engine or an `also` modifier has decided.
+#[derive(Clone, Debug)]
+pub(crate) struct ReplayKey {
+    pub code: smithay::input::keyboard::Keycode,
+    pub state: KeyState,
+    pub time: u32,
+    pub device: Option<crate::devices::EventDevice>,
+}
+
 /// Per-press adjustment for the IncreaseSdrWhite/DecreaseSdrWhite chords, in
 /// nits. Tunable; the resolved value is always clamped to [80, 300] (mirrors
 /// hdr_shaders::SDR_WHITE_NITS's doc comment and Config::resolve's clamp).
@@ -263,7 +273,8 @@ impl RubixState {
         let consumed = if pressed {
             self.gestures.other_input(now, Some(key), &mut fires);
             let facts = crate::input_bindings::device_facts(&self.devices, device);
-            let cfg = self.config.bindings.key_cfg(facts.as_ref(), code, mods, self.gestures.active_mask());
+            let also = self.gestures.also_active();
+            let cfg = self.config.bindings.key_cfg_also(facts.as_ref(), code, mods, self.gestures.active_mask(), &also);
             match cfg {
                 Some(cfg) => {
                     self.gestures.key_down(now, key, cfg, &mut fires);
@@ -281,13 +292,24 @@ impl RubixState {
 
     /// Pointer input arrived: held gesture keys become holds.
     fn gesture_other_input(&mut self) {
+        if !self.typing.is_idle() {
+            let mut out = Vec::new();
+            self.typing.pointer_input(self.gesture_now(), &mut out);
+            self.typing_actions.extend(out);
+        }
         if self.gestures.is_idle() {
+            self.run_typing_actions();
             return;
         }
         let mut fires = Vec::new();
         self.gestures.other_input(self.gesture_now(), None, &mut fires);
+        // A held `also` modifier is real from the first pointer input on.
+        for code in self.gestures.assert_also(None) {
+            self.typing_actions.push(crate::typing::Action::Key { code, pressed: true });
+        }
         self.queue_gesture_fires(fires);
         self.rearm_gesture_timer();
+        self.run_typing_actions();
         self.run_gesture_fires();
     }
 
@@ -296,12 +318,123 @@ impl RubixState {
         self.gestures.reset();
         self.scroll_accumulators = Default::default();
         self.pending_gesture_fires.clear();
+        let mut out = Vec::new();
+        self.typing.reset(&mut out);
+        self.typing_actions.extend(out);
+        self.flush_also_releases();
         self.rearm_gesture_timer();
+        self.run_typing_actions();
+    }
+
+    /// Let go, at the seat, of real modifiers asserted for virtual ones that ended.
+    fn flush_also_releases(&mut self) {
+        for code in self.gestures.take_also_releases() {
+            self.typing_actions.push(crate::typing::Action::Key { code, pressed: false });
+        }
+    }
+
+    fn next_typing_token(&mut self) -> u64 {
+        self.typing_token += 1;
+        self.typing_token
+    }
+
+    /// Hold the key event being filtered, to be run through again with `token`.
+    fn withhold_key(&mut self, token: u64) {
+        if let Some(rk) = self.key_in_flight.clone() {
+            self.typing_held.insert(token, rk);
+        }
+    }
+
+    /// The typing stage: true when the engine took the key (withheld it or
+    /// settled it by actions); false lets the event go on to the pipeline now.
+    fn typing_filter(&mut self, code: u16, pressed: bool) -> bool {
+        if !self.config.bindings.has_typing() && self.typing.is_idle() {
+            return false;
+        }
+        let device = self.input_device.as_ref().and_then(|d| d.device);
+        let key = crate::gesture::KeyId { device: device.unwrap_or(0), code };
+        let cfg = if pressed {
+            let facts = crate::input_bindings::device_facts(&self.devices, device);
+            self.config.bindings.typing_key(facts.as_ref(), code)
+        } else {
+            None
+        };
+        let token = self.next_typing_token();
+        let mut out = Vec::new();
+        let verdict = self.typing.key(self.gesture_now(), key, pressed, cfg, token, &mut out);
+        self.typing_actions.extend(out);
+        self.rearm_gesture_timer();
+        if verdict == crate::typing::Verdict::Consume {
+            self.withhold_key(token);
+        }
+        verdict == crate::typing::Verdict::Consume
+    }
+
+    /// A key goes down while a held virtual modifier carries an `also` real
+    /// modifier: press that first, then run this key (withheld here) again.
+    fn also_filter(&mut self, code: u16) -> bool {
+        if self.gestures.is_idle() {
+            return false;
+        }
+        let device = self.input_device.as_ref().and_then(|d| d.device);
+        let key = crate::gesture::KeyId { device: device.unwrap_or(0), code };
+        let codes = self.gestures.assert_also(Some(key));
+        if codes.is_empty() {
+            return false;
+        }
+        let token = self.next_typing_token();
+        self.withhold_key(token);
+        self.typing_actions.extend(codes.into_iter().map(|code| crate::typing::Action::Key { code, pressed: true }));
+        self.typing_actions.push(crate::typing::Action::Deliver(token));
+        true
+    }
+
+    /// Run what the typing stage decided, in order. Replays never come back
+    /// here, so one pass over the list is the whole job; a reload or layer
+    /// change a replay causes appends to the list and is picked up by the loop.
+    pub(crate) fn run_typing_actions(&mut self) {
+        if self.typing_running {
+            return;
+        }
+        self.typing_running = true;
+        while !self.typing_actions.is_empty() {
+            for action in std::mem::take(&mut self.typing_actions) {
+                match action {
+                    crate::typing::Action::Deliver(token) => self.replay_key(token),
+                    crate::typing::Action::Key { code, pressed } => self.inject_key(code, pressed),
+                    crate::typing::Action::Alt(alt) => self.emit_parsed_key(&alt),
+                }
+            }
+        }
+        self.typing_running = false;
+        if self.typing.is_idle() {
+            self.typing_held.clear();
+        }
+    }
+
+    /// Run a withheld key event through the pipeline now.
+    fn replay_key(&mut self, token: u64) {
+        let Some(rk) = self.typing_held.remove(&token) else { return };
+        let Some(keyboard) = self.seat.get_keyboard() else { return };
+        self.input_device = rk.device.clone();
+        if rk.state == KeyState::Pressed {
+            let device = rk.device.as_ref().and_then(|d| d.device).unwrap_or(0);
+            let key = crate::gesture::KeyId { device, code: rk.code.raw().saturating_sub(8) as u16 };
+            for code in self.gestures.assert_also(Some(key)) {
+                self.inject_key(code, true);
+            }
+            // The press already updated XKB when it first arrived; take that
+            // back so the pass below is the only one (modifier keys count presses).
+            keyboard.input_intercept(self, rk.code, KeyState::Released, |_, _, _| ());
+        }
+        self.typing_replay = true;
+        self.handle_key(rk.code, rk.state, rk.time);
+        self.typing_replay = false;
     }
 
     /// Keep one calloop timer aimed at the engine's earliest double-tap deadline.
     fn rearm_gesture_timer(&mut self) {
-        let want = self.gestures.next_deadline();
+        let want = [self.gestures.next_deadline(), self.typing.next_deadline()].into_iter().flatten().min();
         if self.gesture_timer.map(|(_, at)| at) == want {
             return;
         }
@@ -316,7 +449,11 @@ impl RubixState {
             let mut fires = Vec::new();
             data.gestures.tick(data.gesture_now(), &mut fires);
             data.queue_gesture_fires(fires);
+            let mut out = Vec::new();
+            data.typing.tick(data.gesture_now(), &mut out);
+            data.typing_actions.extend(out);
             data.rearm_gesture_timer();
+            data.run_typing_actions();
             data.run_gesture_fires();
             smithay::reexports::calloop::timer::TimeoutAction::Drop
         }) {
@@ -329,7 +466,12 @@ impl RubixState {
         if let Some(removed) = self.devices.remove_node(node) {
             if removed.device_gone {
                 self.gestures.forget_device(removed.device);
+                let mut out = Vec::new();
+                self.typing.forget_device(self.gesture_now(), removed.device, &mut out);
+                self.typing_actions.extend(out);
+                self.flush_also_releases();
                 self.rearm_gesture_timer();
+                self.run_typing_actions();
                 tracing::info!("input device #{} removed", removed.device);
             } else {
                 tracing::debug!("input node {node} removed from device #{}", removed.device);
@@ -410,13 +552,21 @@ impl RubixState {
         // A gesture key (declared by a gesture binding or as a virtual
         // modifier) belongs to the engine, press and release.
         let code = handle.raw_code().raw().saturating_sub(8) as u16;
+        // Typing keys decide tap or hold before anything else sees them; a key
+        // they withheld comes back through here with `typing_replay` set.
+        if !self.typing_replay && (self.typing_filter(code, pressed) || (pressed && self.also_filter(code))) {
+            return FilterResult::Intercept(KeyAction::Consumed);
+        }
         if self.gesture_filter(code, pressed, mods) {
             return FilterResult::Intercept(KeyAction::Consumed);
         }
         let device = self.input_device.as_ref().and_then(|d| d.device);
         let facts = crate::input_bindings::device_facts(&self.devices, device);
         let vmask = self.gestures.active_mask();
-        let matched_kb = self.config.bindings.find_keybind(&self.config.keybinds, facts.as_ref(), mods, vmask, sym);
+        let also = self.gestures.also_active();
+        let matched_kb = crate::input_bindings::InputBindings::mod_views(mods, vmask, &also)
+            .iter()
+            .find_map(|(m, v)| self.config.bindings.find_keybind(&self.config.keybinds, facts.as_ref(), m, *v, sym));
         // An open bar menu owns plain keys; a chord closes it and runs normally.
         if self.menu_is_open() {
             // Ctrl+j/k/n/p/u edit the map's search instead of ending the grab.
@@ -485,6 +635,45 @@ impl RubixState {
             (true, FilterResult::Intercept(action)) => FilterResult::Intercept(action),
             (true, _) => FilterResult::Intercept(KeyAction::Consumed),
             (false, _) => FilterResult::Forward,
+        }
+    }
+
+    /// One key edge through the filter and its aftermath: the client, the
+    /// gesture engine, bindings. Also how withheld keys are run again.
+    fn handle_key(&mut self, key_code: smithay::input::keyboard::Keycode, key_state: KeyState, time: u32) {
+        let serial = SERIAL_COUNTER.next_serial();
+        // The filter intercepts our Super chords on BOTH press and release
+        // (so the client never sees an orphaned edge) and returns the resolved
+        // NavAction. Everything else forwards to the focused client unchanged.
+        let action = self.seat.get_keyboard().expect("keyboard added to seat at startup").input::<KeyAction, _>(
+            self,
+            key_code,
+            key_state,
+            serial,
+            time,
+            |state, mods, handle| state.key_filter_tracked(key_state, mods, handle),
+        );
+
+        self.flush_also_releases();
+        self.run_gesture_fires();
+
+        if std::mem::take(&mut self.bar_runtime.popup.grabs_stale) {
+            self.menu_close();
+            self.menu_release_grabs();
+        }
+        self.run_map_commit();
+
+        // Act on the press edge only; the release was swallowed above purely
+        // to keep the client's key state consistent.
+        if key_state == KeyState::Pressed {
+            match action {
+                Some(KeyAction::Chain(chain)) => self.dispatch_chain(chain),
+                // Backend-neutral hand-off: the udev input source picks this
+                // up after the event and calls `session.change_vt`. winit has
+                // no session, so it simply never reads the field.
+                Some(KeyAction::SwitchVt(vt)) => self.pending_vt = Some(vt),
+                Some(KeyAction::Consumed) | None => {}
+            }
         }
     }
 
@@ -563,44 +752,14 @@ impl RubixState {
 
         match event {
             InputEvent::Keyboard { event, .. } => {
-                let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
                 let key_state = event.state();
                 let node = smithay::backend::input::Device::id(&Event::device(&event));
                 let key_code = self.remap_key(node, event.key_code(), key_state == KeyState::Pressed);
-
-                // The filter intercepts our Super chords on BOTH press and release
-                // (so the client never sees an orphaned edge) and returns the resolved
-                // NavAction. Everything else forwards to the focused client unchanged.
-                let action = self.seat.get_keyboard().expect("keyboard added to seat at startup").input::<KeyAction, _>(
-                    self,
-                    key_code,
-                    key_state,
-                    serial,
-                    time,
-                    |state, mods, handle| state.key_filter_tracked(key_state, mods, handle),
-                );
-
-                self.run_gesture_fires();
-
-                if std::mem::take(&mut self.bar_runtime.popup.grabs_stale) {
-                    self.menu_close();
-                    self.menu_release_grabs();
-                }
-                self.run_map_commit();
-
-                // Act on the press edge only; the release was swallowed above purely
-                // to keep the client's key state consistent.
-                if key_state == KeyState::Pressed {
-                    match action {
-                        Some(KeyAction::Chain(chain)) => self.dispatch_chain(chain),
-                        // Backend-neutral hand-off: the udev input source picks this
-                        // up after the event and calls `session.change_vt`. winit has
-                        // no session, so it simply never reads the field.
-                        Some(KeyAction::SwitchVt(vt)) => self.pending_vt = Some(vt),
-                        Some(KeyAction::Consumed) | None => {}
-                    }
-                }
+                self.key_in_flight = Some(ReplayKey { code: key_code, state: key_state, time, device: self.input_device.clone() });
+                self.handle_key(key_code, key_state, time);
+                self.key_in_flight = None;
+                self.run_typing_actions();
             }
             // Relative motion (udev/libinput mice): mirrors the absolute arm
             // below, but the new location is accumulated from a delta instead
@@ -1083,13 +1242,13 @@ impl RubixState {
     /// it reaches the focused client (or the active grab) without re-entering
     /// the binding filter. Called from dispatch, never from inside a filter.
     fn emit_key(&mut self, text: &str) {
-        let key = match crate::emit_key::EmitKey::parse(text) {
-            Ok(key) => key,
-            Err(e) => {
-                tracing::warn!("{e}; ignoring");
-                return;
-            }
-        };
+        match crate::emit_key::EmitKey::parse(text) {
+            Ok(key) => self.emit_parsed_key(&key),
+            Err(e) => tracing::warn!("{e}; ignoring"),
+        }
+    }
+
+    fn emit_parsed_key(&mut self, key: &crate::emit_key::EmitKey) {
         let Some(keyboard) = self.seat.get_keyboard() else { return };
         let held = keyboard.modifier_state();
         let is_down = |code: u16| match code {
@@ -1100,17 +1259,24 @@ impl RubixState {
             _ => false,
         };
         for (code, pressed) in key.sequence(is_down) {
-            let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-            let time = std::time::Duration::from(smithay::utils::Clock::<smithay::utils::Monotonic>::new().now()).as_millis() as u32;
-            keyboard.input::<(), _>(
-                self,
-                smithay::input::keyboard::Keycode::new(code as u32 + 8),
-                state,
-                SERIAL_COUNTER.next_serial(),
-                time,
-                |_, _, _| FilterResult::Forward,
-            );
+            self.inject_key(code, pressed);
         }
+    }
+
+    /// One key edge straight to the seat (client or active grab), bypassing
+    /// the binding filter.
+    fn inject_key(&mut self, code: u16, pressed: bool) {
+        let Some(keyboard) = self.seat.get_keyboard() else { return };
+        let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+        let time = std::time::Duration::from(smithay::utils::Clock::<smithay::utils::Monotonic>::new().now()).as_millis() as u32;
+        keyboard.input::<(), _>(
+            self,
+            smithay::input::keyboard::Keycode::new(code as u32 + 8),
+            state,
+            SERIAL_COUNTER.next_serial(),
+            time,
+            |_, _, _| FilterResult::Forward,
+        );
     }
 
     pub(crate) fn dispatch_nav(&mut self, action: NavAction) {

@@ -669,6 +669,19 @@ pub struct RubixState {
     /// Recognized gestures waiting to run: filled inside the keyboard filter,
     /// which cannot dispatch, and drained right after it.
     pub(crate) pending_gesture_fires: Vec<Vec<crate::input::NavAction>>,
+    /// Typing-grade tap/hold (home-row mods and friends); see typing.rs.
+    pub(crate) typing: crate::typing::TypingEngine,
+    /// Decisions of the typing engine (and `also` modifier presses) waiting to
+    /// run: produced inside the keyboard filter, run right after it.
+    pub(crate) typing_actions: Vec<crate::typing::Action>,
+    /// Key events the engine took and may hand back, by token.
+    pub(crate) typing_held: std::collections::HashMap<u64, crate::input::ReplayKey>,
+    pub(crate) typing_token: u64,
+    /// Set while a withheld key event is run through the pipeline again.
+    pub(crate) typing_replay: bool,
+    pub(crate) typing_running: bool,
+    /// The key event being filtered right now, for withholding it.
+    pub(crate) key_in_flight: Option<crate::input::ReplayKey>,
     /// Pointer buttons currently down, so motion while dragging counts as input
     /// for a held virtual modifier.
     pub(crate) pointer_buttons_down: u32,
@@ -854,6 +867,13 @@ impl RubixState {
             gesture_epoch: Instant::now(),
             gesture_timer: None,
             pending_gesture_fires: Vec::new(),
+            typing: Default::default(),
+            typing_actions: Vec::new(),
+            typing_held: Default::default(),
+            typing_token: 0,
+            typing_replay: false,
+            typing_running: false,
+            key_in_flight: None,
             pointer_buttons_down: 0,
             pointer_clicks_consumed: HashSet::new(),
             scroll_accumulators: Default::default(),

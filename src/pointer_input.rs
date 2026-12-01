@@ -44,9 +44,11 @@ impl RubixState {
         let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
         let device = self.input_device.as_ref().and_then(|d| d.device);
         let facts = device_facts(&self.devices, device);
-        self.config
-            .bindings
-            .find_pointer(facts.as_ref(), trigger, &mods, self.gestures.active_mask())
+        let vmask = self.gestures.active_mask();
+        let also = self.gestures.also_active();
+        crate::input_bindings::InputBindings::mod_views(&mods, vmask, &also)
+            .iter()
+            .find_map(|(m, v)| self.config.bindings.find_pointer(facts.as_ref(), trigger, m, *v))
             .map(|b| b.chain.clone())
     }
 
