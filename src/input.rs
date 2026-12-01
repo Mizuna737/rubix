@@ -402,7 +402,7 @@ impl RubixState {
                 match action {
                     crate::typing::Action::Deliver(token) => self.replay_key(token),
                     crate::typing::Action::Key { code, pressed } => self.inject_key(code, pressed),
-                    crate::typing::Action::Alt(alt) => self.emit_parsed_key(&alt),
+                    crate::typing::Action::Alt(alt) => self.run_typing_alt(&alt),
                 }
             }
         }
@@ -410,6 +410,58 @@ impl RubixState {
         if self.typing.is_idle() {
             self.typing_held.clear();
         }
+    }
+
+    /// A long press's alternate: a compositor binding for the chord wins, as it
+    /// would for a typed chord; with none, the chord goes to the client.
+    fn run_typing_alt(&mut self, alt: &crate::emit_key::EmitKey) {
+        match self.typing_alt_binding(alt) {
+            Some(chain) => self.dispatch_chain(chain),
+            None => self.emit_parsed_key(alt),
+        }
+    }
+
+    /// The chain the binding tables hold for `alt` right now, found the way
+    /// `key_filter` finds one: held modifiers plus the chord's own, the keysym
+    /// XKB gives that key under them, the same layers and device tables.
+    fn typing_alt_binding(&mut self, alt: &crate::emit_key::EmitKey) -> Option<Vec<NavAction>> {
+        let keyboard = self.seat.get_keyboard()?;
+        let mut mods = keyboard.modifier_state();
+        for &m in &alt.mods {
+            match m {
+                125 => mods.logo = true,
+                56 => mods.alt = true,
+                29 => mods.ctrl = true,
+                42 => mods.shift = true,
+                _ => {}
+            }
+        }
+        let sym = keyboard.with_xkb_state(self, |ctx| {
+            let xkb = ctx.xkb().lock().unwrap();
+            // Safety: the lock is held and the keymap outlives this call.
+            let (keymap, live) = unsafe { (xkb.keymap(), xkb.state()) };
+            let mut probe = xkb::State::new(keymap);
+            probe.update_mask(
+                live.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+                live.serialize_mods(xkb::STATE_MODS_LATCHED),
+                live.serialize_mods(xkb::STATE_MODS_LOCKED),
+                0,
+                0,
+                live.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+            );
+            for &m in &alt.mods {
+                probe.update_key(xkb::Keycode::new(m as u32 + 8), xkb::KeyDirection::Down);
+            }
+            probe.key_get_one_sym(xkb::Keycode::new(alt.code as u32 + 8)).raw()
+        });
+        let device = self.input_device.as_ref().and_then(|d| d.device);
+        let facts = crate::input_bindings::device_facts(&self.devices, device);
+        let vmask = self.gestures.active_mask();
+        let also = self.gestures.also_active();
+        crate::input_bindings::InputBindings::mod_views(&mods, vmask, &also)
+            .iter()
+            .find_map(|(m, v)| self.config.bindings.find_keybind(&self.config.keybinds, facts.as_ref(), m, *v, sym))
+            .map(|kb| kb.chain.clone())
     }
 
     /// Run a withheld key event through the pipeline now.
