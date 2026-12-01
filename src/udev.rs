@@ -37,7 +37,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
@@ -2853,39 +2853,63 @@ pub(crate) fn output_power_status(udev: &Rc<RefCell<UdevData>>) -> Vec<(String, 
 /// The timer closure captures its own `udev` clone and reaches `&mut RubixState`
 /// directly through the loop's shared calloop data, exactly like every other source.
 fn schedule_render(udev: &Rc<RefCell<UdevData>>, node: DrmNode, crtc: crtc::Handle, delay: Duration) {
-    // At most one immediate render per output: every nudge used to add a timer, and each render
-    // reschedules itself while animating, so bursts of input (menu hover) multiplied into parallel
-    // render loops that drained slowly afterwards. Delayed renders are left alone (the bar's wake
-    // bookkeeping counts on them firing).
+    // At most one pending render timer per output, immediate or delayed. Every render reschedules
+    // itself while animating or border-ticking, and the vblank handler, bar wakes and nudges each
+    // schedule their own, so letting them stack spawned extra self-perpetuating render loops that
+    // never died (a border tick never stops) and piled up renders per vblank. An earlier request
+    // replaces the pending timer; a later or equal one is dropped. Anything dropped is
+    // re-requested by the render that fires first, which recomputes its own wakes.
     let key = (node, crtc);
-    if delay.is_zero() && !PENDING_IMMEDIATE.with_borrow_mut(|p| p.insert(key)) {
-        return;
-    }
+    let due = Instant::now() + delay;
+    let pending = PENDING_RENDER.with_borrow(|p| p.get(&key).map(|(at, _)| *at));
     let loop_handle = udev.borrow().loop_handle.clone();
+    match render_coalesce(pending, due) {
+        RenderCoalesce::Keep => return,
+        RenderCoalesce::Replace => {
+            if let Some((_, token)) = PENDING_RENDER.with_borrow_mut(|p| p.remove(&key)) {
+                loop_handle.remove(token);
+            }
+        }
+        RenderCoalesce::Arm => {}
+    }
     let udev = udev.clone();
     let timer = if delay.is_zero() {
         Timer::immediate()
     } else {
         Timer::from_duration(delay)
     };
-    let immediate = delay.is_zero();
-    if let Err(e) = loop_handle.insert_source(timer, move |_, _, data| {
-        if immediate {
-            PENDING_IMMEDIATE.with_borrow_mut(|p| p.remove(&key));
-        }
+    match loop_handle.insert_source(timer, move |_, _, data| {
+        PENDING_RENDER.with_borrow_mut(|p| p.remove(&key));
         render(&udev, data, node, crtc);
         TimeoutAction::Drop
     }) {
-        if immediate {
-            PENDING_IMMEDIATE.with_borrow_mut(|p| p.remove(&key));
+        Ok(token) => {
+            PENDING_RENDER.with_borrow_mut(|p| p.insert(key, (due, token)));
         }
-        tracing::warn!("failed to schedule render for {crtc:?}: {e}");
+        Err(e) => tracing::warn!("failed to schedule render for {crtc:?}: {e}"),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RenderCoalesce {
+    Arm,
+    Replace,
+    Keep,
+}
+
+/// Pure decision for `schedule_render`: given the pending timer's due time (if any) and the
+/// requested one, arm fresh, replace the pending timer, or keep it.
+fn render_coalesce(pending: Option<Instant>, due: Instant) -> RenderCoalesce {
+    match pending {
+        None => RenderCoalesce::Arm,
+        Some(at) if due < at => RenderCoalesce::Replace,
+        Some(_) => RenderCoalesce::Keep,
     }
 }
 
 thread_local! {
-    /// Outputs with an immediate render armed; see `schedule_render`.
-    static PENDING_IMMEDIATE: RefCell<std::collections::HashSet<(DrmNode, crtc::Handle)>> = RefCell::new(std::collections::HashSet::new());
+    /// The one pending render timer per output (due time and its loop token); see `schedule_render`.
+    static PENDING_RENDER: RefCell<std::collections::HashMap<(DrmNode, crtc::Handle), (Instant, RegistrationToken)>> = RefCell::new(std::collections::HashMap::new());
 }
 
 /// Why the primary plane refused the fullscreen buffer, as far as its format
@@ -3071,5 +3095,21 @@ mod power_transition_tests {
     #[test]
     fn on_requesting_off_transitions_to_powered_off() {
         assert_eq!(power_transition(false, false), Some(true));
+    }
+}
+
+#[cfg(test)]
+mod render_coalesce_tests {
+    use super::{render_coalesce, RenderCoalesce};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn decides_arm_replace_keep() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(10);
+        assert_eq!(render_coalesce(None, later), RenderCoalesce::Arm);
+        assert_eq!(render_coalesce(Some(later), now), RenderCoalesce::Replace);
+        assert_eq!(render_coalesce(Some(now), later), RenderCoalesce::Keep);
+        assert_eq!(render_coalesce(Some(now), now), RenderCoalesce::Keep);
     }
 }
