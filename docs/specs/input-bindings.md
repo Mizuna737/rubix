@@ -49,7 +49,13 @@ Every key and button event goes through four stages, in order:
   `config/default/input.toml`. A long press's alternate chord is matched
   against the compositor's bindings first (same layers and device tables as a
   typed chord, so `long = "Super+esc"` fires a `"Super+Escape"` binding); only
-  when nothing is bound is it typed to the client.
+  when nothing is bound is it typed to the client (looked up against the
+  device of the long key itself).
+  `dwell_ms` (`[typing]` default 0, per-key override) gates permissive hold: the
+  other key's release only makes a hold if the hold key has been down at least
+  that long at that moment; otherwise the key stays undecided (release-first =
+  tap/roll, past the tapping term = hold) and a later qualifying release still
+  holds. A value at or above the tapping term disables permissive hold for the key.
 
 ### Bindings
 - Bindings live in tables: global, and per device

@@ -57,6 +57,8 @@ pub struct TypingCfg {
     pub term_ms: Ms,
     /// A press this soon after the previous key press is a tap, undelayed.
     pub streak_ms: Ms,
+    /// Permissive hold only counts once the key has been down this long.
+    pub dwell_ms: Ms,
 }
 
 /// A typing key as configured: kind plus per-key threshold overrides.
@@ -66,6 +68,7 @@ pub struct TypingSpec {
     /// Overrides the kind's default term (`tapping_term_ms` / `long_ms`).
     pub term_ms: Option<Ms>,
     pub streak_ms: Option<Ms>,
+    pub dwell_ms: Option<Ms>,
 }
 
 /// `[typing]` defaults.
@@ -74,15 +77,17 @@ pub struct TypingTiming {
     pub tapping_term_ms: Ms,
     pub long_ms: Ms,
     pub streak_ms: Ms,
+    pub dwell_ms: Ms,
 }
 
 pub const DEFAULT_TAPPING_TERM_MS: Ms = 150;
 pub const DEFAULT_LONG_MS: Ms = 200;
 pub const DEFAULT_STREAK_MS: Ms = 100;
+pub const DEFAULT_DWELL_MS: Ms = 0;
 
 impl Default for TypingTiming {
     fn default() -> Self {
-        TypingTiming { tapping_term_ms: DEFAULT_TAPPING_TERM_MS, long_ms: DEFAULT_LONG_MS, streak_ms: DEFAULT_STREAK_MS }
+        TypingTiming { tapping_term_ms: DEFAULT_TAPPING_TERM_MS, long_ms: DEFAULT_LONG_MS, streak_ms: DEFAULT_STREAK_MS, dwell_ms: DEFAULT_DWELL_MS }
     }
 }
 
@@ -96,6 +101,7 @@ impl TypingTiming {
             kind: spec.kind.clone(),
             term_ms: spec.term_ms.unwrap_or(default_term),
             streak_ms: spec.streak_ms.unwrap_or(self.streak_ms),
+            dwell_ms: spec.dwell_ms.unwrap_or(self.dwell_ms),
         }
     }
 }
@@ -107,8 +113,8 @@ pub enum Action {
     Deliver(u64),
     /// Press or release a real key straight at the seat (a hold's modifier).
     Key { code: u16, pressed: bool },
-    /// Type a chord once (a long press's alternate).
-    Alt(EmitKey),
+    /// Type a chord once (a long press's alternate), from the key on this device.
+    Alt(EmitKey, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,7 +306,10 @@ impl TypingEngine {
                 Some(Resolution::Plain)
             } else {
                 match u.cfg.kind {
-                    TypingKind::HoldTap { .. } if !e.pressed && self.queue.iter().take(i).any(|p| p.pressed && p.key == e.key) => {
+                    TypingKind::HoldTap { .. } if !e.pressed
+                        && e.at.saturating_sub(u.ev.at) >= u.cfg.dwell_ms
+                        && self.queue.iter().take(i).any(|p| p.pressed && p.key == e.key) =>
+                    {
                         Some(Resolution::Hold)
                     }
                     TypingKind::Long { .. } if e.pressed => Some(Resolution::Plain),
@@ -331,7 +340,7 @@ impl TypingEngine {
                 self.fates.insert(u.ev.key, Fate::Hold(hold));
             }
             (Resolution::Alt, TypingKind::Long { alt }) => {
-                out.push(Action::Alt(alt));
+                out.push(Action::Alt(alt, u.ev.key.device));
                 self.fates.insert(u.ev.key, Fate::Spent);
             }
             _ => out.push(Action::Deliver(u.ev.token)),

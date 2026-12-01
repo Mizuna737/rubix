@@ -422,6 +422,7 @@ const TYPING_SCHEMA: &[(&str, Schema)] = &[
     ("tapping_term_ms", Schema::Leaf),
     ("long_ms", Schema::Leaf),
     ("streak_ms", Schema::Leaf),
+    ("dwell_ms", Schema::Leaf),
     ("global", Schema::FreeForm),
     ("device", Schema::FreeForm),
 ];

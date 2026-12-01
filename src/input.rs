@@ -402,7 +402,7 @@ impl RubixState {
                 match action {
                     crate::typing::Action::Deliver(token) => self.replay_key(token),
                     crate::typing::Action::Key { code, pressed } => self.inject_key(code, pressed),
-                    crate::typing::Action::Alt(alt) => self.run_typing_alt(&alt),
+                    crate::typing::Action::Alt(alt, device) => self.run_typing_alt(&alt, device),
                 }
             }
         }
@@ -414,8 +414,8 @@ impl RubixState {
 
     /// A long press's alternate: a compositor binding for the chord wins, as it
     /// would for a typed chord; with none, the chord goes to the client.
-    fn run_typing_alt(&mut self, alt: &crate::emit_key::EmitKey) {
-        match self.typing_alt_binding(alt) {
+    fn run_typing_alt(&mut self, alt: &crate::emit_key::EmitKey, device: u32) {
+        match self.typing_alt_binding(alt, device) {
             Some(chain) => self.dispatch_chain(chain),
             None => self.emit_parsed_key(alt),
         }
@@ -424,7 +424,7 @@ impl RubixState {
     /// The chain the binding tables hold for `alt` right now, found the way
     /// `key_filter` finds one: held modifiers plus the chord's own, the keysym
     /// XKB gives that key under them, the same layers and device tables.
-    fn typing_alt_binding(&mut self, alt: &crate::emit_key::EmitKey) -> Option<Vec<NavAction>> {
+    fn typing_alt_binding(&mut self, alt: &crate::emit_key::EmitKey, device: u32) -> Option<Vec<NavAction>> {
         let keyboard = self.seat.get_keyboard()?;
         let mut mods = keyboard.modifier_state();
         for &m in &alt.mods {
@@ -454,8 +454,7 @@ impl RubixState {
             }
             probe.key_get_one_sym(xkb::Keycode::new(alt.code as u32 + 8)).raw()
         });
-        let device = self.input_device.as_ref().and_then(|d| d.device);
-        let facts = crate::input_bindings::device_facts(&self.devices, device);
+        let facts = crate::input_bindings::device_facts(&self.devices, Some(device));
         let vmask = self.gestures.active_mask();
         let also = self.gestures.also_active();
         crate::input_bindings::InputBindings::mod_views(&mods, vmask, &also)

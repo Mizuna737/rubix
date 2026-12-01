@@ -158,9 +158,11 @@ mouse_follows_focus = false
 #   tapping_term_ms = 150   # held this long (alone) = hold      (hold keys)
 #   long_ms = 200           # held this long (alone) = alternate (long keys)
 #   streak_ms = 100         # pressed this soon after any key press = plain tap, undelayed
+#   dwell_ms = 0            # a hold key must be down this long before another key's quick press-and-release turns it into a hold (0 = at once; a value at or above the tapping term makes quick overlaps always type both keys)
 #   [typing.device."3554:fa09"]       # same selectors as [keybinds.device."..."]
 #   a = { hold = "Shift" }                          # hold key: tap types a, hold is Shift
 #   f = { hold = "Alt", tapping_term_ms = 200 }
+#   j = { hold = "Ctrl", dwell_ms = 60 }            # fast overlaps under 60ms type j and the other key
 #   x = { long = "Control+x", streak_ms = 150 }     # long key: tap types x, long press sends Ctrl+x
 #   "1" = { long = "f1", long_ms = 200 }
 #   q = {}                                          # explicitly plain (shadows another table)
