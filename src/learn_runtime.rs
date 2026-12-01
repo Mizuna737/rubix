@@ -18,7 +18,7 @@ use crate::config_writeback::{apply_to_file, apply_to_new_file, camel_case, Edit
 use crate::device_profile::DeviceKind;
 use crate::input_bindings::{device_facts, BindingSelector};
 use crate::learn::{chain_value, DeviceCard, LearnKey, LearnState, Outcome, Screen, Selected, WriteRequest};
-use crate::learn_rows::{self, KeyQuery, LayerRef, Row};
+use crate::learn_rows::{self, Group, KeySel, LayerRef, Row};
 use crate::state::RubixState;
 
 /// What the filter saw of one key edge.
@@ -46,6 +46,23 @@ fn learn_key(facts: &KeyFacts) -> Option<LearnKey> {
                 _ => None,
             }
         }
+    }
+}
+
+/// The top-level table a remap, role or typing key lives under.
+fn entry_kind(group: Group) -> &'static str {
+    match group {
+        Group::Remap => "remap",
+        Group::Role => "modifiers",
+        _ => "typing",
+    }
+}
+
+/// The table for such an entry that is not tied to a device.
+fn global_entry_table(group: Group) -> Vec<String> {
+    match group {
+        Group::Role => vec!["modifiers".to_owned()],
+        _ => vec![entry_kind(group).to_owned(), "global".to_owned()],
     }
 }
 
@@ -144,7 +161,18 @@ impl RubixState {
         let browsing = matches!(learn.screen, Screen::Browse { .. });
         let operate = learn_key(&facts).filter(|k| learn.wants_key(*k));
         let physical = physical.raw().saturating_sub(8) as u16;
-        match operate.filter(|_| self.learn_control_device(device)) {
+        let control = operate.filter(|_| self.learn_control_device(device));
+        // The remap picker takes the next key pressed on the device being edited as its target;
+        // only the keys that confirm or leave still operate it.
+        let capturing = self.bar_runtime.popup.learn.as_ref().is_some_and(|l| l.capturing() && l.selected.as_ref().is_some_and(|s| s.device == device));
+        if capturing && !matches!(control, Some(LearnKey::Enter | LearnKey::Escape | LearnKey::Backspace | LearnKey::Delete)) {
+            if let (Some(name), Some(learn)) = (crate::evdev_keys::key_name(physical), self.bar_runtime.popup.learn.as_mut()) {
+                learn.capture(name);
+            }
+            self.nudge_render();
+            return true;
+        }
+        match control {
             Some(key) => {
                 let outcome = self.bar_runtime.popup.learn.as_mut().map(|l| l.key(key));
                 if let Some(outcome) = outcome {
@@ -227,16 +255,8 @@ impl RubixState {
             .filter_map(|&i| bindings.layers().get(i))
             .map(|l| LayerRef { name: l.name.clone(), passthrough: l.passthrough })
             .collect();
-        let chain = learn_rows::scope_chain(&raw, &layers, &applies);
-        let names = if selected.button {
-            learn_rows::button_names(selected.code, &selected.key_name)
-        } else {
-            std::iter::once(selected.key_name.to_ascii_lowercase()).chain(selected.sym_name.iter().map(|s| s.to_ascii_lowercase())).collect()
-        };
-        let vmod = bindings.modifier_role(facts.as_ref(), selected.code).and_then(|(bit, _)| bindings.mods.name(bit)).map(str::to_owned);
-        let rows = learn_rows::collect_rows(&raw, &prov, &chain, &KeyQuery { names, vmod });
-        let standard = learn_rows::standard_triggers(selected.button.then_some(selected.code), &selected.key_name);
-        (learn_rows::with_standard_slots(rows, standard), None)
+        let sel = KeySel { physical: selected.physical, code: selected.code, key_name: &selected.key_name, sym_name: selected.sym_name.as_deref(), button: selected.button };
+        (learn_rows::build_rows(&raw, &prov, &layers, &applies, &sel), None)
     }
 
     fn learn_apply(&mut self, outcome: Outcome) {
@@ -297,6 +317,43 @@ impl RubixState {
                         }
                     }
                 }
+            }
+            WriteRequest::SetEntry { row, value } => match &row.source {
+                Some(source) => apply_to_file(&dir.join(&source.file), &source.table, &Edit::Set { key: &source.key, value: &value })
+                    .map(|_| format!("Saved {} in {}", row.trigger, source.file.display()))
+                    .map_err(|e| e.to_string()),
+                None => {
+                    let facts = device_facts(&self.devices, device);
+                    let applies = |text: &str| BindingSelector::parse(text).is_some_and(|s| facts.as_ref().is_some_and(|f| s.matches(f)));
+                    let target = match device {
+                        Some(_) => learn_rows::entry_table(&raw, &prov, &applies, row.group),
+                        None => learn_rows::global_table(&prov).map(|(_, file)| (global_entry_table(row.group), file)),
+                    };
+                    match target {
+                        Some((table, file)) => apply_to_file(&dir.join(&file), &table, &Edit::Set { key: &row.trigger, value: &value })
+                            .map(|_| format!("Saved {} in {}", row.trigger, file.display()))
+                            .map_err(|e| e.to_string()),
+                        None => {
+                            let suggested = device.and_then(|id| self.devices.get(id)).map_or_else(|| "input".to_owned(), |d| camel_case(&d.name));
+                            if let Some(learn) = self.bar_runtime.popup.learn.as_mut() {
+                                learn.ask_entry_file_name(row, value, &suggested);
+                            }
+                            return;
+                        }
+                    }
+                }
+            },
+            WriteRequest::NewFileEntry { row, value, stem } => {
+                let (table, header) = match device.and_then(|id| self.devices.get(id)) {
+                    Some(d) => (
+                        vec![entry_kind(row.group).to_owned(), "device".to_owned(), format!("{:04x}:{:04x}", d.vendor, d.product)],
+                        format!("{} for {}. Created by Rubix learn mode.", entry_kind(row.group), d.name),
+                    ),
+                    None => (global_entry_table(row.group), "Global input settings. Created by Rubix learn mode.".to_owned()),
+                };
+                apply_to_new_file(&dir, &stem, &header, &table, &Edit::Set { key: &row.trigger, value: &value })
+                    .map(|path| format!("Saved {} in {}", row.trigger, path.display()))
+                    .map_err(|e| e.to_string())
             }
             WriteRequest::NewFile { row, chain, stem } => {
                 let Some(value) = chain_value(&chain) else { return };

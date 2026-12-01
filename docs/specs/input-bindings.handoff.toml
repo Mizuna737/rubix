@@ -396,6 +396,24 @@ items = [
   "touch and tablet input is not intercepted",
 ]
 
+[batch7b]
+summary = "learn overlay shows and edits remaps, modifier roles and typing keys (rows before the gesture rows)"
+files = [
+  "src/learn_rows.rs   # Group +Remap/Role (before Typing, Tap..), Chain/scope_chain_full (selectors unioned over keybinds/typing/modifiers/remap, passthrough cut kept as hidden scopes), collect_entry_rows, describe_typing, with_entry_slots, build_rows (pure, used by runtime and the real_config test), entry_table, Row.current",
+  "src/learn.rs        # Screen::TypingChoose + Screen::Entry(EntryStep), WriteRequest::SetEntry/NewFileEntry, capture() for the remap picker, validation through the loader's own code",
+  "src/learn_runtime.rs # build_rows glue, remap-key capture in learn_takes_key, SetEntry/NewFileEntry writes",
+  "src/learn_scene.rs  # screens, group_label from [learn], role color",
+  "src/remap.rs, src/input_bindings.rs, src/config.rs # validate_entry, validate_modifier_entry, validate_typing_entry",
+  "src/config.rs, config_loader.rs, config/default/input.toml # [learn] role_color remap_label modifier_label typing_label",
+]
+known_gaps = [
+  "per-key typing timings are shown, not editable",
+  "remap picker on a keyboard: its own Enter/Escape/Backspace/Delete cannot be captured as targets (type the name or use another keyboard)",
+  "role rows for a key use the first table that names it; names declared in a lower table that a higher one shadows are not listed",
+  "pointer buttons get no remap/role/typing slots (remap does not touch buttons)",
+  "not driven on real hardware: rows verified against the real config in the real_config test only",
+]
+
 [batch7.notes_for_r2_device_control_panel]
 items = [
   "seam: LearnState.device is a DeviceCard (name, profile, seen keys) and Screen is an enum; a device-control panel is a new Screen variant (or a sibling struct) reached from Browse with another control key, drawn by a new function beside paint_screen in learn_scene.rs on the right-hand pane",

@@ -25,8 +25,24 @@ const CONFIG: &str = r#"
 [layer.game.keybinds.device."1532:0244"]
 "1:DoubleTap" = "NoOp"
 
+[typing]
+tapping_term_ms = 160
+
 [typing.device."1532:0244"]
 "1" = { hold = "Shift" }
+"a" = { hold = "Alt", tapping_term_ms = 200 }
+
+[typing.device."name:other"]
+"1" = { long = "f1" }
+
+[remap.device."1532:0244"]
+leftshift = "f13"
+
+[layer.game.remap.device."1532:0244"]
+"2" = "1"
+
+[modifiers.device."1532:0244"]
+"f13" = { name = "M7", also = "Super" }
 "#;
 
 fn raw() -> toml::Table {
@@ -42,6 +58,14 @@ fn prov() -> Provenance {
         ("keybinds.device.1532:0244.Shift+1:LongTap", "tartarus.toml"),
         ("keybinds.device.1532:0244.f13:Tap", "tartarus.toml"),
         ("layer.game.keybinds.1:Tap", "game.toml"),
+        ("typing.device.1532:0244", "typing.toml"),
+        ("typing.device.1532:0244.1", "typing.toml"),
+        ("typing.device.1532:0244.a", "typing.toml"),
+        ("remap.device.1532:0244", "dev.toml"),
+        ("remap.device.1532:0244.leftshift", "dev.toml"),
+        ("layer.game.remap.device.1532:0244.2", "game.toml"),
+        ("modifiers.device.1532:0244", "dev.toml"),
+        ("modifiers.device.1532:0244.f13", "dev.toml"),
         ("keybinds.f13:Tap", "input.toml"),
     ] {
         p.insert(key.into(), PathBuf::from(file));
@@ -93,9 +117,7 @@ fn rows_carry_scope_file_and_shadowing() {
     let long = rows.iter().find(|r| r.group == Group::LongTap).unwrap();
     assert_eq!(long.chord, "Shift+1");
     assert_eq!(long.summary, "StackNext / Spawn x");
-    let typing = rows.iter().find(|r| r.group == Group::Typing).unwrap();
-    assert_eq!(typing.summary, "hold = Shift");
-    assert!(!typing.editable);
+    assert!(rows.iter().all(|r| r.group != Group::Typing), "typing rows come from collect_entry_rows");
 }
 
 #[test]
@@ -162,6 +184,64 @@ fn trigger_identity_ignores_alias_order_and_case() {
     assert!(parse_trigger("").is_none());
 }
 
+const LEFTSHIFT: u16 = 42;
+const F13: u16 = 183;
+const KEY_1: u16 = 2;
+const KEY_A: u16 = 30;
+
+fn sel<'a>(physical: u16, code: u16, name: &'a str) -> KeySel<'a> {
+    KeySel { physical, code, key_name: name, sym_name: None, button: false }
+}
+
+#[test]
+fn remap_then_role_then_typing_then_bindings_for_a_remapped_key() {
+    let rows = build_rows(&raw(), &prov(), &[], &tartarus, &sel(LEFTSHIFT, F13, "f13"));
+    let groups: Vec<_> = rows.iter().map(|r| r.group).collect();
+    let first_binding = groups.iter().position(|g| *g >= Group::Tap).unwrap();
+    assert_eq!(&groups[..first_binding], [Group::Remap, Group::Role, Group::Typing], "remap, role, typing slot, then bindings");
+    let remap = &rows[0];
+    assert_eq!((remap.summary.as_str(), remap.scope.as_str()), ("\u{2192} f13", "device 1532:0244"));
+    assert_eq!(remap.source.as_ref().unwrap().file, PathBuf::from("dev.toml"));
+    assert_eq!(rows[1].summary, "M7, also holds Super");
+    assert!(rows[2].source.is_none() && rows[2].editable, "f13 has no typing key: an empty slot");
+    assert!(rows.iter().any(|r| r.group == Group::Tap && r.summary == "ToggleStack"), "the bindings are those of f13, the remapped key");
+    assert!(rows.iter().all(|r| r.group != Group::Tap || r.chord.eq_ignore_ascii_case("f13")));
+}
+
+#[test]
+fn typing_rows_show_effective_timings_and_mark_key_overrides() {
+    let rows = build_rows(&raw(), &prov(), &[], &tartarus, &sel(KEY_A, KEY_A, "a"));
+    let typing = rows.iter().find(|r| r.group == Group::Typing).unwrap();
+    assert_eq!(typing.summary, "hold = Alt  term 200ms (key), streak 100ms, dwell 0ms");
+    let rows = build_rows(&raw(), &prov(), &[], &tartarus, &sel(KEY_1, KEY_1, "1"));
+    let typing = rows.iter().find(|r| r.group == Group::Typing).unwrap();
+    assert_eq!(typing.summary, "hold = Shift  term 160ms, streak 100ms, dwell 0ms", "[typing] defaults apply");
+    assert_eq!(typing.source.as_ref().unwrap().table, ["typing", "device", "1532:0244"]);
+}
+
+#[test]
+fn a_layer_remap_comes_first_and_a_passthrough_layer_turns_typing_off_but_not_remaps() {
+    let rows = build_rows(&raw(), &prov(), &game(true), &tartarus, &sel(KEY_1, KEY_1, "1"));
+    let typing: Vec<_> = rows.iter().filter(|r| r.group == Group::Typing).collect();
+    assert_eq!(typing.len(), 1);
+    assert!(typing[0].summary.starts_with("off in layer game (would be hold = Shift"), "{}", typing[0].summary);
+    assert!(!typing[0].editable);
+    let rows = build_rows(&raw(), &prov(), &game(true), &tartarus, &sel(3, 3, "2"));
+    let remap = rows.iter().find(|r| r.group == Group::Remap && r.source.is_some()).unwrap();
+    assert_eq!((remap.scope.as_str(), remap.summary.as_str()), ("layer game, device 1532:0244", "\u{2192} 1"));
+}
+
+#[test]
+fn new_entries_go_to_the_devices_table_in_the_file_that_holds_it() {
+    let (table, file) = entry_table(&raw(), &prov(), &tartarus, Group::Remap).unwrap();
+    assert_eq!((table.join("."), file), ("remap.device.1532:0244".to_owned(), PathBuf::from("dev.toml")));
+    let (table, file) = entry_table(&raw(), &prov(), &tartarus, Group::Typing).unwrap();
+    assert_eq!((table.join("."), file), ("typing.device.1532:0244".to_owned(), PathBuf::from("typing.toml")));
+    let (table, _) = entry_table(&raw(), &prov(), &tartarus, Group::Role).unwrap();
+    assert_eq!(table.join("."), "modifiers.device.1532:0244");
+    assert!(entry_table(&raw(), &prov(), &|_| false, Group::Remap).is_none());
+}
+
 /// With RUBIX_TEST_CONFIG_DIR set, reads that real directory and prints what the learn
 /// overlay would list for a Tartarus key, a keyboard key and the mouse; skipped otherwise.
 #[test]
@@ -179,4 +259,25 @@ fn real_config_rows_read_back_with_their_files() {
     assert!(rows.iter().any(|r| r.group == Group::Tap && r.source.as_ref().is_some_and(|s| s.file.ends_with("tartarusDevice.toml"))), "T1 tap should come from tartarusDevice.toml");
     let (table_path, file) = device_table(&table, &prov, &|sel| sel == "1532:0244").expect("tartarus has a table");
     println!("new tartarus bindings go to {table_path:?} in {}", file.display());
+
+    use crate::evdev_keys::key_code;
+    let show = |label: &str, device: &str, key: &str, layers: &[LayerRef]| {
+        let applies = |sel: &str| sel == device;
+        let physical = key_code(key).expect("key");
+        let chain = scope_chain_full(&table, layers, &applies);
+        let remapped = collect_entry_rows(&table, &prov, &chain, physical, physical).into_iter().find(|r| r.group == Group::Remap && !r.shadowed && r.source.is_some());
+        let target = remapped.as_ref().and_then(|r| r.current.as_ref()).and_then(toml::Value::as_str).and_then(key_code).unwrap_or(physical);
+        let name = crate::evdev_keys::key_name(target).unwrap_or("?");
+        println!("== {label}: {device} key {key} -> {name}");
+        for row in build_rows(&table, &prov, layers, &applies, &sel(physical, target, name)) {
+            let file = row.source.as_ref().map_or(String::new(), |s| s.file.display().to_string());
+            println!("  {:<9} {:<28} [{}] {file}", row.group.label(), if row.summary.is_empty() { "(unset)" } else { &row.summary }, row.scope);
+        }
+    };
+    show("keyboard", "3554:fa09", "1", &[]);
+    show("keyboard", "3554:fa09", "a", &[]);
+    show("keyboard", "3554:fa09", "capslock", &[]);
+    show("tartarus", "1532:0244", "leftshift", &[]);
+    show("tartarus, game layer", "1532:0244", "leftshift", &game(true));
+    show("keyboard, game layer", "3554:fa09", "a", &game(true));
 }

@@ -641,6 +641,10 @@ const STACK_INDICATOR_SCHEMA: &[(&str, Schema)] = &[
 ];
 
 const LEARN_SCHEMA: &[(&str, Schema)] = &[
+    ("role_color", Schema::Leaf),
+    ("remap_label", Schema::Leaf),
+    ("modifier_label", Schema::Leaf),
+    ("typing_label", Schema::Leaf),
     ("output", Schema::Leaf),
     ("width", Schema::Leaf),
     ("height", Schema::Leaf),

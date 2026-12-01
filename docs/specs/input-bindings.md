@@ -264,8 +264,42 @@ event stream and two queries. All lines are `{"type": ...}` objects.
 - Values are written as the existing vocabulary: `"ToggleMap"`, `{ Spawn = ".." }`,
   `["StackNext", { Spawn = ".." }]`. Nothing else is touched; the config watcher
   reloads the file as for any edit, and the overlay re-reads its rows at once.
-- Not editable from the overlay: Hold rows (their chord belongs to another key),
-  `[typing]` rows, remaps, `[modifiers]`.
+- Not editable from the overlay: Hold rows (their chord belongs to another key), the
+  "off in layer" typing row, and per-key typing timings (shown, not edited).
+
+### Remaps, modifier roles and typing keys (batch 7b)
+Before the gesture/chord rows the list shows what happens to the key on its way in,
+in the order the input path meets it, for the key as pressed and then as remapped:
+- **Remap** (physical key): `-> <target>  (layer/device scope, file)`. Active layer
+  remaps come first (a layer's device table, then its global table), then the base
+  device and global tables; the first hit applies (resolution is one step). A
+  passthrough layer does not hide remaps. The header names the pressed key and the
+  key it became; every row after the remap (role, typing, Tap, Key, ...) is the
+  REMAPPED key's, which is what bindings see.
+- **Modifier** (remapped key): the `[modifiers]` role (global, device, layer), as
+  `name` or `name, also holds Super`. Hold rows (chords using that name) follow.
+- **Typing** (remapped key): `hold = Shift  term 150ms, streak 100ms, dwell 0ms` or
+  `long = Control+x  after 200ms, ...`, the timings in force from `[typing]` with
+  those set on the key marked `(key)`. Under a passthrough layer the row reads
+  `off in layer <name> (would be ...)` and cannot be edited.
+Each group always has an unset slot when nothing is in force. Enter edits:
+- Remap: a one-line field with the target key; on the device being edited the next
+  key pressed fills it in (Enter, Escape, Backspace and Delete of a keyboard still
+  operate the field; type those names, or press them on another keyboard).
+- Modifier: name, then the `also` real modifier (empty for none).
+- Typing: pick Hold Shift/Control/Alt/Super, Long press (chord field), or None (removes
+  the entry). Per-key timings that still apply to the new kind are kept.
+Every value is checked by the config loader's own code (`remap::validate_entry`,
+`input_bindings::validate_modifier_entry`, `config::validate_typing_entry`) before
+anything is written; the error shows in the overlay and nothing is written. Existing
+entries are edited where they are; a new one goes to `remap.device."<sel>"`,
+`modifiers.device."<sel>"` or `typing.device."<sel>"` for the most specific selector any
+of the device's tables use, in the file holding that selector's table (of that kind,
+else of another kind); with no table at all the create-file prompt appears. Delete
+removes the entry. The overlay's scope chain now lists a device's selector once for
+all four table kinds (a device with only a typing table is found).
+
+Rows come from `learn_rows::build_rows` (pure, also used by the `real_config` test).
 
 ### Visuals: `[learn]`
 Every number and color is config, hot reloaded (see `config/default/input.toml`):
@@ -273,7 +307,8 @@ Every number and color is config, hot reloaded (see `config/default/input.toml`)
 `corner_radius`, `border_width`, `picture_fraction`, `key_size`, `key_gap`,
 `key_radius`, `row_padding`, `max_rows`, `font`, `font_size`, `title_scale`,
 `backdrop_color`, `backdrop_opacity`, `panel_color`, `border_color`, `text_color`,
-`muted_color`, `key_color`, `key_opacity`, `highlight_color`, `highlight_opacity`.
+`muted_color`, `key_color`, `key_opacity`, `highlight_color`, `highlight_opacity`, `role_color` (Remap/Modifier/Typing labels),
+`remap_label`, `modifier_label`, `typing_label`.
 Colors are `"surface"`, a theme name or hex. A device with no profile gets a grid of
 the keys seen so far; the schematic otherwise scales uniformly to fit its area.
 
