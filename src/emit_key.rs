@@ -9,6 +9,17 @@ const LEFT_SHIFT: u16 = 42;
 const LEFT_ALT: u16 = 56;
 const LEFT_META: u16 = 125;
 
+/// The left modifier key a `Super`/`Alt`/`Ctrl`/`Shift` token stands for.
+pub fn modifier_code(token: &str) -> Option<u16> {
+    match token.to_ascii_lowercase().as_str() {
+        "super" | "logo" | "mod4" | "meta" => Some(LEFT_META),
+        "alt" | "mod1" => Some(LEFT_ALT),
+        "ctrl" | "control" => Some(LEFT_CTRL),
+        "shift" => Some(LEFT_SHIFT),
+        _ => None,
+    }
+}
+
 /// One parsed `EmitKey` value: modifier key codes, then the key itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmitKey {
@@ -23,14 +34,7 @@ impl EmitKey {
         let mut mods = Vec::new();
         let mut code = None;
         for token in text.split('+').map(str::trim) {
-            let modifier = match token.to_ascii_lowercase().as_str() {
-                "super" | "logo" | "mod4" | "meta" => Some(LEFT_META),
-                "alt" | "mod1" => Some(LEFT_ALT),
-                "ctrl" | "control" => Some(LEFT_CTRL),
-                "shift" => Some(LEFT_SHIFT),
-                _ => None,
-            };
-            match modifier {
+            match modifier_code(token) {
                 Some(m) => {
                     if !mods.contains(&m) {
                         mods.push(m);

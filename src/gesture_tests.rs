@@ -4,7 +4,7 @@ const A: KeyId = KeyId { device: 1, code: 100 };
 const B: KeyId = KeyId { device: 1, code: 101 };
 
 fn cfg() -> KeyCfg {
-    KeyCfg { modifier: None, tap: None, long_tap: None, double_tap: None, long_tap_ms: 250, double_tap_ms: 200 }
+    KeyCfg { modifier: None, also: None, tap: None, long_tap: None, double_tap: None, long_tap_ms: 250, double_tap_ms: 200 }
 }
 
 fn down(e: &mut GestureEngine, now: Ms, key: KeyId, c: KeyCfg) -> Vec<Fire> {
@@ -240,4 +240,40 @@ fn forgetting_a_device_drops_its_holds() {
     e.forget_device(1);
     assert_eq!(e.active_mask(), 0);
     assert!(e.is_idle());
+}
+
+#[test]
+fn also_is_asserted_once_and_released_with_the_key() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { modifier: Some(0), also: Some(125), ..cfg() };
+    down(&mut e, 0, A, c);
+    assert_eq!(e.assert_also(Some(B)), vec![125]);
+    assert_eq!(e.assert_also(Some(B)), Vec::<u16>::new());
+    assert_eq!(e.also_active(), vec![(0, 125)]);
+    up(&mut e, 50, A);
+    assert_eq!(e.take_also_releases(), vec![125]);
+    assert!(e.take_also_releases().is_empty());
+    assert!(e.also_active().is_empty());
+}
+
+#[test]
+fn also_is_not_asserted_for_its_own_key_or_without_one() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { modifier: Some(0), also: Some(125), ..cfg() });
+    assert!(e.assert_also(Some(A)).is_empty());
+    down(&mut e, 5, B, KeyCfg { modifier: Some(1), ..cfg() });
+    assert_eq!(e.assert_also(None), vec![125]);
+}
+
+#[test]
+fn reset_and_device_removal_owe_the_also_release() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { modifier: Some(0), also: Some(125), ..cfg() });
+    e.assert_also(None);
+    e.reset();
+    assert_eq!(e.take_also_releases(), vec![125]);
+    down(&mut e, 10, A, KeyCfg { modifier: Some(0), also: Some(125), ..cfg() });
+    e.assert_also(None);
+    e.forget_device(1);
+    assert_eq!(e.take_also_releases(), vec![125]);
 }

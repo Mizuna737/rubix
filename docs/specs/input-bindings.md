@@ -41,9 +41,12 @@ Every key and button event goes through four stages, in order:
   the key also has a double-tap binding, in which case it waits out the
   double-tap window. Keys with no gesture bindings are never delayed.
 - Thresholds are config, global with per-key overrides, hot reloadable.
-- Typing-grade tap/hold for home-row mods (hold on another key's press and
-  release, quick-roll as taps, a typing-streak bypass) is its own later
-  batch; the engine is shared.
+- Typing-grade tap/hold (batch 6, `src/typing.rs`) is a separate pure engine
+  in front of the gesture one, for keys that must reach the client promptly:
+  hold-tap with permissive hold and a tapping term, quick rolls as taps in
+  order, a typing-streak bypass that types at once (and repeats), and
+  long-press-sends-another-key. Opt in per key in `[typing]`; see
+  `config/default/input.toml`.
 
 ### Bindings
 - Bindings live in tables: global, and per device
@@ -95,7 +98,8 @@ Every key and button event goes through four stages, in order:
    as a layer.
 5. Port Max's keyd configs and `tartarus.toml` to the new tables; remove
    keyd from the system.
-6. Typing-grade tap/hold tuning.
+6. Typing-grade tap/hold (`[typing]`), virtual modifiers that also assert a
+   real modifier (`also`), and the rest of keyd's keyboard behavior.
 7. Learn and assign UI over the device profiles.
 8. Analog axes from any device as a gesture source, plus IPC state events
    for addons (see below).

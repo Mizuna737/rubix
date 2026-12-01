@@ -1079,9 +1079,43 @@ impl RawKeybinds {
 #[derive(Deserialize, Default)]
 struct RawModifiers {
     #[serde(default)]
-    device: HashMap<String, HashMap<String, String>>,
+    device: HashMap<String, HashMap<String, RawModifier>>,
     #[serde(flatten)]
-    global: HashMap<String, String>,
+    global: HashMap<String, RawModifier>,
+}
+
+use crate::input_bindings::RawModifier;
+
+/// One `[typing]` key: `{ hold = "Shift" }` or `{ long = "Control+x" }`, with
+/// optional per-key thresholds; `{}` makes the key plain.
+#[derive(Deserialize, Default, Clone)]
+struct RawTypingKey {
+    hold: Option<String>,
+    long: Option<String>,
+    tapping_term_ms: Option<u64>,
+    long_ms: Option<u64>,
+    streak_ms: Option<u64>,
+}
+
+/// `[typing.global]` and `[typing.device."<selector>"]` key tables.
+#[derive(Deserialize, Default)]
+struct RawTypingTables {
+    #[serde(default)]
+    global: HashMap<String, RawTypingKey>,
+    #[serde(default)]
+    device: HashMap<String, HashMap<String, RawTypingKey>>,
+}
+
+/// `[typing]`: default thresholds plus the key tables.
+#[derive(Deserialize, Default)]
+struct RawTyping {
+    tapping_term_ms: Option<u64>,
+    long_ms: Option<u64>,
+    streak_ms: Option<u64>,
+    #[serde(default)]
+    global: HashMap<String, RawTypingKey>,
+    #[serde(default)]
+    device: HashMap<String, HashMap<String, RawTypingKey>>,
 }
 
 /// One `when` entry of a layer: the `[[decoration.rule]]` matchers plus `fullscreen`.
@@ -1110,6 +1144,8 @@ struct RawLayer {
     keybinds: RawKeybinds,
     #[serde(default)]
     modifiers: RawModifiers,
+    #[serde(default)]
+    typing: RawTypingTables,
     #[serde(default)]
     remap: crate::remap::RawRemap,
 }
@@ -1193,6 +1229,9 @@ struct RawConfig {
     modifiers: RawModifiers,
     #[serde(default)]
     gestures: RawGestures,
+    // Typing-grade tap/hold; see `typing.rs`.
+    #[serde(default)]
+    typing: RawTyping,
     // Named binding layers; see `layers.rs` and `[layer.<name>]` in input.toml.
     #[serde(default)]
     layer: HashMap<String, RawLayer>,
@@ -1962,19 +2001,21 @@ impl Config {
 
     fn resolve(raw: RawConfig) -> Self {
         let mut problems = Vec::new();
-        let (global_kb, global_mods, devices_raw) = split_scopes(raw.keybinds, raw.modifiers);
+        let typing_timing = resolve_typing_timing(&raw.typing, &mut problems);
+        let (global_kb, global_mods, devices_raw) =
+            split_scopes(raw.keybinds, raw.modifiers, RawTypingTables { global: raw.typing.global, device: raw.typing.device });
         let mut layers_raw: Vec<(String, RawLayer)> = raw.layer.into_iter().collect();
         layers_raw.sort_by(|a, b| a.0.cmp(&b.0));
         let layers_split: Vec<_> = layers_raw
             .into_iter()
             .map(|(name, l)| {
-                let (kb, mods, devices) = split_scopes(l.keybinds, l.modifiers);
+                let (kb, mods, devices) = split_scopes(l.keybinds, l.modifiers, l.typing);
                 (name, l.priority, l.passthrough, l.when, l.remap, kb, mods, devices)
             })
             .collect();
         // Every modifier table, labelled for problem reports: the default device
         // tables, then each layer's own table and device tables. One name space.
-        let mut mod_tables: Vec<(String, HashMap<String, String>)> =
+        let mut mod_tables: Vec<(String, HashMap<String, RawModifier>)> =
             devices_raw.iter().map(|d| (format!("modifiers.device.\"{}\"", d.selector), d.mods.clone())).collect();
         for (name, _, _, _, _, _, mods, devices) in &layers_split {
             mod_tables.push((format!("layer.{name}.modifiers"), mods.clone()));
@@ -1984,13 +2025,18 @@ impl Config {
         }
         let (vmods, mut roles) = crate::input_bindings::VirtualMods::from_scopes(global_mods, &mod_tables, &mut problems);
         let mut roles = roles.drain(..);
-        let global = resolve_bind_table(global_kb, &vmods, &mut problems);
+        let global = resolve_bind_table(global_kb.keybinds, &vmods, &mut problems);
         let keybinds = global.keybinds;
-        let global_tables = crate::input_bindings::GlobalTables { gestures: global.gestures, pointer: global.pointer, plain_keys: global.plain_keys };
+        let global_tables = crate::input_bindings::GlobalTables {
+            gestures: global.gestures,
+            pointer: global.pointer,
+            plain_keys: global.plain_keys,
+            typing: resolve_typing_table(global_kb.typing, "typing.global", &mut problems),
+        };
         let mut device_scopes = Vec::new();
         for d in devices_raw {
             let role = roles.next().unwrap_or_default();
-            if let Some(scope) = make_scope(&d.selector, d.keybinds, role, &vmods, "device table", &mut problems) {
+            if let Some(scope) = make_scope(&d.selector, d.keybinds, d.typing, role, &vmods, "device table", &mut problems) {
                 device_scopes.push((d.selector, scope));
             }
         }
@@ -2001,19 +2047,22 @@ impl Config {
             for d in devices {
                 let role = roles.next().unwrap_or_default();
                 let what = format!("layer.{name} device table");
-                if let Some(scope) = make_scope(&d.selector, d.keybinds, role, &vmods, &what, &mut problems) {
+                if let Some(scope) = make_scope(&d.selector, d.keybinds, d.typing, role, &vmods, &what, &mut problems) {
                     scopes.push((d.selector, scope));
                 }
             }
             scopes.sort_by(|a, b| a.1.selector.rank().cmp(&b.1.selector.rank()).then_with(|| a.0.cmp(&b.0)));
             let mut scopes: Vec<_> = scopes.into_iter().map(|(_, s)| s).collect();
-            let own = resolve_bind_table(kb, &vmods, &mut problems);
+            let own = resolve_bind_table(kb.keybinds, &vmods, &mut problems);
+            let own_typing = resolve_typing_table(kb.typing, &format!("layer.{name}.typing.global"), &mut problems);
             scopes.push(crate::input_bindings::DeviceScope {
                 selector: crate::input_bindings::BindingSelector::Any,
                 keybinds: own.keybinds,
                 gestures: own.gestures,
                 pointer: own.pointer,
-                modifiers: own_roles,
+                modifiers: own_roles.0,
+                modifier_also: own_roles.1,
+                typing: own_typing,
                 plain_keys: own.plain_keys,
             });
             let when = resolve_when(&name, when, &mut problems);
@@ -2021,7 +2070,7 @@ impl Config {
             layers.push(crate::input_bindings::Layer { name, priority, passthrough, when, scopes, remap });
         }
         let timing = resolve_gesture_timing(raw.gestures, &mut problems);
-        let bindings = crate::input_bindings::InputBindings::new(device_scopes, global_tables, vmods, timing, layers, &mut problems);
+        let bindings = crate::input_bindings::InputBindings::new(device_scopes, global_tables, vmods, timing, typing_timing, layers, &mut problems);
 
         let remap = crate::remap::RemapConfig::from_raw(raw.remap, &mut problems);
         for problem in problems {
@@ -2295,31 +2344,51 @@ fn bad_emit_key(chain: &[NavAction]) -> Option<String> {
 struct RawScope {
     selector: String,
     keybinds: HashMap<String, RawBinding>,
-    mods: HashMap<String, String>,
+    mods: HashMap<String, RawModifier>,
+    typing: HashMap<String, RawTypingKey>,
+}
+
+/// A table pair's global half: its chords and typing keys.
+struct RawGlobal {
+    keybinds: HashMap<String, RawBinding>,
+    typing: HashMap<String, RawTypingKey>,
 }
 
 /// Split a `[keybinds]` + `[modifiers]` pair into its global tables and one
 /// `RawScope` per distinct device selector text, sorted by selector.
 #[allow(clippy::type_complexity)]
-fn split_scopes(keybinds: RawKeybinds, modifiers: RawModifiers) -> (HashMap<String, RawBinding>, HashMap<String, String>, Vec<RawScope>) {
+fn split_scopes(
+    keybinds: RawKeybinds,
+    modifiers: RawModifiers,
+    typing: RawTypingTables,
+) -> (RawGlobal, HashMap<String, RawModifier>, Vec<RawScope>) {
     let mut by_selector: std::collections::BTreeMap<String, RawScope> = Default::default();
+    fn scope(map: &mut std::collections::BTreeMap<String, RawScope>, selector: String) -> &mut RawScope {
+        map.entry(selector.clone()).or_insert_with(|| RawScope {
+            selector,
+            keybinds: HashMap::new(),
+            mods: HashMap::new(),
+            typing: HashMap::new(),
+        })
+    }
     for (selector, keybinds) in keybinds.device {
-        by_selector.insert(selector.clone(), RawScope { selector, keybinds, mods: HashMap::new() });
+        scope(&mut by_selector, selector).keybinds = keybinds;
     }
     for (selector, mods) in modifiers.device {
-        by_selector
-            .entry(selector.clone())
-            .or_insert_with(|| RawScope { selector, keybinds: HashMap::new(), mods: HashMap::new() })
-            .mods = mods;
+        scope(&mut by_selector, selector).mods = mods;
     }
-    (keybinds.global, modifiers.global, by_selector.into_values().collect())
+    for (selector, typing) in typing.device {
+        scope(&mut by_selector, selector).typing = typing;
+    }
+    (RawGlobal { keybinds: keybinds.global, typing: typing.global }, modifiers.global, by_selector.into_values().collect())
 }
 
 /// Resolve one device table; a selector that parses to nothing is reported and dropped.
 fn make_scope(
     selector: &str,
     keybinds: HashMap<String, RawBinding>,
-    roles: HashMap<u16, u8>,
+    typing: HashMap<String, RawTypingKey>,
+    roles: crate::input_bindings::ModifierRoles,
     vmods: &crate::input_bindings::VirtualMods,
     what: &str,
     problems: &mut Vec<String>,
@@ -2329,14 +2398,88 @@ fn make_scope(
         return None;
     };
     let t = resolve_bind_table(keybinds, vmods, problems);
+    let typing = resolve_typing_table(typing, &format!("{what} '{selector}' typing"), problems);
     Some(crate::input_bindings::DeviceScope {
         selector: parsed,
         keybinds: t.keybinds,
         gestures: t.gestures,
         pointer: t.pointer,
-        modifiers: roles,
+        modifiers: roles.0,
+        modifier_also: roles.1,
+        typing,
         plain_keys: t.plain_keys,
     })
+}
+
+fn resolve_typing_timing(raw: &RawTyping, problems: &mut Vec<String>) -> crate::typing::TypingTiming {
+    use crate::typing::TypingTiming;
+    let d = TypingTiming::default();
+    let mut pick = |name: &str, value: Option<u64>, default: u64| match value {
+        Some(0) => {
+            problems.push(format!("typing.{name} must be above 0; using {default}"));
+            default
+        }
+        Some(v) => v,
+        None => default,
+    };
+    TypingTiming {
+        tapping_term_ms: pick("tapping_term_ms", raw.tapping_term_ms, d.tapping_term_ms),
+        long_ms: pick("long_ms", raw.long_ms, d.long_ms),
+        streak_ms: pick("streak_ms", raw.streak_ms, d.streak_ms),
+    }
+}
+
+/// Resolve one `[typing]` key table. Bad entries are reported and dropped; an
+/// entry with neither `hold` nor `long` is an explicit plain key.
+fn resolve_typing_table(
+    raw: HashMap<String, RawTypingKey>,
+    table: &str,
+    problems: &mut Vec<String>,
+) -> HashMap<u16, Option<crate::typing::TypingSpec>> {
+    use crate::typing::{TypingKind, TypingSpec};
+    let mut entries: Vec<_> = raw.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = HashMap::new();
+    for (name, key) in entries {
+        let Some(code) = crate::evdev_keys::key_code(&name) else {
+            problems.push(format!("{table}: unknown key '{name}'; ignoring it"));
+            continue;
+        };
+        let kind = match (&key.hold, &key.long) {
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                problems.push(format!("{table}: '{name}' sets both hold and long; pick one, ignoring the key"));
+                continue;
+            }
+            (Some(hold), None) => {
+                let held = crate::emit_key::modifier_code(hold).or_else(|| crate::evdev_keys::key_code(hold));
+                match held {
+                    Some(hold) => Some(TypingKind::HoldTap { hold }),
+                    None => {
+                        problems.push(format!("{table}: '{name}' hold = '{hold}' is not a key; ignoring it"));
+                        continue;
+                    }
+                }
+            }
+            (None, Some(long)) => match crate::emit_key::EmitKey::parse(long) {
+                Ok(alt) => Some(TypingKind::Long { alt }),
+                Err(e) => {
+                    problems.push(format!("{table}: '{name}' {e}; ignoring it"));
+                    continue;
+                }
+            },
+        };
+        let term = match kind {
+            Some(TypingKind::HoldTap { .. }) => key.tapping_term_ms,
+            _ => key.long_ms,
+        };
+        if kind.is_some() && term == Some(0) {
+            problems.push(format!("{table}: '{name}' has a zero term; ignoring the key"));
+            continue;
+        }
+        out.insert(code, kind.map(|kind| TypingSpec { kind, term_ms: term, streak_ms: key.streak_ms }));
+    }
+    out
 }
 
 struct BindTable {

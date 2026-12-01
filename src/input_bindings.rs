@@ -18,6 +18,8 @@ use crate::gesture::{Gesture, KeyCfg, Ms};
 use crate::input::NavAction;
 use crate::pointer_bindings::{PointerBinding, PointerTrigger};
 use crate::remap::{DeviceIdent, DeviceSelector};
+use crate::typing::{TypingCfg, TypingSpec, TypingTiming};
+use serde::Deserialize;
 
 pub const DEFAULT_LONG_TAP_MS: Ms = 250;
 pub const DEFAULT_DOUBLE_TAP_MS: Ms = 200;
@@ -87,13 +89,45 @@ pub fn device_facts(registry: &DeviceRegistry, id: Option<u32>) -> Option<Device
     Some(DeviceFacts { ident: device.ident(), profile: device.profile.as_deref() })
 }
 
-/// One `[modifiers]` table's valid (key code, lowercased name) entries, sorted by
-/// key so problems and later steps do not depend on map order.
-fn parse_modifier_table(raw: HashMap<String, String>, table: &str, problems: &mut Vec<String>) -> Vec<(u16, String)> {
+/// One `[modifiers]` value: `"M5"`, or `{ name = "M5", also = "Super" }` to
+/// also hold that real modifier at the seat while the key acts as a modifier.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(untagged)]
+pub enum RawModifier {
+    Name(String),
+    Detailed { name: String, #[serde(default)] also: Option<String> },
+}
+
+impl RawModifier {
+    fn parts(&self) -> (&str, Option<&str>) {
+        match self {
+            RawModifier::Name(name) => (name, None),
+            RawModifier::Detailed { name, also } => (name, also.as_deref()),
+        }
+    }
+}
+
+/// A role's key, name and optional real modifier code.
+type ModifierEntry = (u16, String, Option<u16>);
+
+/// One `[modifiers]` table's valid entries, sorted by key so problems and later
+/// steps do not depend on map order.
+fn parse_modifier_table(raw: HashMap<String, RawModifier>, table: &str, problems: &mut Vec<String>) -> Vec<ModifierEntry> {
     let mut entries: Vec<_> = raw.into_iter().collect();
     entries.sort();
     let mut keyed = Vec::new();
-    for (key, name) in entries {
+    for (key, role) in entries {
+        let (name, also) = role.parts();
+        let also = match also {
+            None => None,
+            Some(token) => match crate::emit_key::modifier_code(token) {
+                Some(code) => Some(code),
+                None => {
+                    problems.push(format!("{table}: also = '{token}' (for key '{key}') is not Super, Alt, Ctrl or Shift; ignoring it"));
+                    None
+                }
+            },
+        };
         let lower = name.trim().to_ascii_lowercase();
         let valid = !lower.is_empty() && lower.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid || REAL_MODIFIER_TOKENS.contains(&lower.as_str()) {
@@ -104,7 +138,7 @@ fn parse_modifier_table(raw: HashMap<String, String>, table: &str, problems: &mu
             problems.push(format!("{table}: unknown key '{key}'; ignoring it"));
             continue;
         };
-        keyed.push((code, lower));
+        keyed.push((code, lower, also));
     }
     keyed
 }
@@ -115,10 +149,15 @@ pub struct VirtualMods {
     /// Lowercased, sorted; a name's bit is its index.
     names: Vec<String>,
     by_key: HashMap<u16, u8>,
+    also_by_key: HashMap<u16, u16>,
 }
+
+/// One table's roles: key code -> modifier bit, and key code -> `also` real key.
+pub type ModifierRoles = (HashMap<u16, u8>, HashMap<u16, u16>);
 
 impl VirtualMods {
     pub fn from_raw(raw: HashMap<String, String>, problems: &mut Vec<String>) -> VirtualMods {
+        let raw = raw.into_iter().map(|(k, v)| (k, RawModifier::Name(v))).collect();
         VirtualMods::from_scopes(raw, &[], problems).0
     }
 
@@ -128,29 +167,34 @@ impl VirtualMods {
     /// usable in any trigger; the returned maps (key code -> bit) are those
     /// tables' roles, in input order.
     pub fn from_scopes(
-        global: HashMap<String, String>,
-        devices: &[(String, HashMap<String, String>)],
+        global: HashMap<String, RawModifier>,
+        devices: &[(String, HashMap<String, RawModifier>)],
         problems: &mut Vec<String>,
-    ) -> (VirtualMods, Vec<HashMap<u16, u8>>) {
+    ) -> (VirtualMods, Vec<ModifierRoles>) {
         let global = parse_modifier_table(global, "modifiers", problems);
-        let devices: Vec<Vec<(u16, String)>> = devices
+        let devices: Vec<Vec<ModifierEntry>> = devices
             .iter()
             .map(|(label, raw)| parse_modifier_table(raw.clone(), label, problems))
             .collect();
         let mut names: Vec<String> =
-            global.iter().chain(devices.iter().flatten()).map(|(_, n)| n.clone()).collect();
+            global.iter().chain(devices.iter().flatten()).map(|(_, n, _)| n.clone()).collect();
         names.sort();
         names.dedup();
         if names.len() > 64 {
             problems.push("modifiers: more than 64 distinct names; the extras are ignored".to_string());
             names.truncate(64);
         }
-        let bits = |keyed: Vec<(u16, String)>| -> HashMap<u16, u8> {
-            keyed.into_iter().filter_map(|(code, name)| Some((code, names.iter().position(|n| *n == name)? as u8))).collect()
+        let roles = |keyed: Vec<ModifierEntry>| -> ModifierRoles {
+            let bits = keyed
+                .iter()
+                .filter_map(|(code, name, _)| Some((*code, names.iter().position(|n| n == name)? as u8)))
+                .collect::<HashMap<_, _>>();
+            let also = keyed.iter().filter(|(c, ..)| bits.contains_key(c)).filter_map(|(c, _, a)| Some((*c, (*a)?))).collect();
+            (bits, also)
         };
-        let by_key = bits(global);
-        let per_device = devices.into_iter().map(bits).collect();
-        (VirtualMods { names: names.clone(), by_key }, per_device)
+        let (by_key, also_by_key) = roles(global);
+        let per_device = devices.into_iter().map(roles).collect();
+        (VirtualMods { names: names.clone(), by_key, also_by_key }, per_device)
     }
 
     pub fn bit(&self, name: &str) -> Option<u8> {
@@ -159,6 +203,10 @@ impl VirtualMods {
 
     pub fn for_key(&self, code: u16) -> Option<u8> {
         self.by_key.get(&code).copied()
+    }
+
+    pub fn also_for_key(&self, code: u16) -> Option<u16> {
+        self.also_by_key.get(&code).copied()
     }
 }
 
@@ -245,6 +293,11 @@ pub struct DeviceScope {
     pub pointer: Vec<PointerBinding>,
     /// This device's `[modifiers.device."..."]` roles: key code -> modifier bit.
     pub modifiers: HashMap<u16, u8>,
+    /// The `also` real modifier of those roles that have one.
+    pub modifier_also: HashMap<u16, u16>,
+    /// `[typing]` entries: key code -> its behavior, or None where the key is
+    /// explicitly plain (shadows a typing entry from a table below).
+    pub typing: HashMap<u16, Option<TypingSpec>>,
     /// Plain chords' evdev key codes (chord text, code), to warn about the
     /// ones a gesture role shadows; not consulted at runtime.
     pub plain_keys: Vec<(String, u16)>,
@@ -256,6 +309,7 @@ pub struct GlobalTables {
     pub gestures: Vec<GestureBinding>,
     pub pointer: Vec<PointerBinding>,
     pub plain_keys: Vec<(String, u16)>,
+    pub typing: HashMap<u16, Option<TypingSpec>>,
 }
 
 /// A named set of bindings and remaps laid over the defaults; see `layers.rs`
@@ -347,12 +401,15 @@ pub struct InputBindings {
     pub global_pointer: Vec<PointerBinding>,
     pub mods: VirtualMods,
     pub timing: GestureTiming,
+    pub typing_timing: TypingTiming,
+    global_typing: HashMap<u16, Option<TypingSpec>>,
     /// Defined layers, sorted by name; the index is a layer's identity.
     layers: Vec<Layer>,
     /// Indices into `layers`, highest precedence first.
     active: Vec<usize>,
     gesture_keys: HashSet<u16>,
     has_pointer: bool,
+    has_typing: bool,
 }
 
 fn pack(scope: u32, index: usize) -> u32 {
@@ -377,13 +434,14 @@ impl InputBindings {
         global: GlobalTables,
         mods: VirtualMods,
         timing: GestureTiming,
+        typing_timing: TypingTiming,
         mut layers: Vec<Layer>,
         problems: &mut Vec<String>,
     ) -> InputBindings {
         devices.sort_by(|a, b| a.1.selector.rank().cmp(&b.1.selector.rank()).then_with(|| a.0.cmp(&b.0)));
         let names: Vec<String> = devices.iter().map(|(n, _)| n.clone()).collect();
         let devices: Vec<DeviceScope> = devices.into_iter().map(|(_, scope)| scope).collect();
-        let GlobalTables { gestures: global_gestures, pointer: global_pointer, plain_keys } = global;
+        let GlobalTables { gestures: global_gestures, pointer: global_pointer, plain_keys, typing: global_typing } = global;
         for g in std::iter::once(&global_gestures).chain(devices.iter().map(|d| &d.gestures)) {
             if g.len() > MAX_BINDINGS_PER_SCOPE {
                 problems.push("more than 65535 gesture bindings in one table; the rest are ignored".to_string());
@@ -424,10 +482,13 @@ impl InputBindings {
             global_pointer,
             mods,
             timing,
+            typing_timing,
+            global_typing,
             layers,
             active: Vec::new(),
             gesture_keys: HashSet::new(),
             has_pointer: false,
+            has_typing: false,
         };
         bindings.recompute_derived();
         bindings
@@ -473,7 +534,9 @@ impl InputBindings {
         let (layers, barrier) = self.effective_layers();
         let mut keys: HashSet<u16> = HashSet::new();
         let mut pointer = false;
+        let mut typing = false;
         let mut add = |d: &DeviceScope| {
+            typing |= d.typing.values().any(Option::is_some);
             keys.extend(d.gestures.iter().map(|g| g.code).chain(d.modifiers.keys().copied()));
             pointer |= !d.pointer.is_empty();
         };
@@ -482,9 +545,11 @@ impl InputBindings {
             self.devices.iter().for_each(&mut add);
             keys.extend(self.global_gestures.iter().map(|g| g.code).chain(self.mods.by_key.keys().copied()));
             pointer |= !self.global_pointer.is_empty();
+            typing |= self.global_typing.values().any(Option::is_some);
         }
         self.gesture_keys = keys;
         self.has_pointer = pointer;
+        self.has_typing = typing;
     }
 
     /// First hit walking the active layers (most specific table first inside
@@ -527,6 +592,22 @@ impl InputBindings {
         self.has_pointer
     }
 
+    /// Any typing key in force: lets the input path skip the typing stage.
+    pub fn has_typing(&self) -> bool {
+        self.has_typing
+    }
+
+    /// The typing behavior of a key on this device, thresholds resolved: the
+    /// first table that mentions it (layers, device tables, global; a
+    /// passthrough layer ends the walk), None when plain.
+    pub fn typing_key(&self, facts: Option<&DeviceFacts>, code: u16) -> Option<TypingCfg> {
+        if !self.has_typing {
+            return None;
+        }
+        let spec = self.find_in_scopes(facts, |scope| scope.typing.get(&code).cloned(), || self.global_typing.get(&code).cloned())?;
+        spec.map(|spec| self.typing_timing.cfg(&spec))
+    }
+
     /// Cheap pre-check: is this key a gesture key for any device?
     pub fn is_gesture_key(&self, code: u16) -> bool {
         self.gesture_keys.contains(&code)
@@ -535,7 +616,42 @@ impl InputBindings {
     /// The virtual modifier a key acts as on this device: a matching device
     /// table's role first, else the global one.
     pub fn modifier_for(&self, facts: Option<&DeviceFacts>, code: u16) -> Option<u8> {
-        self.find_in_scopes(facts, |scope| scope.modifiers.get(&code).copied(), || self.mods.for_key(code))
+        self.modifier_role(facts, code).map(|(bit, _)| bit)
+    }
+
+    /// `modifier_for`, with the role's `also` real modifier.
+    pub fn modifier_role(&self, facts: Option<&DeviceFacts>, code: u16) -> Option<(u8, Option<u16>)> {
+        self.find_in_scopes(
+            facts,
+            |scope| scope.modifiers.get(&code).map(|&bit| (bit, scope.modifier_also.get(&code).copied())),
+            || self.mods.for_key(code).map(|bit| (bit, self.mods.also_for_key(code))),
+        )
+    }
+
+    /// The (real modifiers, virtual mask) pairs a binding may be written
+    /// against while real modifiers are asserted for virtual ones: as held,
+    /// then with the asserted real modifiers hidden (`M5+x`), then with their
+    /// virtual bits hidden (`Super+x`). `also` is the engine's active list.
+    pub fn mod_views(mods: &ModifiersState, vmask: u64, also: &[(u8, u16)]) -> Vec<(ModifiersState, u64)> {
+        let mut views = vec![(*mods, vmask)];
+        if also.is_empty() {
+            return views;
+        }
+        let mut no_real = *mods;
+        let mut no_virtual = vmask;
+        for &(bit, code) in also {
+            match code {
+                125 => no_real.logo = false,
+                56 => no_real.alt = false,
+                29 => no_real.ctrl = false,
+                42 => no_real.shift = false,
+                _ => {}
+            }
+            no_virtual &= !(1u64 << bit);
+        }
+        views.push((no_real, vmask));
+        views.push((*mods, no_virtual));
+        views
     }
 
     /// The pointer binding a trigger fires: the first device table that binds
@@ -574,6 +690,12 @@ impl InputBindings {
     /// The gesture setup for a key going down, or None when the key is not a
     /// gesture key for this device (plain typing: never delayed or consumed).
     pub fn key_cfg(&self, facts: Option<&DeviceFacts>, code: u16, mods: &ModifiersState, vmask: u64) -> Option<KeyCfg> {
+        self.key_cfg_also(facts, code, mods, vmask, &[])
+    }
+
+    /// `key_cfg` with asserted `also` modifiers (see `mod_views`).
+    pub fn key_cfg_also(&self, facts: Option<&DeviceFacts>, code: u16, mods: &ModifiersState, vmask: u64, also: &[(u8, u16)]) -> Option<KeyCfg> {
+        let views = Self::mod_views(mods, vmask, also);
         if !self.gesture_keys.contains(&code) {
             return None;
         }
@@ -596,18 +718,22 @@ impl InputBindings {
             scopes.push((GLOBAL_SCOPE, self.global_gestures.as_slice()));
         }
         let declared_here = scopes.iter().any(|(_, g)| g.iter().any(|b| b.code == code));
-        let modifier = self.modifier_for(facts, code);
+        let (modifier, also) = self.modifier_role(facts, code).map_or((None, None), |(m, a)| (Some(m), a));
         if !declared_here && modifier.is_none() {
             return None;
         }
         let find = |gesture| {
             scopes.iter().find_map(|(scope, list)| {
-                list.iter().take(MAX_BINDINGS_PER_SCOPE).position(|b| b.matches(code, gesture, mods, vmask)).map(|i| pack(*scope, i))
+                list.iter()
+                    .take(MAX_BINDINGS_PER_SCOPE)
+                    .position(|b| views.iter().any(|(m, v)| b.matches(code, gesture, m, *v)))
+                    .map(|i| pack(*scope, i))
             })
         };
         let (long_tap_ms, double_tap_ms) = self.timing.for_key(facts, code);
         Some(KeyCfg {
             modifier,
+            also,
             tap: find(Gesture::Tap),
             long_tap: find(Gesture::LongTap),
             double_tap: find(Gesture::DoubleTap),

@@ -36,6 +36,10 @@ pub enum Gesture {
 pub struct KeyCfg {
     /// Bit index of the virtual modifier this key acts as while held.
     pub modifier: Option<u8>,
+    /// Real modifier key (evdev code) asserted at the seat while the virtual
+    /// modifier is held and other input arrives (`[modifiers] "5" = { name =
+    /// "M5", also = "Super" }`).
+    pub also: Option<u16>,
     pub tap: Option<u32>,
     pub long_tap: Option<u32>,
     pub double_tap: Option<u32>,
@@ -77,6 +81,8 @@ struct Held {
     /// A tap of this same key still inside its double-tap window when this
     /// press began. Resolved to a double tap, or flushed as a plain tap.
     first_tap: Option<Pending>,
+    /// `cfg.also` has been pressed at the seat and is owed a release.
+    also_down: bool,
 }
 
 #[derive(Default)]
@@ -86,6 +92,9 @@ pub struct GestureEngine {
     /// Keys whose press the engine consumed, so their release is consumed too
     /// whatever the config says by then. Survives `reset`.
     consumed: HashSet<KeyId>,
+    /// Real modifiers asserted for a virtual one that has since let go, waiting
+    /// for the caller to release them at the seat.
+    also_released: Vec<u16>,
 }
 
 fn fire_tap(p: &Pending, out: &mut Vec<Fire>) {
@@ -107,6 +116,36 @@ impl GestureEngine {
             .filter(|h| h.phase == Phase::Modifier)
             .filter_map(|h| h.cfg.modifier)
             .fold(0, |mask, bit| mask | 1u64 << bit)
+    }
+
+    /// Real modifiers to press now for held virtual modifiers with an `also`,
+    /// other than `except`'s own. The caller presses them before the input that
+    /// triggered this, and later gets them back from `take_also_releases`.
+    pub fn assert_also(&mut self, except: Option<KeyId>) -> Vec<u16> {
+        let mut codes = Vec::new();
+        for h in self.held.iter_mut().filter(|h| Some(h.key) != except && !h.also_down) {
+            if let Some(code) = h.cfg.also.filter(|_| h.cfg.modifier.is_some()) {
+                h.also_down = true;
+                codes.push(code);
+            }
+        }
+        codes
+    }
+
+    /// (virtual modifier bit, real modifier code) of the asserted `also`s.
+    pub fn also_active(&self) -> Vec<(u8, u16)> {
+        self.held.iter().filter(|h| h.also_down).filter_map(|h| Some((h.cfg.modifier?, h.cfg.also?))).collect()
+    }
+
+    /// Real modifiers whose virtual modifier let go since the last call.
+    pub fn take_also_releases(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.also_released)
+    }
+
+    fn release_also(&mut self, held: &Held) {
+        if let (true, Some(code)) = (held.also_down, held.cfg.also) {
+            self.also_released.push(code);
+        }
     }
 
     /// The earliest moment `tick` has something to do.
@@ -151,7 +190,7 @@ impl GestureEngine {
         }
         let first_tap = self.pending.iter().position(|p| p.key == key).map(|i| self.pending.remove(i));
         let cfg = first_tap.map_or(cfg, |p| p.cfg);
-        self.held.push(Held { key, down_at: now, cfg, phase: Phase::Pending, first_tap });
+        self.held.push(Held { key, down_at: now, cfg, phase: Phase::Pending, first_tap, also_down: false });
     }
 
     /// Input other than `except`'s own press arrived (another key, a click, a
@@ -188,6 +227,7 @@ impl GestureEngine {
         let consumed = self.consumed.remove(&key);
         let Some(i) = self.held.iter().position(|h| h.key == key) else { return consumed };
         let held = self.held.remove(i);
+        self.release_also(&held);
         if held.phase != Phase::Pending {
             return consumed;
         }
@@ -226,12 +266,20 @@ impl GestureEngine {
     /// reload, where the snapshots in flight describe bindings that are gone.
     /// Keys already consumed stay consumed until released.
     pub fn reset(&mut self) {
-        self.held.clear();
+        for held in std::mem::take(&mut self.held) {
+            self.release_also(&held);
+        }
         self.pending.clear();
     }
 
     pub fn forget_device(&mut self, device: u32) {
-        self.held.retain(|h| h.key.device != device);
+        for held in std::mem::take(&mut self.held) {
+            if held.key.device == device {
+                self.release_also(&held);
+            } else {
+                self.held.push(held);
+            }
+        }
         self.pending.retain(|p| p.key.device != device);
         self.consumed.retain(|k| k.device != device);
     }
