@@ -46,7 +46,10 @@ Every key and button event goes through four stages, in order:
   hold-tap with permissive hold and a tapping term, quick rolls as taps in
   order, a typing-streak bypass that types at once (and repeats), and
   long-press-sends-another-key. Opt in per key in `[typing]`; see
-  `config/default/input.toml`.
+  `config/default/input.toml`. A long press's alternate chord is matched
+  against the compositor's bindings first (same layers and device tables as a
+  typed chord, so `long = "Super+esc"` fires a `"Super+Escape"` binding); only
+  when nothing is bound is it typed to the client.
 
 ### Bindings
 - Bindings live in tables: global, and per device
