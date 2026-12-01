@@ -2532,6 +2532,14 @@ fn bad_emit_key(chain: &[NavAction]) -> Option<String> {
     })
 }
 
+/// The first `DeviceControl` in a chain whose device, control or value is malformed.
+fn bad_device_control(chain: &[NavAction]) -> Option<String> {
+    chain.iter().find_map(|a| match a {
+        NavAction::DeviceControl { device, control, value } => crate::device_control::value_problem(device, control, value),
+        _ => None,
+    })
+}
+
 /// One device selector's raw tables, from `[keybinds.device]` and `[modifiers.device]`.
 struct RawScope {
     selector: String,
@@ -2709,7 +2717,7 @@ fn resolve_bind_table(
     let mut table = BindTable { keybinds: Vec::new(), gestures: Vec::new(), analog: Vec::new(), pointer: Vec::new(), plain_keys: Vec::new() };
     for (chord, binding) in entries {
         let (chain, description) = binding.into_parts();
-        if let Some(e) = bad_emit_key(&chain) {
+        if let Some(e) = bad_emit_key(&chain).or_else(|| bad_device_control(&chain)) {
             problems.push(format!("keybinds: '{chord}': {e}; ignoring bind"));
             continue;
         }

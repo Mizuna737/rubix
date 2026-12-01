@@ -242,6 +242,21 @@ mouse_follows_focus = false
 # Tip: to keep Caps Lock from ever latching, remap it to an unused key (F24) and
 # bind that key's gestures.
 
+# ---- Peripheral addon controls ----------------------------------------------
+# { DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }
+# sets a control of a peripheral addon (tartarusControl, scimitarControl, ...) through
+# the device-control protocol; see docs/specs/input-bindings.md, "Device controls". `device`
+# and `control` are the ids an addon reports (`rubixDeviceCtl list`). `value` is a literal
+# for the control's kind (true, 800, "Static", "#ff0000", { tab = "#ff0000" }) or a keyword:
+# Toggle (Toggle), Next / Prev (Choice: cycle with wrap; Range: one step, clamped),
+# Invoke (Trigger). The action is not applicable while the addon is absent or the value
+# does not fit the control, so a fallback chain moves on to its next action.
+#
+# [keybinds]
+# "t20:LongTap" = { DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }
+# "Super+F9" = { DeviceControl = { device = "corsair_mouse", control = "dpi_stage", value = "Next" } }
+# "F13" = [{ DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }, "ToggleMap"]
+
 # ---- Layers ----------------------------------------------------------------
 # A layer is a named set of bindings and remaps laid over the defaults. Its
 # tables have the same shapes as their top-level namesakes, so there is no second

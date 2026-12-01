@@ -2445,6 +2445,35 @@ fn stacked_style_overrides_only_what_it_names() {
     }
 
     #[test]
+    fn device_control_parses_every_value_shape_and_a_miscased_keyword_drops_the_bind() {
+        let _ = take_config_diagnostics();
+        let cfg = bindings_cfg(
+            r##"
+            [keybinds]
+            "Alt+a" = { DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }
+            "Alt+b" = { DeviceControl = { device = "m", control = "dpi", value = 800 } }
+            "Alt+c" = { DeviceControl = { device = "m", control = "on", value = true } }
+            "Alt+d" = { DeviceControl = { device = "m", control = "keys", value = { tab = "#ff0000" } } }
+            "Alt+e" = { DeviceControl = { device = "m", control = "dpi", value = "next" } }
+            "Alt+f" = [{ DeviceControl = { device = "m", control = "dpi", value = "Next" } }, "NoOp"]
+        "##,
+        );
+        let problems = take_config_diagnostics();
+        assert_eq!(problems.iter().filter(|p| p.contains("DeviceControl")).count(), 1, "{problems:?}");
+        let value = |key| match kb_action(&cfg, None, key) {
+            Some(NavAction::DeviceControl { value, .. }) => value,
+            other => panic!("{key}: {other:?}"),
+        };
+        assert_eq!(value("a"), serde_json::json!("Toggle"));
+        assert_eq!(value("b"), serde_json::json!(800));
+        assert_eq!(value("c"), serde_json::json!(true));
+        assert_eq!(value("d"), serde_json::json!({"tab": "#ff0000"}));
+        assert!(kb_action(&cfg, None, "e").is_none());
+        let written = toml::Value::try_from(NavAction::DeviceControl { device: "m".into(), control: "dpi".into(), value: serde_json::json!(800) });
+        assert!(written.is_ok(), "{written:?}");
+    }
+
+    #[test]
     fn gesture_timing_by_device_sits_between_the_global_value_and_a_per_key_override() {
         let cfg = bindings_cfg(
             r#"

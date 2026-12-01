@@ -691,6 +691,8 @@ pub struct RubixState {
     pub(crate) pending_ipc_events: Vec<crate::ipc::IpcEvent>,
     // The last solved theme as published over IPC, for `get_theme`.
     pub(crate) last_theme_json: Option<serde_json::Value>,
+    /// Peripheral addons' controls and values, kept current by `device_control`'s threads.
+    pub(crate) device_controls: crate::device_control::DeviceControls,
     /// The key event being filtered right now, for withholding it.
     pub(crate) key_in_flight: Option<crate::input::ReplayKey>,
     /// Pointer buttons currently down, so motion while dragging counts as input
@@ -890,6 +892,7 @@ impl RubixState {
             analog_session: None,
             pending_ipc_events: Vec::new(),
             last_theme_json: None,
+            device_controls: Default::default(),
             key_in_flight: None,
             pointer_buttons_down: 0,
             pointer_clicks_consumed: HashSet::new(),

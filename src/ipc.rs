@@ -152,6 +152,11 @@ enum Request {
     // The last solved theme, as `theme_changed` publishes it (null until one is
     // solved or when `[theme]` is off); replies `Reply::Theme`.
     GetTheme,
+    // The peripheral addons Rubix is connected to and their devices, controls and current
+    // values, as the device-control protocol describes them (docs/specs/device-control.md);
+    // replies `Reply::DeviceControls`. Read only: set controls with a `DeviceControl`
+    // action, or talk to the addon's own socket.
+    ListDeviceControls,
 }
 
 #[derive(Serialize)]
@@ -161,6 +166,7 @@ enum Reply {
     Layers { layers: Vec<LayerView> },
     Bindings { device: Option<u32>, layers: Vec<String>, bindings: Vec<crate::input_bindings::BindingView> },
     Theme { theme: Option<serde_json::Value> },
+    DeviceControls { addons: Vec<AddonView> },
     Event(EventLine),
     State(StateSnapshot),
     // Struct variant (not a newtype-wrapping-a-Vec): internally-tagged
@@ -191,6 +197,12 @@ enum Reply {
     // physical chord it just saw, even unbound).
     Chord { chord: String, matched: bool, action: Option<NavAction> },
     Error { message: String },
+}
+
+#[derive(Serialize)]
+struct AddonView {
+    addon: String,
+    devices: Vec<rubix_device_kit::DeviceDescriptor>,
 }
 
 #[derive(Serialize)]
@@ -438,6 +450,9 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
                     bindings: data.config.bindings.binding_views(&data.config.keybinds, facts.as_ref()),
                 }
             }
+            Ok(Request::ListDeviceControls) => Reply::DeviceControls {
+                addons: data.device_controls.snapshot().into_iter().map(|(addon, devices)| AddonView { addon, devices }).collect(),
+            },
             Ok(Request::GetTheme) => Reply::Theme { theme: data.last_theme_json.clone() },
             Ok(Request::SubscribeChords) => {
                 client.chords_subscribed.set(true);
