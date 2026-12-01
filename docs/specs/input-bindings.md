@@ -131,3 +131,79 @@ Every key and button event goes through four stages, in order:
   bindings per device, theme colors, binding-fired events); addons decide
   what the lights show. Check OpenRGB's SDK as a general lighting route.
 - One owner per device: only the addon touches a device's raw HID.
+
+## Batch 8: analog axes and IPC state events (done 2026-11-30)
+
+### Analog axes as a gesture source
+- `src/analog_devices.rs` finds and reads the devices. A node qualifies when
+  sysfs shows ABS axes and its vendor:product and name match a device profile
+  with `[[axis]]` entries (libinput never reports axis-only devices, so they
+  are invisible to the rest of input). The node is opened through the session
+  (`LibSeatSession::open`, logind/seatd TakeDevice, the same path libinput's
+  devices use, so no `input` group membership is needed on a seat session); under
+  the nested winit backend there is no session and a plain `open(O_RDONLY)`
+  is used. Reads are non-blocking inside a calloop `Generic` source; the
+  axis range comes from `EVIOCGABS` and is scaled to depth 0..100.
+  `SYN_DROPPED` re-reads the axes.
+- Hotplug: inotify on `/dev/input` triggers an idempotent rescan (open new
+  nodes, close vanished ones). A config reload rescans too (a new profile may
+  claim a plugged-in device). A VT switch away closes every node and the
+  return reopens them. Opened nodes join the device registry like libinput
+  nodes (same logical device as a libinput node with the same vendor:product
+  when that is already known) and appear in `list_devices`.
+- Profile syntax (`config/default/devices/*.toml`, `<config>/devices/*.toml`):
+  `[[axis]] code = <evdev ABS code> key = "<profile key>"`. Bindings name the
+  key by its evdev key name, like every other key.
+- Binding syntax, in any `[keybinds]`, device or layer table:
+  `"[mods+]key:Press@N"` and `"[mods+]key:Release@N"`, N in 1..=100, several
+  points per key each with its own action (value forms as for every binding,
+  fallback chains included). `Press@N` fires once when depth rises to N or
+  more; it re-arms once depth falls below `N - hysteresis` (or reaches 0).
+  `Release@N` fires once when depth falls below N, after depth has risen to
+  `N + hysteresis` (capped at 100). A rising sample fires passed points lowest
+  first, a falling one highest first.
+- Hysteresis: `[analog] hysteresis = 5` (percent of travel, default 5) and a
+  per-key override `[analog.key."<key>"] hysteresis = 10`. Per-binding
+  hysteresis is not offered: it would need a table-valued trigger and the
+  per-key knob covers the real case (one noisy key).
+- Scoping matches other bindings: layers (most specific table first), device
+  tables, global; a passthrough layer suppresses analog bindings below it.
+  Modifiers (real and virtual, including `also` views) must match exactly
+  at the moment of the sample. An analog key is independent of the same key's
+  digital events: `"1:Press@30"` and `"1:Tap"` are separate triggers.
+- A point that appears while the key is already past it (layer change, config
+  reload) starts settled and does not fire for the past.
+- Engine: `src/analog.rs` (pure; `normalize`, `AnalogEngine::update`), tests
+  in `src/analog_tests.rs`. `input.rs::analog_sample` resolves the points in
+  force and dispatches fires through `dispatch_chain`.
+- Out of scope, later: continuous bindings (depth as a value), a Rubix-side
+  view of live depth for the learn UI.
+- Test without the addon: `tools/analogTestDevice.py` plus
+  `tools/analogTestProfile.toml` (see the script's docstring).
+
+### IPC state events
+The existing JSON-lines socket (`$XDG_RUNTIME_DIR/rubix.sock`) gains an opt-in
+event stream and two queries. All lines are `{"type": ...}` objects.
+- `{"type":"subscribe_events"}` -> `{"type":"ok"}`, then pushed lines:
+  - `{"type":"event","event":"layers_changed","layers":["game"]}` active
+    layers, highest precedence first.
+  - `{"type":"event","event":"binding_fired","device":3,"key":"1","gesture":"Press@30","actions":[...]}`
+    `device` is the logical device id (null when unknown); `key` the evdev key
+    name; `gesture` is `Tap`, `LongTap`, `DoubleTap`, `Press@N` or `Release@N`;
+    `actions` the binding's action chain as serialized `NavAction`s. Plain
+    chords are not reported (they would make the stream a keylogger; chord
+    echo has its own gated `subscribe_chords`).
+  - `{"type":"event","event":"device_added","device":{id,name,vendor_product,profile,nodes,keyboard,pointer,seen_keys}}`
+    once per logical device, with its matched profile name.
+  - `{"type":"event","event":"device_removed","id":3}`
+- `{"type":"get_bindings","device":3}` (device optional) ->
+  `{"type":"bindings","device":3,"layers":[...],"bindings":[{scope,key,gesture,actions}]}`
+  the bindings in force in the current layer state, highest precedence first,
+  one entry per (key, gesture). `scope` is `layer:<name>`, `device` or
+  `global`; `key` is modifiers then key (`M5+1`, `Super+Return`); `gesture` is
+  `Chord` for a plain chord, else as above. Pointer bindings are omitted.
+- `{"type":"get_theme"}` -> `{"type":"theme","theme":{...}|null}`, the last
+  solved theme exactly as `theme_changed` publishes it (null until solved or
+  with `[theme]` off). `theme_changed` is already pushed to `subscribe`rs.
+- Events are queued on `RubixState::pending_ipc_events` and written once per
+  loop cycle, in order.

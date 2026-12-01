@@ -437,6 +437,7 @@ const LAYER_SCHEMA: &[(&str, Schema)] = &[
 ];
 const GESTURES_SCHEMA: &[(&str, Schema)] =
     &[("long_tap_ms", Schema::Leaf), ("double_tap_ms", Schema::Leaf), ("scroll_distance", Schema::Leaf), ("key", Schema::FreeForm), ("device", Schema::FreeForm)];
+const ANALOG_SCHEMA: &[(&str, Schema)] = &[("hysteresis", Schema::Leaf), ("key", Schema::FreeForm)];
 const DIAGNOSTICS_SCHEMA: &[(&str, Schema)] = &[("config_errors", Schema::Leaf), ("watchdog_secs", Schema::Leaf)];
 const THEME_SCHEMA: &[(&str, Schema)] = &[
     ("enable", Schema::Leaf),
@@ -653,6 +654,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("remap", Schema::Table(REMAP_SCHEMA)),
     ("modifiers", Schema::FreeForm),
     ("gestures", Schema::Table(GESTURES_SCHEMA)),
+    ("analog", Schema::Table(ANALOG_SCHEMA)),
     ("typing", Schema::Table(TYPING_SCHEMA)),
     ("layer", Schema::Keyed(LAYER_SCHEMA)),
     ("diagnostics", Schema::Table(DIAGNOSTICS_SCHEMA)),

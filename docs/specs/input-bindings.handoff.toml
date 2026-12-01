@@ -1,5 +1,5 @@
 # Handoff through batch 4. Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures, batch 3 = pointer bindings + drags, batch 4 = layers. Batch 5 = keyd port (see end). Batch 6 = typing-grade tap/hold + also (see end). Next: test 4-6 live with keyd stopped, then remove keyd.
-batch = 6
+batch = 8
 branch = "feat/input-bindings"
 
 [files]
@@ -301,4 +301,51 @@ items = [
   "key times on replayed events are the original ones (client sees them late); serials are fresh",
   "winit backend: typing tables only match global/layer scopes (no logical device)",
   "never driven against real hardware yet: engine and config are unit-tested, the input.rs glue (replay, injection, timer) is not",
+]
+
+# ---------------------------------------------------------------- batch 8
+[batch8.files]
+new = [
+  "src/analog.rs, analog_tests.rs  # pure threshold/hysteresis engine: normalize, Point{edge,depth,hysteresis,binding}, AnalogEngine::update/forget_device/reset_points",
+  "src/analog_devices.rs           # sysfs candidate scan, session open, EVIOCGABS, calloop Generic reader, inotify hotplug; impl RubixState analog_init/analog_rescan/analog_close_all",
+  "tools/analogTestDevice.py, tools/analogTestProfile.toml  # python-evdev emitter + matching profile",
+]
+changed = [
+  "src/device_profile.rs   # ProfileAxis, [[axis]] code/key, DeviceProfiles::axes_for",
+  "src/input_bindings.rs   # AnalogBinding/parse_analog_trigger/AnalogTiming, DeviceScope.analog, GlobalTables.analog(+analog_timing), analog_points/analog_chain/is_analog_key, BindingView + binding_views",
+  "src/config.rs, config_loader.rs  # [analog] hysteresis + key overrides, BindTable.analog, Press@N/Release@N routed in resolve_bind_table, Keybind::trigger_parts",
+  "src/input.rs            # analog_sample, note_binding_fired; device_added/removed and gesture fires queue IpcEvents",
+  "src/ipc.rs              # IpcEvent, subscribe_events, get_bindings, get_theme, broadcast_events",
+  "src/state.rs, layer_runtime.rs, main.rs, udev.rs, devices.rs  # fields analog/analog_open/analog_session/pending_ipc_events/last_theme_json; udev wires session open + VT pause/resume",
+]
+
+[batch8.config]
+profile = '[[axis]] code = <evdev ABS code> key = "<profile key name>"'
+bindings = '"[mods+]key:Press@N" / "key:Release@N", N 1..=100, in keybinds, device and layer tables'
+analog = '[analog] hysteresis = 5 (percent); [analog.key."<key>"] hysteresis = N'
+
+[batch8.ids]
+note = "analog binding ids use the same pack(scope, index) scheme as gesture ids, resolved by analog_chain; points carry them through AnalogEngine"
+
+[batch8.ipc]
+subscribe = '{"type":"subscribe_events"}; pushes {"type":"event","event":layers_changed|binding_fired|device_added|device_removed,...}'
+queries = 'get_bindings{device?} -> bindings{device,layers,bindings[{scope,key,gesture,actions}]}; get_theme -> theme{theme|null}'
+
+[batch8.known_gaps]
+items = [
+  "never driven against real hardware: engine unit-tested, evdev/inotify/session glue is not; test with tools/analogTestDevice.py",
+  "first sample after open assumes previous depth 0 (no initial EVIOCGABS value): a key already down at open fires its points once",
+  "an axis node joins an existing logical device only if libinput announced the same vendor:product first; otherwise it is its own logical device (matched by selectors on ident/profile, so bindings still work)",
+  "inotify rescan runs on every create/remove in /dev/input: cheap, but a sysfs read per input node each time",
+  "hysteresis is per key, not per binding; Release@N arms at N+hysteresis capped at 100",
+  "get_bindings omits pointer bindings; plain chord labels use xkb keysym names",
+  "binding_fired does not report plain chords or typing-engine taps (typing keys are consumed upstream)",
+  "no continuous (depth-as-value) bindings",
+  "winit backend opens /dev/input/eventN directly and needs read permission",
+]
+
+[batch8.notes_for_batch_7]
+items = [
+  "learn mode can subscribe_events for binding_fired and call get_bindings per device to show what a key does; analog fires carry gesture 'Press@N'",
+  "profile [[axis]] entries give the learn UI which keys are analog; AnalogBinding triggers are written like gestures, so the toml_edit write-back can reuse the gesture path with a different suffix",
 ]

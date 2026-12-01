@@ -51,6 +51,15 @@ pub struct ProfileKey {
     pub label: Option<String>,
 }
 
+/// An analog axis (evdev ABS code) carrying the depth of one profile key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileAxis {
+    pub abs_code: u16,
+    /// The key's evdev code, which analog bindings name.
+    pub key_code: u16,
+    pub key: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct DeviceProfile {
     pub name: String,
@@ -61,6 +70,8 @@ pub struct DeviceProfile {
     /// Lowercased substring the device name must contain, when set.
     pub name_contains: Option<String>,
     pub keys: Vec<ProfileKey>,
+    /// Axis -> key mapping for devices that report depth as ABS axes.
+    pub axes: Vec<ProfileAxis>,
     pub user: bool,
 }
 
@@ -74,6 +85,14 @@ struct RawProfile {
     name_contains: Option<String>,
     #[serde(default)]
     key: Vec<RawProfileKey>,
+    #[serde(default)]
+    axis: Vec<RawProfileAxis>,
+}
+
+#[derive(Deserialize)]
+struct RawProfileAxis {
+    code: u16,
+    key: String,
 }
 
 #[derive(Deserialize)]
@@ -130,12 +149,23 @@ impl DeviceProfile {
                 None => problems.push(format!("device profile {source}: unknown key '{}'; skipping it", k.key)),
             }
         }
+        let mut axes: Vec<ProfileAxis> = Vec::new();
+        for a in raw.axis {
+            match key_code(&a.key) {
+                Some(_) if axes.iter().any(|x| x.abs_code == a.code) => {
+                    problems.push(format!("device profile {source}: axis {} is mapped twice; keeping the first", a.code));
+                }
+                Some(key_code) => axes.push(ProfileAxis { abs_code: a.code, key_code, key: a.key }),
+                None => problems.push(format!("device profile {source}: axis {} names unknown key '{}'; skipping it", a.code, a.key)),
+            }
+        }
         Some(DeviceProfile {
             name: raw.name,
             kind: raw.kind,
             ids,
             name_contains: raw.name_contains.map(|n| n.to_ascii_lowercase()),
             keys,
+            axes,
             user,
         })
     }
@@ -194,6 +224,11 @@ impl DeviceProfiles {
             .filter(|(_, p)| p.matches(vendor, product, name))
             .max_by_key(|(i, p)| (p.user, p.name_contains.is_some(), *i))
             .map(|(_, p)| p)
+    }
+
+    /// The best profile for a device, when it maps analog axes.
+    pub fn axes_for(&self, vendor: u16, product: u16, name: &str) -> Option<&DeviceProfile> {
+        self.find(vendor, product, name).filter(|p| !p.axes.is_empty())
     }
 
     pub fn all(&self) -> &[DeviceProfile] {

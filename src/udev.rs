@@ -606,10 +606,12 @@ pub fn init_udev(
         let mut libinput_context = libinput_context;
         event_loop
             .handle()
-            .insert_source(notifier, move |event, _, _data| match event {
+            .insert_source(notifier, move |event, _, data| match event {
                 SessionEvent::PauseSession => {
                     tracing::info!("session paused (VT switched away)");
                     libinput_context.suspend();
+                    // Analog nodes are session fds too: hand them back.
+                    data.analog_close_all();
                     let mut guard = udev.borrow_mut();
                     guard.active = false;
                     for backend in guard.backends.values_mut() {
@@ -621,6 +623,7 @@ pub fn init_udev(
                     if let Err(e) = libinput_context.resume() {
                         tracing::error!("failed to resume libinput: {e:?}");
                     }
+                    data.analog_rescan();
                     let nodes: Vec<(DrmNode, Vec<crtc::Handle>)> = {
                         let mut guard = udev.borrow_mut();
                         guard.active = true;
@@ -644,6 +647,13 @@ pub fn init_udev(
                 }
             })
             .map_err(|e| format!("failed to register session notifier: {e}"))?;
+    }
+
+    // ---- analog evdev nodes (libinput ignores axis-only devices) ----
+    {
+        let mut session = udev.borrow().session.clone();
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK;
+        data.analog_init(Some(Box::new(move |path| session.open(path, flags).ok())));
     }
 
     // Publish our socket so spawned clients connect to us, not a host compositor.

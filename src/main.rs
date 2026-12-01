@@ -32,6 +32,8 @@ mod emit_key;
 mod evdev_keys;
 mod key_fates;
 mod remap;
+mod analog;
+mod analog_devices;
 mod gesture;
 mod typing;
 mod input_bindings;
@@ -953,6 +955,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Backend::Winit => {
             tracing::info!("starting winit (nested) backend");
             crate::winit::init_winit(&mut event_loop, &mut data)?;
+            data.analog_init(None);
         }
         Backend::Udev => {
             tracing::info!("starting udev (TTY/DRM) backend");
@@ -1034,6 +1037,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // over IPC, and on every slideshow advance -- never on every frame.
         if let Some((path, theme)) = data.wallpaper.take_theme_update() {
             data.apply_theme_update(&path, &theme, ipc_clients.as_ref());
+        }
+        // State events for addons: drained every cycle, one line each, in order.
+        if !data.pending_ipc_events.is_empty() {
+            let events = std::mem::take(&mut data.pending_ipc_events);
+            if let Some(clients) = &ipc_clients {
+                crate::ipc::broadcast_events(clients, events);
+            }
         }
         // Chord echo: drained every cycle like the other discrete IPC events
         // above, not coalesced -- a listen-mode editor needs one message per

@@ -93,6 +93,38 @@ mouse_follows_focus = false
 # a layer change. A binding may be written either way while it is held:
 # "M5+Return" or "Super+Return" both fire.
 #
+# Analog depth (batch 8): a device that reports key depth as ABS axes (an analog
+# keypad's addon exposes them on a uinput device) is read by Rubix directly,
+# since libinput ignores axis-only devices. The device's profile (see devices/)
+# maps each axis to a key with an [[axis]] entry; the axis range is scaled to
+# 0..100 depth. Bind actuation points with a Press@N / Release@N suffix, in any
+# keybinds table, layer or device table, with the usual modifiers and values:
+#   "1:Press@30"    = "FocusWindowLeft"       fires once when depth rises to 30
+#   "1:Press@70"    = { Spawn = "notify-send deep" }   a second point on the same key
+#   "1:Release@30"  = "FocusWindowRight"      fires once when depth falls below 30
+#   "M5+1:Press@50" = ["StackNext", "FocusWindowRight"]  virtual modifiers work; lists fall through
+# A fast press that passes several points fires them lowest first; a release
+# fires highest first. Hysteresis keeps jitter from repeating a fire: Press@N
+# fires again only after depth has fallen below N minus hysteresis; Release@N
+# only after depth has risen to N plus hysteresis. A passthrough layer suppresses
+# analog bindings below it like any other binding. A device's analog key is
+# independent of its digital one: "1:Press@30" and "1:Tap" are separate triggers.
+#   [analog]
+#   hysteresis = 5                 percent of travel (default 5)
+#   [analog.key."1"]
+#   hysteresis = 10                this key only
+# Needs read access to the device node, which Rubix gets through the session
+# (logind/seatd) like libinput does; under the nested winit backend it opens
+# /dev/input/eventN directly.
+#
+# Device profile mapping, in ~/.config/rubix/devices/<anything>.toml:
+#   ids = ["1209:7a11"]
+#   name = "Analog Test"
+#   [[axis]]
+#   code = 0        # evdev ABS code (0 = ABS_X)
+#   key = "1"       # the profile key whose depth it carries
+# tools/analogTestDevice.py makes a fake device that ramps an axis.
+
 # Pointer bindings use the same tables, values and modifiers (real and virtual):
 # the last token names a pointer trigger instead of a key.
 #   ScrollUp ScrollDown ScrollLeft ScrollRight

@@ -225,6 +225,7 @@ impl RubixState {
         let Some(device) = self.devices.get_mut(added.device) else { return };
         device.profile = profile;
         if added.new_device {
+            self.pending_ipc_events.push(crate::ipc::IpcEvent::DeviceAdded { device: (&*device).into() });
             tracing::info!(
                 "input device #{} '{}' {:04x}:{:04x} profile={} (first node {})",
                 device.id,
@@ -245,9 +246,42 @@ impl RubixState {
 
     fn queue_gesture_fires(&mut self, fires: Vec<crate::gesture::Fire>) {
         for fire in fires {
-            if let Some(chain) = self.config.bindings.gesture_chain(fire.binding) {
-                self.pending_gesture_fires.push(chain.to_vec());
+            if let Some(chain) = self.config.bindings.gesture_chain(fire.binding).map(<[NavAction]>::to_vec) {
+                self.note_binding_fired(fire.key, format!("{:?}", fire.gesture), chain.clone());
+                self.pending_gesture_fires.push(chain);
             }
+        }
+    }
+
+    /// Queue the `binding_fired` event for IPC subscribers.
+    fn note_binding_fired(&mut self, key: crate::gesture::KeyId, gesture: String, actions: Vec<NavAction>) {
+        let key_name = crate::evdev_keys::key_name(key.code).map_or_else(|| key.code.to_string(), str::to_owned);
+        let device = (key.device != 0).then_some(key.device);
+        self.pending_ipc_events.push(crate::ipc::IpcEvent::BindingFired { device, key: key_name, gesture, actions });
+    }
+
+    /// One depth sample (0..=100) for an analog key from the raw evdev node
+    /// `node`: feed the threshold engine and run what it fires, through the
+    /// same fallback-chain dispatch as every other binding.
+    pub(crate) fn analog_sample(&mut self, node: &str, code: u16, depth: u8) {
+        let device = self.devices.for_node(node).map(|d| d.id);
+        let key = crate::gesture::KeyId { device: device.unwrap_or(0), code };
+        let mut fires = Vec::new();
+        if self.config.bindings.is_analog_key(code) {
+            let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
+            let facts = crate::input_bindings::device_facts(&self.devices, device);
+            let vmask = self.gestures.active_mask();
+            let also = self.gestures.also_active();
+            let points = self.config.bindings.analog_points(facts.as_ref(), code, &mods, vmask, &also);
+            self.analog.update(key, depth, &points, &mut fires);
+        } else {
+            self.analog.update(key, depth, &[], &mut fires);
+        }
+        for fire in fires {
+            let Some(chain) = self.config.bindings.analog_chain(fire.binding).map(<[NavAction]>::to_vec) else { continue };
+            let edge = if fire.edge == crate::analog::Edge::Press { "Press" } else { "Release" };
+            self.note_binding_fired(fire.key, format!("{edge}@{}", fire.depth), chain.clone());
+            self.dispatch_chain(chain);
         }
     }
 
@@ -517,6 +551,8 @@ impl RubixState {
         if let Some(removed) = self.devices.remove_node(node) {
             if removed.device_gone {
                 self.gestures.forget_device(removed.device);
+                self.analog.forget_device(removed.device);
+                self.pending_ipc_events.push(crate::ipc::IpcEvent::DeviceRemoved { id: removed.device });
                 let mut out = Vec::new();
                 self.typing.forget_device(self.gesture_now(), removed.device, &mut out);
                 self.typing_actions.extend(out);
