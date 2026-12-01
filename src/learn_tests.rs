@@ -32,6 +32,63 @@ fn type_text(s: &mut LearnState, text: &str) {
     }
 }
 
+fn pad_with_addon() -> DeviceDescriptor {
+    use rubix_device_kit::{Control, ControlOption, DeviceInfo};
+    let c = |id: &str, kind, value| Control { control: id.into(), label: id.into(), group: "g".into(), kind, value, writable: true };
+    DeviceDescriptor {
+        info: DeviceInfo { device: "pad".into(), label: "Pad".into(), usb: None, profile: None },
+        controls: vec![
+            c("mode", ControlKind::Toggle, serde_json::json!(false)),
+            c("stage", ControlKind::Choice { options: vec![ControlOption { id: "lo".into(), label: "Low".into() }] }, serde_json::json!("lo")),
+            c("level", ControlKind::Range { min: 0.0, max: 9.0, step: 1.0, unit: String::new() }, serde_json::json!(1)),
+        ],
+    }
+}
+
+#[test]
+fn device_control_flow_picks_device_control_then_value() {
+    let mut s = state(vec![row("1", Group::Chord, false, true)]);
+    s.controls = vec![pad_with_addon()];
+    s.key(LearnKey::Enter);
+    let i = list_items(&s.rows[0], None).iter().position(|i| i.label == "DeviceControl...").unwrap();
+    s.screen = match s.screen.clone() {
+        Screen::Choose { row, browse_cursor, .. } => Screen::Choose { row, filter: TextField::default(), cursor: i, chain: None, browse_cursor },
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(s.key(LearnKey::Enter), Outcome::Stay));
+    assert_eq!(s.visible_picks().len(), 1, "one device offered");
+    s.key(LearnKey::Enter);
+    assert_eq!(s.visible_picks().len(), 3, "its controls");
+    type_text(&mut s, "mode");
+    s.key(LearnKey::Enter);
+    assert_eq!(s.visible_picks().iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["Toggle", "true", "false"]);
+    let Outcome::Write(w) = s.key(LearnKey::Enter) else { panic!("expected a write") };
+    let WriteRequest::Set { chain, .. } = *w else { panic!("expected Set") };
+    assert!(matches!(&chain[..], [NavAction::DeviceControl { device, control, value }] if device == "pad" && control == "mode" && value == "Toggle"));
+}
+
+#[test]
+fn device_control_flow_falls_back_to_typed_text_and_backs_out() {
+    let mut s = state(vec![row("1", Group::Chord, false, true)]);
+    s.screen = Screen::Device { row: s.rows[0].clone(), pick: DevicePick::Device, filter: TextField::default(), cursor: 0, chain: None, browse_cursor: 0 };
+    assert!(s.visible_picks().is_empty(), "no addon, nothing offered");
+    type_text(&mut s, "ghost");
+    s.key(LearnKey::Enter);
+    type_text(&mut s, "led");
+    s.key(LearnKey::Enter);
+    type_text(&mut s, "50");
+    s.key(LearnKey::Escape);
+    assert!(matches!(&s.screen, Screen::Device { pick: DevicePick::Control { device }, .. } if device == "ghost"));
+    s.key(LearnKey::Escape);
+    s.key(LearnKey::Escape);
+    assert!(matches!(s.screen, Screen::Choose { .. }));
+    s.screen = Screen::Device { row: s.rows[0].clone(), pick: DevicePick::Value { device: "ghost".into(), control: "led".into() }, filter: TextField::default(), cursor: 0, chain: None, browse_cursor: 0 };
+    type_text(&mut s, "50");
+    let Outcome::Write(w) = s.key(LearnKey::Enter) else { panic!("expected a write") };
+    let WriteRequest::Set { chain, .. } = *w else { panic!() };
+    assert!(matches!(&chain[..], [NavAction::DeviceControl { value, .. }] if *value == serde_json::json!(50)));
+}
+
 #[test]
 fn filter_ranks_fuzzy_matches_and_keeps_blank_in_order() {
     let labels: Vec<String> = ["ToggleMap", "ToggleStack", "StackNext", "NoOp"].iter().map(|s| s.to_string()).collect();
@@ -50,9 +107,10 @@ fn every_listed_action_builds_and_agrees_with_its_variant() {
         let action = match param {
             Param::None => build_action(name, None),
             Param::Text(_) => build_action(name, Some("x")),
+            Param::Device => Some(NavAction::DeviceControl { device: "d".into(), control: "c".into(), value: serde_json::json!("Toggle") }),
         };
         let action = action.unwrap_or_else(|| panic!("{name} does not build"));
-        assert!(matches!((param, param_of(&action)), (Param::None, Some(Param::None)) | (Param::Text(_), Some(Param::Text(_)))), "{name}");
+        assert!(matches!((param, param_of(&action)), (Param::None, Some(Param::None)) | (Param::Text(_), Some(Param::Text(_))) | (Param::Device, Some(Param::Device))), "{name}");
     }
     assert!(build_action("NotAThing", None).is_none());
 }

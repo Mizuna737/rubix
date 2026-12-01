@@ -40,6 +40,7 @@ mod remap;
 mod analog;
 mod analog_devices;
 mod depth_gesture;
+mod device_control;
 mod gesture;
 mod typing;
 mod input_bindings;
@@ -980,6 +981,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ipc_clients = crate::ipc::init_ipc(&event_loop, data.xdisplay);
 
     crate::portal::init_portal(&event_loop);
+
+    crate::device_control::init(&event_loop);
 
     // Optional startup command for nested dev (`rubix -c <cmd>`). No default
     // spawn: launchers (rofi via Super+space) and the config `startup` hook

@@ -14,6 +14,8 @@ use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use serde::Deserialize;
 
+use rubix_device_kit::{ControlKind, DeviceDescriptor};
+
 use crate::device_profile::DeviceProfile;
 use crate::input::NavAction;
 use crate::learn_rows::{Group, Row};
@@ -49,6 +51,8 @@ pub(crate) enum Param {
     None,
     /// Takes one string; the text is the field's prompt.
     Text(&'static str),
+    /// A `DeviceControl`: pick a device, a control, then a value (`Screen::Device`).
+    Device,
 }
 
 /// Every action the list offers, in the order it shows, with its parameter.
@@ -111,6 +115,7 @@ pub(crate) const ACTIONS: &[(&str, Param)] = &[
     ("EnableLayer", Param::Text("Layer name")),
     ("DisableLayer", Param::Text("Layer name")),
     ("EmitKey", Param::Text("Key to type, e.g. grave or Control+x")),
+    ("DeviceControl", Param::Device),
     ("NoOp", Param::None),
 ];
 
@@ -120,6 +125,7 @@ pub(crate) fn param_of(action: &NavAction) -> Option<Param> {
     use NavAction::*;
     match action {
         Spawn(_) => None,
+        DeviceControl { .. } => Some(Param::Device),
         ToggleLayer(_) | EnableLayer(_) | DisableLayer(_) | EmitKey(_) => Some(Param::Text("")),
         ScrollColumnDown | ScrollColumnUp | RotateColumnsRight | RotateColumnsLeft | RotateActiveGroupsRight
         | RotateActiveGroupsLeft | MoveToNewColumnLeft | MoveToNewColumnRight | MoveToNewGroupUp | MoveToNewGroupDown
@@ -214,7 +220,7 @@ pub(crate) fn list_items(row: &Row, chain: Option<&[NavAction]>) -> Vec<ListItem
     items.extend(ACTIONS.iter().enumerate().map(|(i, (name, param))| {
         let label = match param {
             Param::None => (*name).to_owned(),
-            Param::Text(_) => format!("{name}..."),
+            Param::Text(_) | Param::Device => format!("{name}..."),
         };
         ListItem { label, choice: Choice::Action(i) }
     }));
@@ -365,6 +371,77 @@ pub(crate) enum Screen {
     TypingChoose { row: Row, cursor: usize, browse_cursor: usize },
     /// A remap target, a long-press chord or a modifier role.
     Entry { row: Row, step: EntryStep, field: TextField, browse_cursor: usize },
+    /// A `DeviceControl`'s device, control and value, each picked from what the connected
+    /// addons offer or typed when they offer nothing.
+    Device { row: Row, pick: DevicePick, filter: TextField, cursor: usize, chain: Option<Vec<NavAction>>, browse_cursor: usize },
+}
+
+/// Which part of a `DeviceControl` is being picked, with what was picked before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DevicePick {
+    Device,
+    Control { device: String },
+    Value { device: String, control: String },
+}
+
+impl DevicePick {
+    pub(crate) fn prompt(&self) -> &'static str {
+        match self {
+            DevicePick::Device => "Device (pick one, or type its id)",
+            DevicePick::Control { .. } => "Control (pick one, or type its id)",
+            DevicePick::Value { .. } => "Value (Toggle, Next, Prev, Invoke, or type a value)",
+        }
+    }
+}
+
+/// One line of a `DeviceControl` pick list: what shows and what it stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PickItem {
+    pub label: String,
+    pub text: String,
+}
+
+fn kind_name(kind: &ControlKind) -> &'static str {
+    match kind {
+        ControlKind::Toggle => "Toggle",
+        ControlKind::Choice { .. } => "Choice",
+        ControlKind::Range { .. } => "Range",
+        ControlKind::Color => "Color",
+        ControlKind::KeyColors { .. } => "KeyColors",
+        ControlKind::KeyRanges { .. } => "KeyRanges",
+        ControlKind::Trigger => "Trigger",
+    }
+}
+
+/// What a pick step offers from the cached devices. A value the cache offers nothing for
+/// (a color, a number, a per-key map, an absent addon) is typed instead.
+pub(crate) fn pick_candidates(devices: &[DeviceDescriptor], pick: &DevicePick) -> Vec<PickItem> {
+    let item = |label: String, text: &str| PickItem { label, text: text.to_owned() };
+    match pick {
+        DevicePick::Device => devices.iter().map(|d| item(format!("{} ({})", d.info.label, d.info.device), &d.info.device)).collect(),
+        DevicePick::Control { device } => devices
+            .iter()
+            .filter(|d| &d.info.device == device)
+            .flat_map(|d| d.controls.iter())
+            .filter(|c| c.writable)
+            .map(|c| item(format!("{} ({})  {}", c.label, c.control, kind_name(&c.kind)), &c.control))
+            .collect(),
+        DevicePick::Value { device, control } => {
+            let found = devices.iter().filter(|d| &d.info.device == device).flat_map(|d| d.controls.iter()).find(|c| &c.control == control);
+            let words = |words: &[&str]| words.iter().map(|w| item((*w).to_owned(), w)).collect::<Vec<_>>();
+            match found.map(|c| &c.kind) {
+                Some(ControlKind::Toggle) => words(&["Toggle", "true", "false"]),
+                Some(ControlKind::Choice { options }) => {
+                    let mut items = words(&["Next", "Prev"]);
+                    items.extend(options.iter().map(|o| item(format!("{} ({})", o.label, o.id), &o.id)));
+                    items
+                }
+                Some(ControlKind::Range { .. }) => words(&["Next", "Prev"]),
+                Some(ControlKind::Trigger) => words(&["Invoke"]),
+                _ => Vec::new(),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,11 +485,13 @@ pub(crate) struct LearnState {
     /// The output the overlay draws on when `output = "Pointer"`.
     pub output: String,
     pub meter: Meter,
+    /// The addons' devices and controls as last seen, for the `DeviceControl` pick lists.
+    pub controls: Vec<DeviceDescriptor>,
 }
 
 impl LearnState {
     pub(crate) fn new(output: String) -> Self {
-        Self { screen: Screen::Browse { cursor: 0 }, selected: None, device: None, rows: Vec::new(), notice: None, held: HashSet::new(), output, meter: Meter::default() }
+        Self { screen: Screen::Browse { cursor: 0 }, selected: None, device: None, rows: Vec::new(), notice: None, held: HashSet::new(), output, meter: Meter::default(), controls: Vec::new() }
     }
 
     /// Show a freshly pressed key. Cursor and screen start over.
@@ -487,8 +566,17 @@ impl LearnState {
         match &self.screen {
             Screen::Choose { filter, .. } => Some(filter),
             Screen::Param { field, .. } | Screen::Script { field, .. } | Screen::Name { field, .. } | Screen::Entry { field, .. } => Some(field),
+            Screen::Device { filter, .. } => Some(filter),
             Screen::Browse { .. } | Screen::TypingChoose { .. } => None,
         }
+    }
+
+    /// The pick list of the `Device` screen as filtered.
+    pub(crate) fn visible_picks(&self) -> Vec<PickItem> {
+        let Screen::Device { pick, filter, .. } = &self.screen else { return Vec::new() };
+        let items = pick_candidates(&self.controls, pick);
+        let labels: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
+        filter_matches(&filter.text, &labels).into_iter().map(|i| items[i].clone()).collect()
     }
 
     /// The action list as filtered, for the `Choose` screen.
@@ -557,6 +645,7 @@ impl LearnState {
                 }
                 Outcome::Stay
             }
+            Screen::Device { row, pick, filter, cursor, chain, browse_cursor } => self.device_key(key, row, pick, filter, cursor, chain, browse_cursor),
             Screen::TypingChoose { row, cursor, browse_cursor } => self.typing_key(key, row, cursor, browse_cursor),
             Screen::Entry { row, step, field, browse_cursor } => self.entry_key(key, row, step, field, browse_cursor),
         }
@@ -782,9 +871,61 @@ impl LearnState {
                         self.screen = Screen::Param { row, name, prompt, field: TextField::default(), chain, browse_cursor };
                         Outcome::Stay
                     }
+                    Param::Device => {
+                        self.screen = Screen::Device { row, pick: DevicePick::Device, filter: TextField::default(), cursor: 0, chain, browse_cursor };
+                        Outcome::Stay
+                    }
                 }
             }
         }
+    }
+
+    /// One step of the `DeviceControl` flow. Enter takes the highlighted candidate, or the
+    /// typed text when nothing matches (an absent addon, a color, a number). Escape goes
+    /// back a step, from the first to the action list.
+    #[allow(clippy::too_many_arguments)]
+    fn device_key(&mut self, key: LearnKey, row: Row, pick: DevicePick, mut filter: TextField, cursor: usize, chain: Option<Vec<NavAction>>, browse_cursor: usize) -> Outcome {
+        let visible = self.visible_picks();
+        let last = visible.len().saturating_sub(1);
+        let stay = |s: &mut Self, pick: DevicePick, filter: TextField, cursor: usize, chain| s.screen = Screen::Device { row: row.clone(), pick, filter, cursor, chain, browse_cursor };
+        match key {
+            LearnKey::Escape => {
+                let back = match &pick {
+                    DevicePick::Device => None,
+                    DevicePick::Control { .. } => Some(DevicePick::Device),
+                    DevicePick::Value { device, .. } => Some(DevicePick::Control { device: device.clone() }),
+                };
+                match back {
+                    Some(pick) => stay(self, pick, TextField::default(), 0, chain),
+                    None => self.screen = Screen::Choose { row, filter: TextField::default(), cursor: 0, chain, browse_cursor },
+                }
+            }
+            LearnKey::Up => stay(self, pick, filter, cursor.saturating_sub(1).min(last), chain),
+            LearnKey::Down => stay(self, pick, filter, (cursor + 1).min(last), chain),
+            LearnKey::Enter => {
+                let text = match visible.get(cursor.min(last)) {
+                    Some(item) => item.text.clone(),
+                    None => filter.text.trim().to_owned(),
+                };
+                if text.is_empty() {
+                    return Outcome::Stay;
+                }
+                match pick {
+                    DevicePick::Device => stay(self, DevicePick::Control { device: text }, TextField::default(), 0, chain),
+                    DevicePick::Control { device } => stay(self, DevicePick::Value { device, control: text }, TextField::default(), 0, chain),
+                    DevicePick::Value { device, control } => {
+                        let value = crate::device_control::parse_value_text(&text);
+                        let action = NavAction::DeviceControl { device, control, value };
+                        return self.picked(row, action, chain, browse_cursor);
+                    }
+                }
+            }
+            other => {
+                edit(&mut filter, other);
+                stay(self, pick, filter, 0, chain);
+            }
+        }
+        Outcome::Stay
     }
 
     /// An action is settled: write it alone, or add it to the chain being built.

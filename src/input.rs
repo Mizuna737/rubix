@@ -142,6 +142,12 @@ pub enum NavAction {
     EmitKey(String),
     // Does nothing. Binds a gesture key so it is consumed without an effect.
     NoOp,
+    // Set a control of a peripheral addon (device_control.rs, docs/specs/device-control.md):
+    // `{ DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }`.
+    // `value` is a literal for the control's kind, or Toggle / Next / Prev / Invoke. Not
+    // applicable when the addon, device or control is absent or the value does not fit its
+    // kind, so a fallback chain moves on.
+    DeviceControl { device: String, control: String, value: serde_json::Value },
 }
 
 /// A key event as it reached the pipeline (after remapping), kept so it can be
@@ -1367,6 +1373,7 @@ impl RubixState {
             NavAction::StackPrev => self.stack_neighbor(false).is_some(),
             NavAction::StackNextWrapping => self.stack_neighbor_wrapping(true).is_some(),
             NavAction::StackPrevWrapping => self.stack_neighbor_wrapping(false).is_some(),
+            NavAction::DeviceControl { device, control, value } => self.device_controls.applies(device, control, value),
             _ => true,
         };
         if let Some(action) = crate::stack::first_applicable(&chain, applies).cloned() {
@@ -1439,6 +1446,10 @@ impl RubixState {
             return;
         }
         if matches!(action, NavAction::NoOp) {
+            return;
+        }
+        if let NavAction::DeviceControl { device, control, value } = &action {
+            self.device_controls.run(device, control, value);
             return;
         }
         let layer_op = match &action {
@@ -1652,7 +1663,7 @@ impl RubixState {
             NavAction::SwapWindow | NavAction::MoveWindow => {}
             NavAction::ToggleMap | NavAction::MapCycle | NavAction::MapCycleBack | NavAction::ToggleLearn => {}
             NavAction::ToggleLayer(_) | NavAction::EnableLayer(_) | NavAction::DisableLayer(_) => {}
-            NavAction::EmitKey(_) | NavAction::NoOp => {}
+            NavAction::EmitKey(_) | NavAction::NoOp | NavAction::DeviceControl { .. } => {}
         }
         self.apply_layout();
         if refocus {

@@ -172,6 +172,7 @@ pub(crate) fn learn_scene(inp: &SceneInputs) -> BarScene {
         Screen::Choose { .. } => "Type to filter   Up/Down: move   Enter: pick   Esc: back",
         Screen::Param { .. } | Screen::Script { .. } | Screen::Name { .. } => "Type the text   Enter: confirm   Esc: back",
         Screen::TypingChoose { .. } => "Up/Down: move   Enter: pick   Esc: back",
+        Screen::Device { .. } => "Type to filter or enter a value   Up/Down: move   Enter: pick   Esc: back",
         Screen::Entry { step: EntryStep::RemapTarget, .. } => "Press the target key or type its name   Enter: confirm   Esc: back",
         Screen::Entry { .. } => "Type the text   Enter: confirm   Esc: back",
     };
@@ -345,6 +346,30 @@ fn paint_screen(p: &mut Painter, area: LocalRect, line_h: f32) {
             let start = current.saturating_sub(visible - 1);
             if items.is_empty() {
                 put(p, y, area.x, 0, "Nothing matches", colors.muted, line);
+            } else {
+                p.shape(KEY_CURSOR_ROW, LocalRect::new(area.x, y + (current - start) as f32 * row_h, area.w, row_h), cfg.key_radius, colors.tint);
+            }
+            for item in items.iter().skip(start).take(visible) {
+                put(p, y + cfg.row_padding, area.x + cfg.row_padding, 0, &fit(&item.label, area.w - 2.0 * cfg.row_padding, &font, measure), colors.text, line);
+                y += row_h;
+                line += 1;
+            }
+        }
+        Screen::Device { row, pick, cursor, .. } => {
+            let heading = format!("Assign {} {}", row.chord, row.group.label());
+            y += put(p, y, area.x, 0, &fit(&heading, area.w, &font, measure), colors.text, line).1 + cfg.row_padding;
+            line += 1;
+            y += put(p, y, area.x, 0, &fit(pick.prompt(), area.w, &font, measure), colors.muted, line).1 + cfg.row_padding;
+            line += 1;
+            let typed = state.field().map_or("", |f| f.text.as_str());
+            y += put(p, y, area.x, 0, &fit(&format!("> {typed}|"), area.w, &font, measure), colors.highlight, line).1 + cfg.row_padding;
+            line += 1;
+            let items = state.visible_picks();
+            let visible = (((area.y + area.h - y) / row_h) as usize).clamp(1, cfg.max_rows);
+            let current = (*cursor).min(items.len().saturating_sub(1));
+            let start = current.saturating_sub(visible - 1);
+            if items.is_empty() {
+                put(p, y, area.x, 0, "Nothing offered: Enter uses the text", colors.muted, line);
             } else {
                 p.shape(KEY_CURSOR_ROW, LocalRect::new(area.x, y + (current - start) as f32 * row_h, area.w, row_h), cfg.key_radius, colors.tint);
             }

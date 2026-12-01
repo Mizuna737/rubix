@@ -368,3 +368,71 @@ the keys seen so far; the schematic otherwise scales uniformly to fit its area.
 `learn_rows.rs` (pure: scope chain, rows, provenance, trigger identity),
 `learn_scene.rs` (pure scene), `learn_runtime.rs` (input interception, rows from the
 live config, write-back glue), `config_writeback.rs`. Tests sit beside each.
+
+## R1: device controls (done 2026-11-30)
+
+Rubix is a client of the device-control protocol (`device-control.md` on `dev`;
+reference implementation `~/Projects/rubixDeviceKit`, a path dependency until it is
+published). Code: `src/device_control.rs` (+ tests), `NavAction::DeviceControl`,
+`learn.rs` (`Screen::Device`), `ipc.rs` (`list_device_controls`).
+
+### Threads
+Nothing on the compositor loop touches a socket.
+- A **manager** thread scans `$XDG_RUNTIME_DIR/rubix/devices/*.sock` every second and
+  at once when the directory watch (the kit's `watch_discovery_in`) fires, starting a
+  reader for every socket that has none running. Rubix before the addons, addons
+  restarting and stale sockets (connect fails, retried next tick) all fall out of that.
+- A **reader** thread per addon: connect, `subscribe`, `list_devices`, then forward
+  events. Sends `Update::{Up, Event, Down}` through one calloop channel; each carries a
+  generation so a dead connection's late messages are ignored after a reconnect.
+- A **writer** thread per addon owns a second connection and sends `set`/`invoke` in
+  order (a key press only queues a command). Errors from the addon are logged.
+- The loop keeps `RubixState.device_controls`: descriptors and values per addon,
+  updated from the events. A `Toggle`/`Choice`/`Range`/`Color` set also updates the
+  cache at once, so two quick presses of `Next` step twice; `value_changed` then
+  confirms or corrects it.
+
+### The action
+```toml
+"t20:LongTap" = { DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }
+"Super+F9"    = { DeviceControl = { device = "corsair_mouse", control = "dpi_stage", value = "Next" } }
+```
+`value` is a literal (bool, number, string, `"#rrggbb"`, a table for `KeyColors` and
+`KeyRanges`) or a keyword (case-sensitive):
+
+| keyword | control kind | effect |
+|---|---|---|
+| `Toggle` | Toggle | flip the cached value |
+| `Next` / `Prev` | Choice | next/previous option, wrapping (an unknown current value starts at the first/last) |
+| `Next` / `Prev` | Range | one `step` up/down, clamped to `min..max` |
+| `Invoke` | Trigger | `invoke` |
+
+Inapplicable (a fallback chain continues): addon, device or control absent; control
+not writable; keyword that does not fit the kind; literal of the wrong shape (a string
+for a Toggle or Range, an option id the Choice does not list, a non-table for per-key
+kinds). A Range at its end is still applicable (clamped, nothing changes). Load time
+checks only the action's own shape: non-empty `device` and `control`, a value that is
+not null, and keywords spelled exactly (`"toggle"` is rejected, since it would be a
+silent literal). The addon is never consulted at load. Sets use `persist = true`, the
+protocol default, so the addon writes its own config.
+
+### IPC
+`{"type":"list_device_controls"}` replies
+`{"type":"device_controls","addons":[{"addon":"tartarusControl","devices":[<descriptor>]}]}`
+with descriptors and values exactly as the protocol gives them. Read only, no events;
+set controls with an `action` request carrying a `DeviceControl`.
+
+### Learn overlay
+`DeviceControl...` in the action list opens three steps on one screen: **device**,
+**control** (writable ones, with their kind), **value**. Each lists what the connected
+addons offer, filtered as you type; Enter takes the highlighted line, or, when nothing
+matches, the typed text (so an absent addon, a color, a number or a JSON table
+`{"tab":"#ff0000"}` can still be entered). The value step offers `Toggle`/`true`/`false`,
+`Next`/`Prev` + option ids, `Next`/`Prev`, or `Invoke` by kind. Typed values read as
+bool, number, JSON object, else string. Escape steps back, from the device step to the
+action list. It works inside fallback chains.
+
+### Not done (R2 and later)
+Per-key controls drawn on the device picture, a device-control panel, editing a bound
+`DeviceControl` row in place (it is replaced through the same flow), IPC events for
+control changes, a `persist = false` option.

@@ -1,5 +1,6 @@
 # Handoff through batch 7 (see the end for batch 7). Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures, batch 3 = pointer bindings + drags, batch 4 = layers. Batch 5 = keyd port (see end). Batch 6 = typing-grade tap/hold + also (see end). Next: test 4-6 live with keyd stopped, then remove keyd.
 batch = 9
+r1 = "done, see [r1]"
 branch = "feat/input-bindings"
 
 [files]
@@ -447,4 +448,34 @@ items = [
   "not driven on real hardware here; unit tests cover peak tracking, tier selection, parsing and learn state",
   "the real non-analog Tartarus node (same vid:pid) counts as an axis key but gets no samples",
   "the learn meter needs a profile schematic; the no-profile grid shows no meter",
+]
+
+# ---------------------------------------------------------------- R1
+[r1.files]
+new = [
+  "src/device_control.rs, device_control_tests.rs  # client threads (manager/reader/writer), DeviceControls cache, resolve() keyword logic, value_problem(), parse_value_text(); includes a live test against rubixDeviceKit's Server",
+]
+changed = [
+  "Cargo.toml             # rubix_device_kit path dep (default-features off); becomes git/crates once published",
+  "src/input.rs          # NavAction::DeviceControl{device,control,value: serde_json::Value}; dispatch_chain applies() consults the cache; dispatch_nav_with sends it",
+  "src/config.rs         # bad_device_control at load next to bad_emit_key",
+  "src/ipc.rs            # Request::ListDeviceControls -> Reply::DeviceControls",
+  "src/learn.rs, learn_scene.rs, learn_runtime.rs  # Param::Device, Screen::Device, DevicePick, pick_candidates, LearnState.controls refreshed on open and on every update",
+  "src/state.rs, main.rs # device_controls field, device_control::init after init_portal",
+  "config/default/input.toml, docs/specs/input-bindings.md",
+]
+
+[r1.config]
+syntax = '{ DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }'
+keywords = "Toggle (Toggle), Next/Prev (Choice wrap, Range step clamped), Invoke (Trigger)"
+inapplicable = "addon/device/control absent, read only, keyword or literal does not fit the kind"
+
+[r1.known_gaps]
+items = [
+  "sets always persist (protocol default); no per-binding persist = false",
+  "the cache only knows the addon after its first successful connect; a press in the first second after an addon starts is inapplicable",
+  "a Range at its limit is applicable (clamped), so it does not fall through a chain",
+  "learn overlay row text for a DeviceControl is the generic table print (device x, control y, value z)",
+  "the overlay's lists refresh on addon updates, not mid-keystroke edits; no live value display (R2)",
+  "not driven against tartarusControl on this machine's compositor session: covered by unit tests and a live test against the kit's Server",
 ]

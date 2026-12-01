@@ -101,7 +101,16 @@ impl RubixState {
             .map(|o| o.name())
             .unwrap_or_default();
         self.bar_runtime.popup.learn = Some(LearnState::new(output));
+        self.learn_refresh_controls();
         self.nudge_render();
+    }
+
+    /// Hand the overlay the addons' current devices for its `DeviceControl` pick lists.
+    pub(crate) fn learn_refresh_controls(&mut self) {
+        let devices = self.device_controls.all_devices();
+        if let Some(learn) = self.bar_runtime.popup.learn.as_mut() {
+            learn.controls = devices;
+        }
     }
 
     pub(crate) fn learn_close(&mut self) {
