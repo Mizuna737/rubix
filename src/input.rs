@@ -122,6 +122,9 @@ pub enum NavAction {
     ToggleEffectsLock,
     // Open or close the map view grown out of the active output's minimap.
     ToggleMap,
+    // Open or close the learn overlay: press any key on any device to see what it does and
+    // assign it (learn.rs). Keep `ACTIONS` in learn.rs in step with this enum.
+    ToggleLearn,
     // Alt+Tab-style cycling in the map, most recently used first; releasing the
     // chord's modifiers commits. MapCycleBack steps the other way.
     MapCycle,
@@ -267,7 +270,7 @@ impl RubixState {
         let device = self.devices.for_node(node).map(|d| d.id);
         let key = crate::gesture::KeyId { device: device.unwrap_or(0), code };
         let mut fires = Vec::new();
-        if self.config.bindings.is_analog_key(code) {
+        if self.config.bindings.is_analog_key(code) && !self.learn_open() {
             let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
             let facts = crate::input_bindings::device_facts(&self.devices, device);
             let vmask = self.gestures.active_mask();
@@ -579,7 +582,7 @@ impl RubixState {
         }
     }
 
-    fn tag_button_device(&mut self, node: String, code: u16, pressed: bool) {
+    pub(crate) fn tag_button_device(&mut self, node: String, code: u16, pressed: bool) {
         let device = self.devices.for_node_mut(&node).map(|d| {
             if pressed {
                 d.seen_keys.insert(code);
@@ -598,7 +601,7 @@ impl RubixState {
 
     /// Tag the event's device for later stages and return the key code to feed
     /// XKB: the remapped one on press, the one actually pressed on release.
-    fn remap_key(&mut self, node: String, code: smithay::input::keyboard::Keycode, pressed: bool) -> smithay::input::keyboard::Keycode {
+    pub(crate) fn remap_key(&mut self, node: String, code: smithay::input::keyboard::Keycode, pressed: bool) -> smithay::input::keyboard::Keycode {
         // xkb keycodes are evdev codes offset by 8.
         let evdev = code.raw().saturating_sub(8) as u16;
         let (device_id, ident) = match self.devices.for_node_mut(&node) {
@@ -811,6 +814,21 @@ impl RubixState {
             }
         }
 
+        // The learn overlay takes every device: buttons are keys to learn, motion and scrolling
+        // go nowhere, and a release of something pressed before it opened is let through.
+        if self.learn_open() {
+            match &event {
+                InputEvent::PointerButton { event, .. } => {
+                    let node = smithay::backend::input::Device::id(&Event::device(event));
+                    if self.learn_takes_button(node, event.button_code() as u16, event.state() == ButtonState::Pressed) {
+                        return;
+                    }
+                }
+                InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. } | InputEvent::PointerAxis { .. } => return,
+                _ => {}
+            }
+        }
+
         // Pointer input is "other input" for a held gesture key, so a virtual
         // modifier can qualify clicks and scrolls (batch 3's pointer bindings).
         // Plain motion is not; motion while a button is down is.
@@ -842,7 +860,11 @@ impl RubixState {
                 let time = Event::time_msec(&event);
                 let key_state = event.state();
                 let node = smithay::backend::input::Device::id(&Event::device(&event));
-                let key_code = self.remap_key(node, event.key_code(), key_state == KeyState::Pressed);
+                let physical = event.key_code();
+                let key_code = self.remap_key(node, physical, key_state == KeyState::Pressed);
+                if self.learn_open() && self.learn_takes_key(physical, key_code, key_state) {
+                    return;
+                }
                 self.key_in_flight = Some(ReplayKey { code: key_code, state: key_state, time, device: self.input_device.clone() });
                 self.handle_key(key_code, key_state, time);
                 self.key_in_flight = None;
@@ -1377,6 +1399,10 @@ impl RubixState {
             self.toggle_map();
             return;
         }
+        if matches!(action, NavAction::ToggleLearn) {
+            self.toggle_learn();
+            return;
+        }
         if matches!(action, NavAction::MapCycle | NavAction::MapCycleBack) {
             self.map_cycle(matches!(action, NavAction::MapCycleBack));
             return;
@@ -1597,7 +1623,7 @@ impl RubixState {
             },
             // Drag actions act through a drag trigger's grab, never as a plain dispatch.
             NavAction::SwapWindow | NavAction::MoveWindow => {}
-            NavAction::ToggleMap | NavAction::MapCycle | NavAction::MapCycleBack => {}
+            NavAction::ToggleMap | NavAction::MapCycle | NavAction::MapCycleBack | NavAction::ToggleLearn => {}
             NavAction::ToggleLayer(_) | NavAction::EnableLayer(_) | NavAction::DisableLayer(_) => {}
             NavAction::EmitKey(_) | NavAction::NoOp => {}
         }

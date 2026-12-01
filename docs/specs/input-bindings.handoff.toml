@@ -1,4 +1,4 @@
-# Handoff through batch 4. Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures, batch 3 = pointer bindings + drags, batch 4 = layers. Batch 5 = keyd port (see end). Batch 6 = typing-grade tap/hold + also (see end). Next: test 4-6 live with keyd stopped, then remove keyd.
+# Handoff through batch 7 (see the end for batch 7). Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures, batch 3 = pointer bindings + drags, batch 4 = layers. Batch 5 = keyd port (see end). Batch 6 = typing-grade tap/hold + also (see end). Next: test 4-6 live with keyd stopped, then remove keyd.
 batch = 8
 branch = "feat/input-bindings"
 
@@ -348,4 +348,59 @@ items = [
 items = [
   "learn mode can subscribe_events for binding_fired and call get_bindings per device to show what a key does; analog fires carry gesture 'Press@N'",
   "profile [[axis]] entries give the learn UI which keys are analog; AnalogBinding triggers are written like gestures, so the toml_edit write-back can reuse the gesture path with a different suffix",
+]
+
+# ---------------------------------------------------------------- batch 7
+[batch7.files]
+new = [
+  "src/config_writeback.rs   # toml_edit write-back: edit_text (pure), apply_to_file, apply_to_new_file, camel_case, file_stem; shared with the bar's future edit mode",
+  "src/learn.rs             # LearnState machine: Screen Browse/Choose/Param/Script/Name, LearnKey, Outcome/WriteRequest, ACTIONS catalog, filter_matches (nucleo), chain_value",
+  "src/learn_rows.rs        # pure: scope_chain over the raw merged TOML, collect_rows with Source{table,key,file}, device_table, trigger identity, standard slots",
+  "src/learn_scene.rs       # pure scene: backdrop, panel, device schematic (picture_rects) or seen-keys grid, lists and text fields",
+  "src/learn_runtime.rs     # RubixState glue: toggle_learn, learn_takes_key/learn_takes_button, rows from live config, learn_write",
+  "src/*_tests.rs           # beside each of the above",
+]
+changed = [
+  "src/input.rs            # NavAction +ToggleLearn; early intercept in process_input_event (buttons, motion/axis swallowed) and in the keyboard arm after remap_key; analog_sample feeds the engine no points while open; remap_key/tag_button_device pub(crate)",
+  "src/bar_runtime.rs      # OutputBar.learn_tween, update_learn, popup_drawn index 4 (topmost); OutputInputs.learn; step_all closes the overlay when the bar is disabled",
+  "src/bar_popup.rs        # PopupLayer.learn",
+  "src/config.rs, config_loader.rs # [learn] (LearnConfig, LearnColor, LearnOutput), load_raw_sources()",
+  "src/input_bindings.rs   # VirtualMods::name(bit)",
+  "src/state.rs            # reload_config swaps config.learn and refreshes the open overlay's rows",
+  "Cargo.toml              # toml_edit = 0.22 (already in the tree under toml 0.8)",
+  "config/default/input.toml # commented ToggleLearn suggestion and the [learn] defaults",
+]
+
+[batch7.config]
+learn = "[learn] output width height align_x align_y padding corner_radius border_width picture_fraction key_size key_gap key_radius row_padding max_rows font font_size title_scale backdrop_color backdrop_opacity panel_color border_color text_color muted_color key_color key_opacity highlight_color highlight_opacity; colors are surface|theme name|hex"
+bind = '"Super+Alt+L" = "ToggleLearn" (suggestion only, commented in config/default/input.toml)'
+
+[batch7.design]
+input = "learn_takes_key feeds the seat's xkb state with input_intercept (so modifiers and UTF-8 work) and never forwards; key identity is (logical device, remapped evdev code); presses taken are remembered in LearnState.held so their releases are taken too, any other release flows on normally"
+rows = "rows come from re-reading the merged config (config::load_raw_sources) rather than the resolved bindings, because the overlay needs the TOML key as written, its table and its file; scope order mirrors InputBindings (active layers with their device tables, default device tables, global; a passthrough layer ends the chain)"
+control_keys = "Escape/Enter/Up/Down/Backspace/Delete operate the overlay only from keyboard-kind devices; text typing likewise"
+write = "existing binding: its own file/table; new binding: the device's keybinds.device table file, else a name prompt and a new <name>.toml; Hold/typing rows are read-only"
+
+[batch7.known_gaps]
+items = [
+  "never driven against real hardware or a running compositor: state machine, rows, scene geometry and write-back are unit-tested; the input interception and the draw path are not (glue is thin, see learn_runtime.rs)",
+  "a keyboard's own Escape/Enter/Up/Down/Delete/Backspace cannot be inspected from that keyboard",
+  "needs [bar] enabled (drawn by the bar's popup layer); with the bar off ToggleLearn logs a warning and does nothing",
+  "no pointer interaction: motion, scroll and clicks only select buttons; no mouse picking of slots or keys on the picture",
+  "text fields have no caret movement, selection or IME; the caret is always at the end",
+  "no way to add a new Press@N/Release@N analog point (existing ones are editable); no live depth view",
+  "the Hold group lists chords that use the key as a virtual modifier but cannot assign one (modifier roles are not written)",
+  "a key released after the overlay closed reaches the client without its press (harmless orphan release)",
+  "rows only list triggers whose key token matches (evdev name or unmodified keysym); a chord on Shift+<keysym> for a different keysym of the same key is not shown",
+  "the unbound-slot target is the first applicable device table by selector rank; layer device tables are never chosen for new bindings",
+  "touch and tablet input is not intercepted",
+]
+
+[batch7.notes_for_r2_device_control_panel]
+items = [
+  "seam: LearnState.device is a DeviceCard (name, profile, seen keys) and Screen is an enum; a device-control panel is a new Screen variant (or a sibling struct) reached from Browse with another control key, drawn by a new function beside paint_screen in learn_scene.rs on the right-hand pane",
+  "the picture is paint_picture(); per-key controls (KeyColors, KeyRanges) draw on the same picture_rects() output, so add an optional per-key color/value overlay argument rather than a second layout",
+  "addons arrive over the device-control protocol; tie a descriptor to the card by DeviceCard.profile.name or usb id (LogicalDevice vendor:product); the scene and state stay pure, the runtime owns the socket client",
+  "write-back for addon settings is the addon's own `set persist=true`, not config_writeback; config_writeback is for Rubix's own files",
+  "bindings with a DeviceControl action would show in rows like any other value (describe_value prints the table), and ACTIONS in learn.rs needs the new NavAction variant (param_of fails to compile until it is listed)",
 ]

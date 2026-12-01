@@ -1765,6 +1765,8 @@ impl RubixState {
         self.config.decoration = new.decoration;
         self.config.indicators = new.indicators;
         self.config.stack_indicator = new.stack_indicator;
+        self.config.learn = new.learn;
+        self.learn_config_reloaded();
         // Only a change in what the cap reserves moves tiled windows; a color
         // or material edit just repaints.
         let bar_reservation_changed = new.bar.reservation_key() != self.config.bar.reservation_key();

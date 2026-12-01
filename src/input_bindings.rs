@@ -206,6 +206,11 @@ impl VirtualMods {
         self.by_key.get(&code).copied()
     }
 
+    /// The declared (lowercased) name of the modifier on bit `bit`.
+    pub fn name(&self, bit: u8) -> Option<&str> {
+        self.names.get(bit as usize).map(String::as_str)
+    }
+
     pub fn also_for_key(&self, code: u16) -> Option<u16> {
         self.also_by_key.get(&code).copied()
     }

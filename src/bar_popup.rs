@@ -559,6 +559,8 @@ pub(crate) struct PopupLayer {
     pub map_edits: Vec<crate::bar_map::MapEdit>,
     /// Modifiers held by the MapCycle chord that just fired, stashed by the keyboard filter.
     pub cycle_mods: Option<crate::bar_map::ModMask>,
+    /// The learn overlay, while it is open (learn_runtime.rs).
+    pub learn: Option<crate::learn::LearnState>,
 }
 
 /// Where a point falls relative to the open menu.

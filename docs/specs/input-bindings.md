@@ -88,7 +88,7 @@ Every key and button event goes through four stages, in order:
   Document this; don't fight it.
 - Remaps and gestures exist only inside a Rubix session, not on the TTY.
 
-### UI (later batch)
+### UI (batch 7, below)
 - Learn mode: press anything on any device and Rubix shows the device, the
   key on its profile picture, and what is bound to it.
 - Assign an action, chain or script, for tap / long tap / double tap / hold.
@@ -207,3 +207,78 @@ event stream and two queries. All lines are `{"type": ...}` objects.
   with `[theme]` off). `theme_changed` is already pushed to `subscribe`rs.
 - Events are queued on `RubixState::pending_ipc_events` and written once per
   loop cycle, in order.
+
+## Batch 7: learn and assign overlay (done 2026-11-30)
+
+### Opening and using it
+- Bind `ToggleLearn` (suggestion in `config/default/input.toml`, commented; e.g.
+  `"Super+Alt+L" = "ToggleLearn"`). It needs `[bar] enabled = true`: the overlay
+  is drawn by the bar's popup layer (a scene on `OutputBar::learn_tween`, above the
+  map), and refuses to open otherwise rather than taking every device and showing
+  nothing. It closes with Escape; the bound key itself is just another key to learn
+  once the overlay is up.
+- While it is open **every device belongs to it**: keyboard and button events never
+  reach gestures, bindings or clients, pointer motion and scrolling go nowhere, analog
+  samples fire nothing. A key pressed before it opened still has its release delivered
+  normally (nothing sticks). Ctrl+Alt+Fn VT switches still work.
+- Press any key or button on any device: the overlay shows that device's schematic
+  (its profile) with the physical key highlighted, and lists what the key does in
+  the current layer state, from the TOML as written. Rows are grouped Tap, Long tap,
+  Double tap, Hold (chords that use this key's virtual modifier), Analog
+  (`Press@N`/`Release@N`), Key (plain chords), Pointer (click/drag triggers for
+  buttons) and Typing (`[typing]` hold/long). Each row shows the action, its scope
+  (`layer <name>`, `layer <name>, device <sel>`, `device <sel>`, `global`) and the
+  source file; a trigger bound in several scopes lists the lower ones as shadowed.
+  A key that is remapped shows both names. Tap, long tap and double tap (buttons:
+  click and drag) are always listed, bound or not.
+- Overlay keys exist only on keyboard-kind devices (profile kind `Keyboard`, or an
+  unprofiled keyboard-only device); every key of a keypad or mouse is for learning.
+  Browse screen: Up/Down move the cursor over editable rows, Enter assigns the
+  highlighted slot, Delete or Backspace clears it, Escape closes. So a keyboard's
+  own Escape, Enter, arrows, Delete and Backspace cannot be inspected from that
+  keyboard (everything else can, and those keys on any other device can).
+- Assign screen: type to fuzzy-filter the list of every `NavAction`; Enter picks.
+  Actions that take text (`ToggleLayer`, `EnableLayer`, `DisableLayer`, `EmitKey`)
+  open a one-line field. "Spawn a script..." takes a command. "Fallback chain..."
+  collects several picks (each pick is added, "Done" writes the array; Escape drops
+  the chain). "Clear binding" removes the entry. Escape goes back one screen. In a
+  text field every keyboard key types (printable characters through the keymap's
+  UTF-8, Backspace edits, Enter confirms, Escape backs out); no cursor movement, no IME.
+
+### Write-back
+- `src/config_writeback.rs` (shared with the bar's future edit mode): `edit_text`
+  (pure, `toml_edit`), `apply_to_file`, `apply_to_new_file`, `camel_case`,
+  `file_stem`. Comments, ordering and quoting survive; a replaced value keeps its
+  trailing comment; missing tables are created with one header; a described binding
+  (`{ action = .., description = .. }`) keeps its description.
+- An existing binding is edited in the file and table it came from, found by reading
+  the merged config again with its key-path provenance (`config::load_raw_sources`,
+  rows in `src/learn_rows.rs`), so a layer or global binding is edited where it lives.
+- A new binding goes into the device's own table (`keybinds.device."<sel>"` that
+  matches the device, best selector first) in the file that holds that table. With no
+  such table the overlay asks for a file name (pre-filled with the device's USB
+  product name in camelCase) and creates `<config dir>/<name>.toml` with
+  `[keybinds.device."vvvv:pppp"]` and the entry (an existing file of that name is
+  edited, never replaced). A device-less event (nested winit backend) writes to the
+  global `[keybinds]` table.
+- Values are written as the existing vocabulary: `"ToggleMap"`, `{ Spawn = ".." }`,
+  `["StackNext", { Spawn = ".." }]`. Nothing else is touched; the config watcher
+  reloads the file as for any edit, and the overlay re-reads its rows at once.
+- Not editable from the overlay: Hold rows (their chord belongs to another key),
+  `[typing]` rows, remaps, `[modifiers]`.
+
+### Visuals: `[learn]`
+Every number and color is config, hot reloaded (see `config/default/input.toml`):
+`output` (`Pointer` | `All`), `width`, `height`, `align_x`, `align_y`, `padding`,
+`corner_radius`, `border_width`, `picture_fraction`, `key_size`, `key_gap`,
+`key_radius`, `row_padding`, `max_rows`, `font`, `font_size`, `title_scale`,
+`backdrop_color`, `backdrop_opacity`, `panel_color`, `border_color`, `text_color`,
+`muted_color`, `key_color`, `key_opacity`, `highlight_color`, `highlight_opacity`.
+Colors are `"surface"`, a theme name or hex. A device with no profile gets a grid of
+the keys seen so far; the schematic otherwise scales uniformly to fit its area.
+
+### Code map
+`learn.rs` (pure state machine, action catalog, filter, text field),
+`learn_rows.rs` (pure: scope chain, rows, provenance, trigger identity),
+`learn_scene.rs` (pure scene), `learn_runtime.rs` (input interception, rows from the
+live config, write-back glue), `config_writeback.rs`. Tests sit beside each.

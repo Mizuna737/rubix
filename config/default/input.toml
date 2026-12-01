@@ -387,3 +387,42 @@ mouse_follows_focus = false
 # regardless of whether the client actually exits -- the escape hatch for a
 # dead or unresponsive window that would otherwise sit on screen forever.
 "Super+Escape" = "RemoveWindow"
+
+# Learn overlay: press any key or button on any device to see its picture and what
+# it does (tap, long tap, double tap, hold, analog points) in the current layer
+# state, with the table and file each binding comes from. Enter assigns the
+# highlighted slot (an action from a filterable list, a fallback chain, or a script),
+# Delete clears it, Escape steps back or closes. Needs [bar] enabled: the bar's popup
+# layer draws it. While it is open every device belongs to it. See input-bindings.md.
+# "Super+Alt+L" = "ToggleLearn"
+
+# [learn] is the overlay's look, all of it hot reloaded; these are the defaults.
+# Colors are "surface", a theme name (foreground, accent, muted, glow) or a hex color.
+# [learn]
+# output = "Pointer"          # "Pointer": the output the pointer is on; "All"
+# width = 0.8                 # panel size, fractions of the output
+# height = 0.75
+# align_x = 0.5               # 0 left/top .. 1 right/bottom, when the panel is smaller
+# align_y = 0.5
+# padding = 20
+# corner_radius = 14
+# border_width = 1
+# picture_fraction = 0.45     # share of the panel width given to the device picture
+# key_size = 56               # largest a schematic key unit grows to, px
+# key_gap = 5
+# key_radius = 7
+# row_padding = 5
+# max_rows = 10
+# font = "monospace"          # unset: the bar's font and size
+# font_size = 13
+# title_scale = 1.3
+# backdrop_color = "#000000"
+# backdrop_opacity = 0.55
+# panel_color = "surface"
+# border_color = "muted"
+# text_color = "foreground"
+# muted_color = "muted"
+# key_color = "muted"
+# key_opacity = 0.25
+# highlight_color = "accent"  # the pressed key, the cursor row and text fields
+# highlight_opacity = 0.3     # tint of the cursor row
