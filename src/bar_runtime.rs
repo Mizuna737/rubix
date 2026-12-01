@@ -121,6 +121,8 @@ struct OutputBar {
     map_tween: SceneTween,
     /// The map's hover tooltip, drawn above the map.
     map_tip_tween: SceneTween,
+    /// The learn overlay, drawn above everything else.
+    learn_tween: SceneTween,
 }
 
 #[derive(Default)]
@@ -135,6 +137,7 @@ pub(crate) struct OutputInputs<'a> {
     pub size: (i32, i32),
     pub cfg: &'a BarOutputConfig,
     pub module_configs: &'a BarModuleConfigs,
+    pub learn: &'a crate::config::LearnConfig,
     pub palette: BarPalette,
     pub grid: Option<&'a Monitor>,
     pub text: &'a dyn TextMetrics,
@@ -215,6 +218,7 @@ impl BarRuntime {
             self.popup.hover = None;
             self.popup.menu = None;
             self.popup.map = None;
+            self.popup.learn = None;
             return false;
         }
         self.popup.surface = state.theme().map_or(FALLBACK_SURFACE, |t| {
@@ -264,6 +268,7 @@ impl BarRuntime {
                 size: (geo.size.w, geo.size.h),
                 cfg,
                 module_configs: &state.config.bar.module_configs,
+                learn: &state.config.learn,
                 palette: bar_palette(state.theme(), &cfg.style, state.config.theme.sdr_white_nits),
                 grid,
                 text: &metrics,
@@ -348,12 +353,14 @@ impl BarRuntime {
         update_edge_glow(bar, inp);
         update_popups(bar, &mut self.popup, inp, &ctx, &font);
         update_map(bar, &mut self.popup, inp, &font);
+        update_learn(bar, &self.popup, inp, &font);
 
         let mut live = bar.glow.step(inp.now);
         live |= bar.tooltip_tween.step(inp.now);
         live |= bar.menu_tween.step(inp.now);
         live |= bar.map_tween.step(inp.now);
         live |= bar.map_tip_tween.step(inp.now);
+        live |= bar.learn_tween.step(inp.now);
         for placed in &mut bar.modules {
             live |= placed.tween.step(inp.now);
         }
@@ -380,7 +387,7 @@ impl BarRuntime {
     /// The tooltip and menu draw lists for `output`, tooltip first so the menu sits above it.
     pub(crate) fn popup_drawn(&self, output: &str) -> impl Iterator<Item = (usize, &[Drawn])> {
         self.outputs.get(output).into_iter().flat_map(|bar| {
-            [(0, bar.tooltip_tween.drawn()), (1, bar.menu_tween.drawn()), (2, bar.map_tween.drawn()), (3, bar.map_tip_tween.drawn())]
+            [(0, bar.tooltip_tween.drawn()), (1, bar.menu_tween.drawn()), (2, bar.map_tween.drawn()), (3, bar.map_tip_tween.drawn()), (4, bar.learn_tween.drawn())]
                 .into_iter()
                 .filter(|(_, d)| !d.is_empty())
         })
@@ -649,6 +656,27 @@ fn update_popups(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs
     bar.tooltip_tween.apply(inp.now, &tooltip, inp.default_duration);
     bar.menu_tween.white_nits = inp.palette.white_nits;
     bar.menu_tween.apply(inp.now, &menu_scene_out, inp.default_duration);
+}
+
+/// Rebuilds the learn overlay's scene for this output while it is open; a closed overlay gets an
+/// empty scene, which fades it out.
+fn update_learn(bar: &mut OutputBar, popup: &PopupLayer, inp: &OutputInputs, font: &FontStyle) {
+    let mut scene = BarScene::default();
+    if let Some(learn) = popup.learn.as_ref().filter(|l| inp.learn.output == crate::config::LearnOutput::All || l.output == inp.name) {
+        let font = FontStyle { family: inp.learn.font.clone().or_else(|| font.family.clone()), size: inp.learn.font_size.unwrap_or(font.size) };
+        let colors = crate::learn_scene::resolve_colors(inp.learn, popup.surface, &inp.palette);
+        let measure = |t: &str, f: &FontStyle| inp.text.measure(t, f);
+        scene = crate::learn_scene::learn_scene(&crate::learn_scene::SceneInputs {
+            state: learn,
+            cfg: inp.learn,
+            colors: &colors,
+            font,
+            out: (inp.size.0 as f32, inp.size.1 as f32),
+            measure: &measure,
+        });
+    }
+    bar.learn_tween.white_nits = inp.palette.white_nits;
+    bar.learn_tween.apply(inp.now, &scene, inp.default_duration);
 }
 
 /// Rebuilds the map view's scene for this output: open, growing out of the minimap, or folding

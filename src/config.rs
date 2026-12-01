@@ -228,6 +228,8 @@ pub struct Config {
     pub stack_indicator: StackIndicatorConfig,
     /// The animation played when a stacked group's visible window changes.
     pub stack_animation: StackAnimationConfig,
+    /// The learn/assign overlay (`ToggleLearn`): layout, colors and fonts.
+    pub learn: LearnConfig,
 }
 
 /// How the visible window of a stacked group changes.
@@ -311,6 +313,183 @@ pub struct StackIndicatorConfig {
     pub inactive_color: BarPaletteColor,
     pub active_opacity: f32,
     pub inactive_opacity: f32,
+}
+
+/// A learn-overlay color: the popup surface, or a theme palette name or hex color.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LearnColor {
+    Surface,
+    Palette(BarPaletteColor),
+}
+
+impl LearnColor {
+    fn parse(text: &str) -> Option<Self> {
+        if text == "surface" {
+            return Some(Self::Surface);
+        }
+        BarPaletteColor::parse(text).map(Self::Palette)
+    }
+}
+
+/// Which outputs draw the learn overlay.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LearnOutput {
+    /// The output the pointer is on.
+    #[default]
+    Pointer,
+    All,
+}
+
+/// Resolved `[learn]`. Every length is logical px unless it says fraction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LearnConfig {
+    pub output: LearnOutput,
+    /// Panel size as fractions of the output.
+    pub width: f32,
+    pub height: f32,
+    /// Where the panel sits when smaller than the output: 0 is left/top, 1 is right/bottom.
+    pub align_x: f32,
+    pub align_y: f32,
+    pub padding: f32,
+    pub corner_radius: f32,
+    pub border_width: f32,
+    /// Share of the panel's inner width given to the device picture.
+    pub picture_fraction: f32,
+    /// Most one schematic key unit may grow to.
+    pub key_size: f32,
+    pub key_gap: f32,
+    pub key_radius: f32,
+    pub row_padding: f32,
+    /// Most list rows shown at once.
+    pub max_rows: usize,
+    /// `None` takes the bar's font.
+    pub font: Option<String>,
+    pub font_size: Option<f32>,
+    /// Title text size relative to the body.
+    pub title_scale: f32,
+    pub backdrop_color: LearnColor,
+    pub backdrop_opacity: f32,
+    pub panel_color: LearnColor,
+    pub border_color: LearnColor,
+    pub text_color: LearnColor,
+    pub muted_color: LearnColor,
+    pub key_color: LearnColor,
+    pub key_opacity: f32,
+    pub highlight_color: LearnColor,
+    pub highlight_opacity: f32,
+}
+
+impl Default for LearnConfig {
+    fn default() -> Self {
+        resolve_learn(RawLearn::default())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawLearn {
+    output: LearnOutput,
+    width: f32,
+    height: f32,
+    align_x: f32,
+    align_y: f32,
+    padding: f32,
+    corner_radius: f32,
+    border_width: f32,
+    picture_fraction: f32,
+    key_size: f32,
+    key_gap: f32,
+    key_radius: f32,
+    row_padding: f32,
+    max_rows: usize,
+    font: Option<String>,
+    font_size: Option<f32>,
+    title_scale: f32,
+    backdrop_color: String,
+    backdrop_opacity: f32,
+    panel_color: String,
+    border_color: String,
+    text_color: String,
+    muted_color: String,
+    key_color: String,
+    key_opacity: f32,
+    highlight_color: String,
+    highlight_opacity: f32,
+}
+
+impl Default for RawLearn {
+    fn default() -> Self {
+        RawLearn {
+            output: LearnOutput::default(),
+            width: 0.8,
+            height: 0.75,
+            align_x: 0.5,
+            align_y: 0.5,
+            padding: 20.0,
+            corner_radius: 14.0,
+            border_width: 1.0,
+            picture_fraction: 0.45,
+            key_size: 56.0,
+            key_gap: 5.0,
+            key_radius: 7.0,
+            row_padding: 5.0,
+            max_rows: 10,
+            font: None,
+            font_size: None,
+            title_scale: 1.3,
+            backdrop_color: "#000000".to_string(),
+            backdrop_opacity: 0.55,
+            panel_color: "surface".to_string(),
+            border_color: "muted".to_string(),
+            text_color: "foreground".to_string(),
+            muted_color: "muted".to_string(),
+            key_color: "muted".to_string(),
+            key_opacity: 0.25,
+            highlight_color: "accent".to_string(),
+            highlight_opacity: 0.3,
+        }
+    }
+}
+
+fn resolve_learn(raw: RawLearn) -> LearnConfig {
+    let color = |field: &str, text: &str, fallback: LearnColor| {
+        LearnColor::parse(text).unwrap_or_else(|| {
+            note_config_problem(format!("learn.{field} {text:?} is not \"surface\", a theme color name or a hex color; using the default"));
+            fallback
+        })
+    };
+    let fraction = |v: f32, lo: f32, default: f32| if v.is_finite() { v.clamp(lo, 1.0) } else { default };
+    let length = |v: f32, default: f32| if v.is_finite() { v.max(0.0) } else { default };
+    use BarPaletteColor::*;
+    LearnConfig {
+        output: raw.output,
+        width: fraction(raw.width, 0.2, 0.8),
+        height: fraction(raw.height, 0.2, 0.75),
+        align_x: fraction(raw.align_x, 0.0, 0.5),
+        align_y: fraction(raw.align_y, 0.0, 0.5),
+        padding: length(raw.padding, 20.0),
+        corner_radius: length(raw.corner_radius, 14.0),
+        border_width: length(raw.border_width, 1.0),
+        picture_fraction: fraction(raw.picture_fraction, 0.1, 0.45).min(0.8),
+        key_size: length(raw.key_size, 56.0).max(8.0),
+        key_gap: length(raw.key_gap, 5.0),
+        key_radius: length(raw.key_radius, 7.0),
+        row_padding: length(raw.row_padding, 5.0),
+        max_rows: raw.max_rows.max(3),
+        font: raw.font.filter(|f| !f.is_empty()),
+        font_size: raw.font_size.filter(|s| s.is_finite() && *s > 0.0),
+        title_scale: length(raw.title_scale, 1.3).max(0.5),
+        backdrop_color: color("backdrop_color", &raw.backdrop_color, LearnColor::Palette(Fixed(Color32F::new(0.0, 0.0, 0.0, 1.0)))),
+        backdrop_opacity: fraction(raw.backdrop_opacity, 0.0, 0.55),
+        panel_color: color("panel_color", &raw.panel_color, LearnColor::Surface),
+        border_color: color("border_color", &raw.border_color, LearnColor::Palette(Muted)),
+        text_color: color("text_color", &raw.text_color, LearnColor::Palette(Foreground)),
+        muted_color: color("muted_color", &raw.muted_color, LearnColor::Palette(Muted)),
+        key_color: color("key_color", &raw.key_color, LearnColor::Palette(Muted)),
+        key_opacity: fraction(raw.key_opacity, 0.0, 0.25),
+        highlight_color: color("highlight_color", &raw.highlight_color, LearnColor::Palette(Accent)),
+        highlight_opacity: fraction(raw.highlight_opacity, 0.0, 0.3),
+    }
 }
 
 /// Resolved `[indicators]`.
@@ -1311,6 +1490,8 @@ struct RawConfig {
     indicators: RawIndicators,
     #[serde(default)]
     stack_indicator: RawStackIndicator,
+    #[serde(default)]
+    learn: RawLearn,
 }
 
 #[derive(Deserialize)]
@@ -2176,6 +2357,7 @@ impl Config {
                 color: resolve_indicator_color(&raw.indicators.color),
             },
             stack_indicator: resolve_stack_indicator(raw.stack_indicator),
+            learn: resolve_learn(raw.learn),
         }
     }
 
@@ -2224,6 +2406,23 @@ impl Config {
         }
         placement
     }
+}
+
+/// The user's config directory merged into one table, with the file behind each
+/// key path, for the learn overlay: it explains and edits bindings by the TOML
+/// they were written in, which the resolved `Config` no longer carries. `None`
+/// when there is no config directory or it does not merge.
+pub(crate) fn load_raw_sources() -> Option<(PathBuf, toml::Table, std::collections::HashMap<String, PathBuf>)> {
+    let dir = config_dir()?;
+    let files = config_loader::discover_config_files(&dir);
+    let (table, prov) = config_loader::merge_all(&dir, &files).ok()?;
+    Some((dir, table, prov))
+}
+
+#[cfg(test)]
+pub(crate) fn config_loader_files_for_tests(dir: &std::path::Path) -> Option<(toml::Table, std::collections::HashMap<String, PathBuf>)> {
+    let files = config_loader::discover_config_files(dir);
+    config_loader::merge_all(dir, &files).ok()
 }
 
 /// `$XDG_CONFIG_HOME/rubix`, falling back to `~/.config/rubix`. The root

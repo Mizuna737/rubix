@@ -647,6 +647,36 @@ const STACK_INDICATOR_SCHEMA: &[(&str, Schema)] = &[
     ("inactive_opacity", Schema::Leaf),
 ];
 
+const LEARN_SCHEMA: &[(&str, Schema)] = &[
+    ("output", Schema::Leaf),
+    ("width", Schema::Leaf),
+    ("height", Schema::Leaf),
+    ("align_x", Schema::Leaf),
+    ("align_y", Schema::Leaf),
+    ("padding", Schema::Leaf),
+    ("corner_radius", Schema::Leaf),
+    ("border_width", Schema::Leaf),
+    ("picture_fraction", Schema::Leaf),
+    ("key_size", Schema::Leaf),
+    ("key_gap", Schema::Leaf),
+    ("key_radius", Schema::Leaf),
+    ("row_padding", Schema::Leaf),
+    ("max_rows", Schema::Leaf),
+    ("font", Schema::Leaf),
+    ("font_size", Schema::Leaf),
+    ("title_scale", Schema::Leaf),
+    ("backdrop_color", Schema::Leaf),
+    ("backdrop_opacity", Schema::Leaf),
+    ("panel_color", Schema::Leaf),
+    ("border_color", Schema::Leaf),
+    ("text_color", Schema::Leaf),
+    ("muted_color", Schema::Leaf),
+    ("key_color", Schema::Leaf),
+    ("key_opacity", Schema::Leaf),
+    ("highlight_color", Schema::Leaf),
+    ("highlight_opacity", Schema::Leaf),
+];
+
 const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("layout", Schema::Table(LAYOUT_SCHEMA)),
     ("animation", Schema::Table(ANIMATION_SCHEMA)),
@@ -670,6 +700,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("bar", Schema::Table(BAR_SCHEMA)),
     ("indicators", Schema::Table(INDICATORS_SCHEMA)),
     ("stack_indicator", Schema::Table(STACK_INDICATOR_SCHEMA)),
+    ("learn", Schema::Table(LEARN_SCHEMA)),
 ];
 
 /// Report every key in `table` that `RawConfig` does not recognise, naming

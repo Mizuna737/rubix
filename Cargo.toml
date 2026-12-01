@@ -65,6 +65,9 @@ smithay = { version = "0.7", default-features = false, features = [
 # back to the connector id (e.g. "DP-1"), which is fine for first-light.
 smithay-drm-extras = { version = "0.1", default-features = false }
 toml = "0.8"
+# Comment-preserving config edits for the learn overlay (src/config_writeback.rs). Already
+# in the tree under `toml` 0.8; named directly to get its document editor.
+toml_edit = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xcursor = "0.3"

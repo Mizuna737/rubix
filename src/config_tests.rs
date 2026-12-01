@@ -2572,6 +2572,20 @@ fn stacked_style_overrides_only_what_it_names() {
         assert_eq!(InputBindings::mod_views(&mods, 0, &[]).len(), 1);
     }
 
+    #[test]
+    fn learn_table_overrides_defaults_and_bad_values_fall_back() {
+        let _ = take_config_diagnostics();
+        let text = "[layout]\nvisible_columns = 3\n[keybinds]\n[learn]\nwidth = 0.5\nmax_rows = 1\nhighlight_color = \"#ff0000\"\npanel_color = \"bogus\"\noutput = \"All\"\n";
+        let cfg = Config::resolve(toml::from_str::<RawConfig>(text).expect("parses"));
+        assert_eq!(cfg.learn.width, 0.5);
+        assert_eq!(cfg.learn.max_rows, 3, "a list needs a few rows");
+        assert_eq!(cfg.learn.output, LearnOutput::All);
+        assert!(matches!(cfg.learn.highlight_color, LearnColor::Palette(BarPaletteColor::Fixed(_))));
+        assert_eq!(cfg.learn.panel_color, LearnColor::Surface);
+        assert!(take_config_diagnostics().iter().any(|m| m.contains("learn.panel_color")));
+        assert_eq!(Config::resolve(default_raw_config()).learn, LearnConfig::default());
+    }
+
     /// Set RUBIX_TEST_CONFIG_DIR to a real config directory to check that it
     /// loads without a single problem; skipped otherwise.
     #[test]
