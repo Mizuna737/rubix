@@ -698,6 +698,8 @@ pub struct RubixState {
     /// Recognized gestures waiting to run: filled inside the keyboard filter,
     /// which cannot dispatch, and drained right after it.
     pub(crate) pending_gesture_fires: Vec<Vec<crate::input::NavAction>>,
+    /// Depth tiers captured when each analog key last went down (see depth_gesture.rs).
+    pub(crate) depth_tiers: HashMap<crate::gesture::KeyId, crate::depth_gesture::DepthTiers>,
     /// Typing-grade tap/hold (home-row mods and friends); see typing.rs.
     pub(crate) typing: crate::typing::TypingEngine,
     /// Decisions of the typing engine (and `also` modifier presses) waiting to
@@ -905,6 +907,7 @@ impl RubixState {
             gesture_epoch: Instant::now(),
             gesture_timer: None,
             pending_gesture_fires: Vec::new(),
+            depth_tiers: HashMap::new(),
             typing: Default::default(),
             typing_actions: Vec::new(),
             typing_held: Default::default(),

@@ -20,6 +20,8 @@ pub(crate) struct LearnColors {
     pub highlight: Rgba,
     /// The Remap, Modifier and Typing labels.
     pub role: Rgba,
+    pub meter: Rgba,
+    pub meter_peak: Rgba,
     /// `highlight` at its row-tint opacity.
     pub tint: Rgba,
 }
@@ -40,6 +42,8 @@ pub(crate) fn resolve_colors(cfg: &LearnConfig, surface: Rgba, palette: &BarPale
         key: faded(pick(cfg.key_color), cfg.key_opacity),
         highlight,
         role: pick(cfg.role_color),
+        meter: pick(cfg.meter_color),
+        meter_peak: pick(cfg.meter_peak_color),
         tint: faded(highlight, cfg.highlight_opacity),
     }
 }
@@ -64,6 +68,9 @@ const KEY_HINT: u64 = 12;
 const KEY_NOTICE: u64 = 13;
 const KEY_CAPTION: u64 = 14;
 const KEY_CURSOR_ROW: u64 = 15;
+const KEY_METER: u64 = 16;
+const KEY_METER_PEAK: u64 = 17;
+const KEY_METER_TEXT: u64 = 18;
 const KEY_PICTURE_SHAPE: u64 = 1_000;
 const KEY_PICTURE_LABEL: u64 = 100_000;
 const KEY_LINE: u64 = 200_000;
@@ -207,6 +214,15 @@ fn paint_picture(p: &mut Painter, area: LocalRect) {
                     let color = if chosen { colors.panel } else { colors.text };
                     p.text(KEY_PICTURE_LABEL + i as u64, rect.x + (rect.w - lw) / 2.0, rect.y + (rect.h - lh) / 2.0, &label, color, &font);
                 }
+                if chosen && sel.axis {
+                    paint_meter(p, rect, &state.meter);
+                }
+            }
+            if sel.axis {
+                let line_h = (p.inp.measure)("Ag", &font).1;
+                let peak = state.meter.shown_peak().map_or_else(|| "-".to_owned(), |v| v.to_string());
+                let text = format!("Depth {}   Last peak {peak}", state.meter.current);
+                p.text(KEY_METER_TEXT, area.x, area.y + area.h - line_h, &fit(&text, area.w, &font, p.inp.measure), colors.meter, &font);
             }
         }
         _ => {
@@ -235,6 +251,20 @@ fn paint_picture(p: &mut Painter, area: LocalRect) {
                 p.text(KEY_PICTURE_LABEL + i as u64, rect.x + (rect.w - lw) / 2.0, rect.y + (rect.h - lh) / 2.0, &name, color, &font);
             }
         }
+    }
+}
+
+/// The live depth bar along the bottom of the pressed key's cap, with a mark at the last peak.
+fn paint_meter(p: &mut Painter, rect: LocalRect, meter: &crate::learn::Meter) {
+    let (cfg, colors) = (p.inp.cfg, p.inp.colors);
+    let thickness = cfg.meter_thickness.min(rect.h);
+    let y = rect.y + rect.h - thickness;
+    if meter.current > 0 {
+        p.shape(KEY_METER, LocalRect::new(rect.x, y, (rect.w * f32::from(meter.current) / 100.0).max(1.0), thickness), 0.0, colors.meter);
+    }
+    if let Some(peak) = meter.shown_peak() {
+        let x = rect.x + (rect.w * f32::from(peak) / 100.0 - 1.0).clamp(0.0, (rect.w - 2.0).max(0.0));
+        p.shape(KEY_METER_PEAK, LocalRect::new(x, y - thickness / 2.0, 2.0_f32.min(rect.w), thickness * 1.5), 0.0, colors.meter_peak);
     }
 }
 

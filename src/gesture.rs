@@ -13,7 +13,7 @@
 //! point first expires elapsed deadlines, so a late timer never reorders
 //! anything. Long tap needs no timer: it is decided at release.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub type Ms = u64;
 
@@ -45,6 +45,8 @@ pub struct KeyCfg {
     pub double_tap: Option<u32>,
     pub long_tap_ms: Ms,
     pub double_tap_ms: Ms,
+    /// The key has an analog axis: its presses carry a peak depth.
+    pub axis: bool,
 }
 
 /// A recognized gesture; `binding` is the id the key's [`KeyCfg`] carried.
@@ -53,6 +55,9 @@ pub struct Fire {
     pub key: KeyId,
     pub gesture: Gesture,
     pub binding: u32,
+    /// Deepest analog depth of the press(es) that made the gesture (the
+    /// shallower of the two taps for a double tap); None for a key without an axis.
+    pub peak: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +75,7 @@ struct Pending {
     key: KeyId,
     cfg: KeyCfg,
     deadline: Ms,
+    peak: u8,
 }
 
 #[derive(Debug)]
@@ -78,6 +84,8 @@ struct Held {
     down_at: Ms,
     cfg: KeyCfg,
     phase: Phase,
+    /// Deepest analog depth since this press began (see `note_depth`).
+    peak: u8,
     /// A tap of this same key still inside its double-tap window when this
     /// press began. Resolved to a double tap, or flushed as a plain tap.
     first_tap: Option<Pending>,
@@ -88,6 +96,9 @@ struct Held {
 #[derive(Default)]
 pub struct GestureEngine {
     held: Vec<Held>,
+    /// Latest analog depth per key. A press starts its peak from here, so a
+    /// sample that arrived just before the key event still counts.
+    depth: HashMap<KeyId, u8>,
     pending: Vec<Pending>,
     /// Keys whose press the engine consumed, so their release is consumed too
     /// whatever the config says by then. Survives `reset`.
@@ -99,11 +110,20 @@ pub struct GestureEngine {
 
 fn fire_tap(p: &Pending, out: &mut Vec<Fire>) {
     if let Some(binding) = p.cfg.tap {
-        out.push(Fire { key: p.key, gesture: Gesture::Tap, binding });
+        out.push(Fire { key: p.key, gesture: Gesture::Tap, binding, peak: p.cfg.axis.then_some(p.peak) });
     }
 }
 
 impl GestureEngine {
+    /// One analog depth sample (0..=100) for a key. Raises the peak of the
+    /// key's press in flight; samples after its release change nothing.
+    pub fn note_depth(&mut self, key: KeyId, depth: u8) {
+        self.depth.insert(key, depth);
+        for h in self.held.iter_mut().filter(|h| h.key == key) {
+            h.peak = h.peak.max(depth);
+        }
+    }
+
     /// Nothing tracked at all: lets the caller skip the engine on plain typing.
     pub fn is_idle(&self) -> bool {
         self.held.is_empty() && self.pending.is_empty() && self.consumed.is_empty()
@@ -190,7 +210,8 @@ impl GestureEngine {
         }
         let first_tap = self.pending.iter().position(|p| p.key == key).map(|i| self.pending.remove(i));
         let cfg = first_tap.map_or(cfg, |p| p.cfg);
-        self.held.push(Held { key, down_at: now, cfg, phase: Phase::Pending, first_tap, also_down: false });
+        let peak = self.depth.get(&key).copied().unwrap_or(0);
+        self.held.push(Held { key, down_at: now, cfg, phase: Phase::Pending, peak, first_tap, also_down: false });
     }
 
     /// Input other than `except`'s own press arrived (another key, a click, a
@@ -233,12 +254,13 @@ impl GestureEngine {
         }
         let cfg = held.cfg;
         let long = now.saturating_sub(held.down_at) >= cfg.long_tap_ms;
+        let peak = cfg.axis.then_some(held.peak);
         if long {
             if let Some(first) = &held.first_tap {
                 fire_tap(first, out);
             }
             if let Some(binding) = cfg.long_tap {
-                out.push(Fire { key, gesture: Gesture::LongTap, binding });
+                out.push(Fire { key, gesture: Gesture::LongTap, binding, peak });
                 return consumed;
             }
         }
@@ -246,15 +268,16 @@ impl GestureEngine {
         match held.first_tap.filter(|_| !long) {
             Some(first) => {
                 if let Some(binding) = first.cfg.double_tap {
-                    out.push(Fire { key, gesture: Gesture::DoubleTap, binding });
+                    let peak = peak.map(|p| p.min(first.peak));
+                    out.push(Fire { key, gesture: Gesture::DoubleTap, binding, peak });
                 }
             }
             None if cfg.double_tap.is_some() => {
-                self.pending.push(Pending { key, cfg, deadline: now + cfg.double_tap_ms });
+                self.pending.push(Pending { key, cfg, deadline: now + cfg.double_tap_ms, peak: held.peak });
             }
             None => {
                 if let Some(binding) = cfg.tap {
-                    out.push(Fire { key, gesture: Gesture::Tap, binding });
+                    out.push(Fire { key, gesture: Gesture::Tap, binding, peak });
                 }
             }
         }
@@ -282,6 +305,7 @@ impl GestureEngine {
         }
         self.pending.retain(|p| p.key.device != device);
         self.consumed.retain(|k| k.device != device);
+        self.depth.retain(|k, _| k.device != device);
     }
 }
 

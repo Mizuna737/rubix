@@ -649,6 +649,9 @@ const STACK_INDICATOR_SCHEMA: &[(&str, Schema)] = &[
 
 const LEARN_SCHEMA: &[(&str, Schema)] = &[
     ("role_color", Schema::Leaf),
+    ("meter_color", Schema::Leaf),
+    ("meter_peak_color", Schema::Leaf),
+    ("meter_thickness", Schema::Leaf),
     ("remap_label", Schema::Leaf),
     ("modifier_label", Schema::Leaf),
     ("typing_label", Schema::Leaf),

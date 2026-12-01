@@ -39,6 +39,7 @@ mod key_fates;
 mod remap;
 mod analog;
 mod analog_devices;
+mod depth_gesture;
 mod gesture;
 mod typing;
 mod input_bindings;

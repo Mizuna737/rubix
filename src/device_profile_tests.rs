@@ -39,3 +39,13 @@ fn unknown_keys_and_unmatchable_profiles_are_reported() {
     assert_eq!(problems.len(), 1);
     assert!(DeviceProfile::parse("name = \"n\"\n", false, &mut problems, "t").is_none());
 }
+
+#[test]
+fn the_tartarus_profile_maps_twenty_analog_axes() {
+    let (profiles, _) = DeviceProfiles::load(None);
+    let p = profiles.axes_for(0x1532, 0x0244, "Razer Tartarus Pro (analog)").unwrap();
+    assert_eq!(p.axes.len(), 20);
+    assert_eq!(p.axes.iter().map(|a| a.abs_code).collect::<Vec<_>>(), (27..=46).collect::<Vec<u16>>());
+    assert_eq!(p.axes.last().unwrap().key, "space");
+    assert!(p.axes.iter().all(|a| p.keys.iter().any(|k| k.code == a.key_code)), "every axis key is on the schematic");
+}

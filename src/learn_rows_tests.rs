@@ -190,7 +190,7 @@ const KEY_1: u16 = 2;
 const KEY_A: u16 = 30;
 
 fn sel<'a>(physical: u16, code: u16, name: &'a str) -> KeySel<'a> {
-    KeySel { physical, code, key_name: name, sym_name: None, button: false }
+    KeySel { physical, code, key_name: name, sym_name: None, button: false, axis: false }
 }
 
 #[test]
@@ -280,4 +280,19 @@ fn real_config_rows_read_back_with_their_files() {
     show("tartarus", "1532:0244", "leftshift", &[]);
     show("tartarus, game layer", "1532:0244", "leftshift", &game(true));
     show("keyboard, game layer", "3554:fa09", "a", &game(true));
+}
+
+#[test]
+fn depth_suffixes_group_with_their_plain_gesture_and_axis_keys_offer_a_new_slot() {
+    assert_eq!(parse_trigger("1:Tap@40").unwrap().suffix.as_deref(), Some("Tap@40"));
+    assert!(parse_trigger("1:Tap@0").unwrap().suffix.is_none());
+    assert_eq!(depth_slot("LongTap@60", "1"), Some(("1:LongTap@60".to_owned(), Group::LongTap)));
+    assert_eq!(depth_slot("Press@30", "1"), Some(("1:Press@30".to_owned(), Group::Analog)));
+    assert!(depth_slot("Tap", "1").is_none() && depth_slot("Hold@5", "1").is_none() && depth_slot("Tap@101", "1").is_none());
+    let mut with_axis = sel(KEY_1, KEY_1, "1");
+    with_axis.axis = true;
+    let rows = build_rows(&raw(), &prov(), &[], &tartarus, &with_axis);
+    assert!(rows.iter().any(|r| r.group == Group::Analog && r.trigger.is_empty()));
+    let rows = build_rows(&raw(), &prov(), &[], &tartarus, &sel(KEY_1, KEY_1, "1"));
+    assert!(!rows.iter().any(|r| r.trigger.is_empty()));
 }

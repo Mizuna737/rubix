@@ -19,7 +19,7 @@ fn row(trigger: &str, group: Group, bound: bool, editable: bool) -> Row {
 fn state(rows: Vec<Row>) -> LearnState {
     let mut s = LearnState::new("DP-1".into());
     s.select(
-        Selected { device: Some(1), physical: 2, code: 2, key_name: "1".into(), sym_name: Some("1".into()), button: false },
+        Selected { device: Some(1), physical: 2, code: 2, key_name: "1".into(), sym_name: Some("1".into()), button: false, axis: false },
         DeviceCard { name: "Pad".into(), profile: None, seen: vec![2] },
         rows,
     );
@@ -266,4 +266,56 @@ fn a_role_takes_a_name_then_an_optional_also() {
     let Outcome::Write(request) = s.key(LearnKey::Enter) else { panic!("expected a write") };
     let WriteRequest::SetEntry { value, .. } = *request else { panic!("expected an entry") };
     assert_eq!((value["name"].as_str(), value["also"].as_str()), (Some("M5"), Some("Super")));
+}
+
+#[test]
+fn the_meter_tracks_depth_and_remembers_the_last_peak() {
+    let mut m = Meter::default();
+    assert_eq!(m.shown_peak(), None);
+    for d in [20, 70, 40] {
+        m.sample(d);
+    }
+    assert_eq!((m.current, m.shown_peak()), (40, Some(70)));
+    m.sample(0);
+    assert_eq!((m.current, m.shown_peak()), (0, Some(70)));
+    m.sample(30);
+    assert_eq!(m.shown_peak(), Some(30), "a new press starts a new peak");
+    m.sample(0);
+    assert_eq!(m.last_peak, Some(30));
+}
+
+#[test]
+fn depth_samples_only_move_the_selected_analog_key() {
+    let mut s = LearnState::new(String::new());
+    s.select(Selected { device: Some(1), physical: 2, code: 2, key_name: "1".into(), sym_name: None, button: false, axis: true }, DeviceCard { name: "t".into(), profile: None, seen: vec![] }, vec![]);
+    assert!(!s.note_depth(Some(1), 3, 50));
+    assert!(s.note_depth(Some(1), 2, 50));
+    assert_eq!(s.meter.current, 50);
+    s.selected.as_mut().unwrap().axis = false;
+    assert!(!s.note_depth(Some(1), 2, 60));
+}
+
+#[test]
+fn the_depth_slot_row_asks_for_gesture_and_depth_then_assigns() {
+    let mut s = LearnState::new(String::new());
+    let row = Row { group: Group::Analog, trigger: String::new(), chord: "1".into(), scope: String::new(), summary: String::new(), source: None, editable: true, shadowed: false, current: None };
+    s.select(Selected { device: Some(1), physical: 2, code: 2, key_name: "1".into(), sym_name: None, button: false, axis: true }, DeviceCard { name: "t".into(), profile: None, seen: vec![] }, vec![row]);
+    s.key(LearnKey::Enter);
+    assert!(matches!(s.screen, Screen::Entry { step: EntryStep::DepthSlot, .. }));
+    for c in "Tap@500".chars() {
+        s.key(LearnKey::Char(c));
+    }
+    s.key(LearnKey::Enter);
+    assert!(matches!(s.screen, Screen::Entry { step: EntryStep::DepthSlot, .. }) && s.notice.is_some());
+    for _ in 0..3 {
+        s.key(LearnKey::Backspace);
+    }
+    for c in "40".chars() {
+        s.key(LearnKey::Char(c));
+    }
+    s.key(LearnKey::Enter);
+    match &s.screen {
+        Screen::Choose { row, .. } => assert_eq!((row.trigger.as_str(), row.group), ("1:Tap@40", Group::Tap)),
+        other => panic!("{other:?}"),
+    }
 }

@@ -4,7 +4,7 @@ const A: KeyId = KeyId { device: 1, code: 100 };
 const B: KeyId = KeyId { device: 1, code: 101 };
 
 fn cfg() -> KeyCfg {
-    KeyCfg { modifier: None, also: None, tap: None, long_tap: None, double_tap: None, long_tap_ms: 250, double_tap_ms: 200 }
+    KeyCfg { modifier: None, also: None, tap: None, long_tap: None, double_tap: None, long_tap_ms: 250, double_tap_ms: 200, axis: false }
 }
 
 fn down(e: &mut GestureEngine, now: Ms, key: KeyId, c: KeyCfg) -> Vec<Fire> {
@@ -21,7 +21,7 @@ fn up(e: &mut GestureEngine, now: Ms, key: KeyId) -> Vec<Fire> {
 }
 
 fn fire(key: KeyId, gesture: Gesture, binding: u32) -> Fire {
-    Fire { key, gesture, binding }
+    Fire { key, gesture, binding, peak: None }
 }
 
 fn tick(e: &mut GestureEngine, now: Ms) -> Vec<Fire> {
@@ -276,4 +276,82 @@ fn reset_and_device_removal_owe_the_also_release() {
     e.assert_also(None);
     e.forget_device(1);
     assert_eq!(e.take_also_releases(), vec![125]);
+}
+
+fn analog() -> KeyCfg {
+    KeyCfg { axis: true, ..cfg() }
+}
+
+fn peak_of(fires: &[Fire]) -> Option<u8> {
+    fires.first().and_then(|f| f.peak)
+}
+
+#[test]
+fn tap_carries_the_deepest_sample_before_release() {
+    let mut e = GestureEngine::default();
+    e.note_depth(A, 30);
+    down(&mut e, 0, A, KeyCfg { tap: Some(1), ..analog() });
+    e.note_depth(A, 80);
+    e.note_depth(A, 55);
+    let fires = up(&mut e, 40, A);
+    e.note_depth(A, 100);
+    assert_eq!(peak_of(&fires), Some(80));
+}
+
+#[test]
+fn sample_before_the_press_counts_and_stale_peaks_do_not() {
+    let mut e = GestureEngine::default();
+    e.note_depth(A, 90);
+    down(&mut e, 0, A, KeyCfg { tap: Some(1), ..analog() });
+    assert_eq!(peak_of(&up(&mut e, 10, A)), Some(90));
+    e.note_depth(A, 0);
+    e.note_depth(A, 20);
+    down(&mut e, 100, A, KeyCfg { tap: Some(1), ..analog() });
+    assert_eq!(peak_of(&up(&mut e, 110, A)), Some(20));
+}
+
+#[test]
+fn keys_without_an_axis_have_no_peak() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { tap: Some(1), ..cfg() });
+    e.note_depth(A, 99);
+    assert_eq!(peak_of(&up(&mut e, 10, A)), None);
+}
+
+#[test]
+fn double_tap_peak_is_the_shallower_tap() {
+    let c = KeyCfg { tap: Some(1), double_tap: Some(3), ..analog() };
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, c);
+    e.note_depth(A, 90);
+    assert!(up(&mut e, 20, A).is_empty());
+    e.note_depth(A, 0);
+    down(&mut e, 100, A, c);
+    e.note_depth(A, 50);
+    let fires = up(&mut e, 120, A);
+    assert_eq!(fires.len(), 1);
+    assert_eq!(fires[0].gesture, Gesture::DoubleTap);
+    assert_eq!(fires[0].peak, Some(50));
+}
+
+#[test]
+fn delayed_single_tap_keeps_its_own_peak() {
+    let c = KeyCfg { tap: Some(1), double_tap: Some(3), ..analog() };
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, c);
+    e.note_depth(A, 75);
+    up(&mut e, 20, A);
+    e.note_depth(A, 0);
+    let fires = tick(&mut e, 300);
+    assert_eq!((fires.len(), peak_of(&fires)), (1, Some(75)));
+}
+
+#[test]
+fn long_tap_peak_covers_the_whole_hold() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { tap: Some(1), long_tap: Some(2), ..analog() });
+    e.note_depth(A, 95);
+    e.note_depth(A, 40);
+    let fires = up(&mut e, 400, A);
+    assert_eq!((fires[0].gesture, fires[0].peak), (Gesture::LongTap, Some(95)));
 }

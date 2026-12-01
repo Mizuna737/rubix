@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use smithay::input::keyboard::ModifiersState;
 
 use crate::config::Keybind;
+use crate::depth_gesture::{DepthTiers, Tier};
 use crate::devices::DeviceRegistry;
 use crate::evdev_keys::key_code;
 use crate::analog::{Edge, Point, MAX_DEPTH};
@@ -235,6 +236,8 @@ pub struct GestureBinding {
     pub vmods: u64,
     pub code: u16,
     pub gesture: Gesture,
+    /// `Tap@N` and friends: the press must reach this depth (1..=100); 0 for none.
+    pub depth: u8,
     pub chain: Vec<NavAction>,
     /// For the cheat sheet and learn UI in a later batch.
     #[allow(dead_code)]
@@ -263,20 +266,34 @@ pub struct Trigger {
     pub vmods: u64,
     pub code: u16,
     pub gesture: Gesture,
+    pub depth: u8,
 }
 
-/// Parse `"[mods+]key:Gesture"` where gesture is `Tap`, `LongTap` or `DoubleTap`,
+/// Parse `"[mods+]key:Gesture[@N]"` where gesture is `Tap`, `LongTap` or `DoubleTap`
+/// (`@N`, N in 1..=100, qualifies it by analog depth),
 /// mods are real (`Super`, `Alt`, `Ctrl`, `Shift`) or declared virtual
 /// modifiers, and key is an evdev key name (as in `[remap]`).
 pub fn parse_gesture_trigger(text: &str, vmods: &VirtualMods) -> Result<Trigger, String> {
     let (chord, gesture) = text.rsplit_once(':').ok_or_else(|| format!("'{text}' has no ':Gesture' suffix"))?;
-    let gesture = match gesture.trim() {
+    let (gesture, depth) = match gesture.trim().split_once('@') {
+        Some((g, n)) => {
+            let depth: u8 = n
+                .trim()
+                .parse()
+                .ok()
+                .filter(|d| (1..=MAX_DEPTH).contains(d))
+                .ok_or_else(|| format!("'{text}': depth must be a whole number from 1 to {MAX_DEPTH}"))?;
+            (g.trim(), depth)
+        }
+        None => (gesture.trim(), 0),
+    };
+    let gesture = match gesture {
         "Tap" => Gesture::Tap,
         "LongTap" => Gesture::LongTap,
         "DoubleTap" => Gesture::DoubleTap,
-        other => return Err(format!("unknown gesture '{other}' in '{text}' (expected Tap, LongTap or DoubleTap)")),
+        other => return Err(format!("unknown gesture '{other}' in '{text}' (expected Tap, LongTap or DoubleTap, optionally with @depth)")),
     };
-    let mut trigger = Trigger { logo: false, alt: false, ctrl: false, shift: false, vmods: 0, code: 0, gesture };
+    let mut trigger = Trigger { logo: false, alt: false, ctrl: false, shift: false, vmods: 0, code: 0, gesture, depth };
     let mut code = None;
     for token in chord.split('+').map(str::trim) {
         match token.to_ascii_lowercase().as_str() {
@@ -825,6 +842,23 @@ impl InputBindings {
 
     /// `key_cfg` with asserted `also` modifiers (see `mod_views`).
     pub fn key_cfg_also(&self, facts: Option<&DeviceFacts>, code: u16, mods: &ModifiersState, vmask: u64, also: &[(u8, u16)]) -> Option<KeyCfg> {
+        self.key_setup(facts, code, mods, vmask, also, false).map(|(cfg, _)| cfg)
+    }
+
+    /// `key_cfg_also` plus the depth tiers of a key that has an analog axis
+    /// (`axis`). Without an axis, `@N` bindings do not exist for the key. With
+    /// one, the plain tap/long/double ids are what the engine waits on (a
+    /// qualified id stands in when only qualified bindings exist) and the
+    /// tiers say what each really resolves to once the peak is known.
+    pub fn key_setup(
+        &self,
+        facts: Option<&DeviceFacts>,
+        code: u16,
+        mods: &ModifiersState,
+        vmask: u64,
+        also: &[(u8, u16)],
+        axis: bool,
+    ) -> Option<(KeyCfg, DepthTiers)> {
         let views = Self::mod_views(mods, vmask, also);
         if !self.gesture_keys.contains(&code) {
             return None;
@@ -847,29 +881,37 @@ impl InputBindings {
             }
             scopes.push((GLOBAL_SCOPE, self.global_gestures.as_slice()));
         }
-        let declared_here = scopes.iter().any(|(_, g)| g.iter().any(|b| b.code == code));
+        let usable = |b: &GestureBinding| b.code == code && (axis || b.depth == 0);
+        let declared_here = scopes.iter().any(|(_, g)| g.iter().any(usable));
         let (modifier, also) = self.modifier_role(facts, code).map_or((None, None), |(m, a)| (Some(m), a));
         if !declared_here && modifier.is_none() {
             return None;
         }
-        let find = |gesture| {
-            scopes.iter().find_map(|(scope, list)| {
-                list.iter()
-                    .take(MAX_BINDINGS_PER_SCOPE)
-                    .position(|b| views.iter().any(|(m, v)| b.matches(code, gesture, m, *v)))
-                    .map(|i| pack(*scope, i))
-            })
+        let hits = |gesture: Gesture, qualified: bool| {
+            let mut found: Vec<(u8, u32)> = Vec::new();
+            for (scope, list) in &scopes {
+                for (i, b) in list.iter().enumerate().take(MAX_BINDINGS_PER_SCOPE) {
+                    if b.gesture == gesture && (b.depth > 0) == qualified && usable(b) && views.iter().any(|(m, v)| b.matches(code, gesture, m, *v)) {
+                        found.push((b.depth, pack(*scope, i)));
+                    }
+                }
+            }
+            found
         };
+        let mut depth_tiers = DepthTiers::default();
+        let mut ids = [None; 3];
+        for (slot, gesture) in [Gesture::Tap, Gesture::LongTap, Gesture::DoubleTap].into_iter().enumerate() {
+            let plain = hits(gesture, false).first().map(|(_, id)| *id);
+            if let Some(id) = plain {
+                depth_tiers.plain.push((gesture, id));
+            }
+            let qualified = if axis { hits(gesture, true) } else { Vec::new() };
+            depth_tiers.tiers.extend(qualified.iter().map(|(depth, binding)| Tier { gesture, depth: *depth, binding: *binding }));
+            ids[slot] = plain.or_else(|| qualified.first().map(|(_, id)| *id));
+        }
         let (long_tap_ms, double_tap_ms) = self.timing.for_key(facts, code);
-        Some(KeyCfg {
-            modifier,
-            also,
-            tap: find(Gesture::Tap),
-            long_tap: find(Gesture::LongTap),
-            double_tap: find(Gesture::DoubleTap),
-            long_tap_ms,
-            double_tap_ms,
-        })
+        let cfg = KeyCfg { modifier, also, tap: ids[0], long_tap: ids[1], double_tap: ids[2], long_tap_ms, double_tap_ms, axis };
+        Some((cfg, depth_tiers))
     }
 
     /// Any analog binding on this key code in force for some device.
@@ -948,7 +990,7 @@ impl InputBindings {
                 push(scope.to_owned(), label(logo, alt, ctrl, shift, vmods, name), "Chord", &kb.chain);
             }
             for g in gestures {
-                let gesture = format!("{:?}", g.gesture);
+                let gesture = if g.depth > 0 { format!("{:?}@{}", g.gesture, g.depth) } else { format!("{:?}", g.gesture) };
                 push(scope.to_owned(), label(g.logo, g.alt, g.ctrl, g.shift, g.vmods, key_text(g.code)), &gesture, &g.chain);
             }
             for a in analog {

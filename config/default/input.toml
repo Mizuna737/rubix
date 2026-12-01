@@ -109,6 +109,15 @@ mouse_follows_focus = false
 # only after depth has risen to N plus hysteresis. A passthrough layer suppresses
 # analog bindings below it like any other binding. A device's analog key is
 # independent of its digital one: "1:Press@30" and "1:Tap" are separate triggers.
+# Depth-qualified gestures (batch 9): Tap, LongTap and DoubleTap take an @N suffix
+# (1..100) on a key that has an axis. The deepest depth reached during the press
+# picks the binding: the highest N not above it, else the plain one.
+#   "1:Tap"         = "StackNext"             light press (and the fallback)
+#   "1:Tap@40"      = "StackPrev"             peak reached 40 or more
+#   "1:Tap@80"      = "ToggleMaximize"        peak reached 80 or more
+#   "1:LongTap@60"  = "ToggleStack"           held past long_tap_ms, peak 60+
+#   "1:DoubleTap@50" = "Quit"                 both taps reached 50 (the shallower counts)
+# Keys without an axis ignore @N bindings (learn mode marks them). Hold@N is not supported.
 #   [analog]
 #   hysteresis = 5                 percent of travel (default 5)
 #   [analog.key."1"]
@@ -428,6 +437,9 @@ mouse_follows_focus = false
 # highlight_color = "accent"  # the pressed key, the cursor row and text fields
 # highlight_opacity = 0.3     # tint of the cursor row
 # role_color = "accent"       # the Remap, Modifier and Typing labels
+# meter_color = "accent"      # live depth bar on the selected analog key
+# meter_peak_color = "foreground"  # mark for the last press's peak depth
+# meter_thickness = 8         # bar thickness, px
 # remap_label = "Remap"       # what those three groups are called
 # modifier_label = "Modifier"
 # typing_label = "Typing"

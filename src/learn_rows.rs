@@ -237,8 +237,35 @@ fn canonical_mod(token: &str) -> Option<&'static str> {
 
 const GESTURE_SUFFIXES: &[&str] = &["Tap", "LongTap", "DoubleTap"];
 
+/// `Tap`, `LongTap`, `DoubleTap`, each optionally `@N`, or `Press@N` / `Release@N`.
 fn is_gesture_suffix(s: &str) -> bool {
-    GESTURE_SUFFIXES.contains(&s) || ((s.starts_with("Press@") || s.starts_with("Release@")) && s.rsplit('@').next().is_some_and(|n| n.parse::<u8>().is_ok()))
+    let depth_ok = |n: &str| n.parse::<u8>().is_ok_and(|d| (1..=100).contains(&d));
+    match s.split_once('@') {
+        Some((kind, n)) => (GESTURE_SUFFIXES.contains(&kind) || matches!(kind, "Press" | "Release")) && depth_ok(n),
+        None => GESTURE_SUFFIXES.contains(&s),
+    }
+}
+
+/// A trigger suffix that qualifies a gesture by depth: `Tap@40`, not `Press@30`.
+fn is_depth_gesture(suffix: &str) -> bool {
+    suffix.split_once('@').is_some_and(|(kind, _)| GESTURE_SUFFIXES.contains(&kind))
+}
+
+/// The trigger text and group for a depth slot typed as `Tap@40`, `LongTap@60`,
+/// `DoubleTap@40`, `Press@30` or `Release@30` on `key_name`.
+pub(crate) fn depth_slot(text: &str, key_name: &str) -> Option<(String, Group)> {
+    let text = text.trim();
+    let (kind, _) = text.split_once('@')?;
+    if !is_gesture_suffix(text) {
+        return None;
+    }
+    let group = match kind {
+        "Tap" => Group::Tap,
+        "LongTap" => Group::LongTap,
+        "DoubleTap" => Group::DoubleTap,
+        _ => Group::Analog,
+    };
+    Some((format!("{key_name}:{text}"), group))
 }
 
 pub(crate) fn parse_trigger(text: &str) -> Option<ParsedTrigger> {
@@ -361,6 +388,9 @@ fn group_for(parsed: &ParsedTrigger, by_key: bool) -> Group {
         Some("Tap") => Group::Tap,
         Some("LongTap") => Group::LongTap,
         Some("DoubleTap") => Group::DoubleTap,
+        Some(s) if s.starts_with("Tap@") => Group::Tap,
+        Some(s) if s.starts_with("LongTap@") => Group::LongTap,
+        Some(s) if s.starts_with("DoubleTap@") => Group::DoubleTap,
         Some(_) => Group::Analog,
         None if pointer_name(&parsed.key.to_ascii_lowercase()) => Group::Pointer,
         None => Group::Chord,
@@ -633,6 +663,8 @@ pub(crate) struct KeySel<'a> {
     pub key_name: &'a str,
     pub sym_name: Option<&'a str>,
     pub button: bool,
+    /// The key has an analog axis on this device: it offers a new-depth-slot row.
+    pub axis: bool,
 }
 
 /// Everything the overlay lists for a key in the current layer state, in the
@@ -648,7 +680,25 @@ pub(crate) fn build_rows(raw: &toml::Table, prov: &Provenance, layers: &[LayerRe
     };
     let mut rows = collect_rows(raw, prov, chain.visible(), &KeyQuery { names, vmod });
     rows.extend(entries);
-    let rows = with_standard_slots(rows, standard_triggers(sel.button.then_some(sel.code), sel.key_name));
+    let mut rows = with_standard_slots(rows, standard_triggers(sel.button.then_some(sel.code), sel.key_name));
+    if !sel.axis {
+        for row in rows.iter_mut().filter(|r| parse_trigger(&r.trigger).and_then(|p| p.suffix).is_some_and(|s| is_depth_gesture(&s))) {
+            row.summary.push_str("  (ignored: this key has no analog axis)");
+        }
+    } else if !sel.button {
+        rows.push(Row {
+            group: Group::Analog,
+            trigger: String::new(),
+            chord: sel.key_name.to_owned(),
+            scope: String::new(),
+            summary: "Add a depth slot: Tap@N, LongTap@N, DoubleTap@N, Press@N, Release@N".to_owned(),
+            source: None,
+            editable: true,
+            shadowed: false,
+            current: None,
+        });
+        rows.sort_by_key(|r| (r.group, r.trigger.is_empty(), r.source.is_none()));
+    }
     if sel.button {
         return rows;
     }

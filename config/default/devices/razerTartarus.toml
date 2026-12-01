@@ -155,3 +155,85 @@ y = 0.5
 h = 1.5
 shape = "Wheel"
 label = "Wheel"
+
+# Razer Tartarus Pro (analog) uinput device from tartarusControl: T01..T20 depth axes.
+# ABS codes 27..46, one per analog key; the addon's EV_KEY presses come from the same node.
+[[axis]]
+code = 27
+key = "1"
+
+[[axis]]
+code = 28
+key = "2"
+
+[[axis]]
+code = 29
+key = "3"
+
+[[axis]]
+code = 30
+key = "4"
+
+[[axis]]
+code = 31
+key = "5"
+
+[[axis]]
+code = 32
+key = "tab"
+
+[[axis]]
+code = 33
+key = "q"
+
+[[axis]]
+code = 34
+key = "w"
+
+[[axis]]
+code = 35
+key = "e"
+
+[[axis]]
+code = 36
+key = "r"
+
+[[axis]]
+code = 37
+key = "capslock"
+
+[[axis]]
+code = 38
+key = "a"
+
+[[axis]]
+code = 39
+key = "s"
+
+[[axis]]
+code = 40
+key = "d"
+
+[[axis]]
+code = 41
+key = "f"
+
+[[axis]]
+code = 42
+key = "leftshift"
+
+[[axis]]
+code = 43
+key = "z"
+
+[[axis]]
+code = 44
+key = "x"
+
+[[axis]]
+code = 45
+key = "c"
+
+[[axis]]
+code = 46
+key = "space"

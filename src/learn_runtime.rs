@@ -109,6 +109,15 @@ impl RubixState {
         self.nudge_render();
     }
 
+    /// A depth sample while the overlay is open: drives the live meter.
+    pub(crate) fn learn_note_depth(&mut self, key: crate::gesture::KeyId, depth: u8) {
+        let device = (key.device != 0).then_some(key.device);
+        let changed = self.bar_runtime.popup.learn.as_mut().is_some_and(|l| l.note_depth(device, key.code, depth));
+        if changed {
+            self.nudge_render();
+        }
+    }
+
     /// The config was reloaded: what the key is bound to may have changed.
     pub(crate) fn learn_config_reloaded(&mut self) {
         if self.learn_open() {
@@ -207,7 +216,8 @@ impl RubixState {
 
     fn learn_select(&mut self, device: Option<u32>, physical: u16, code: u16, sym_name: Option<String>, button: bool) {
         let key_name = crate::evdev_keys::key_name(code).map_or_else(|| code.to_string(), str::to_owned);
-        let selected = Selected { device, physical, code, key_name, sym_name, button };
+        let axis = !button && self.key_has_axis(device, physical);
+        let selected = Selected { device, physical, code, key_name, sym_name, button, axis };
         let card = self.learn_card(device);
         let (rows, notice) = self.learn_rows_for(&selected);
         if let Some(learn) = self.bar_runtime.popup.learn.as_mut() {
@@ -255,7 +265,7 @@ impl RubixState {
             .filter_map(|&i| bindings.layers().get(i))
             .map(|l| LayerRef { name: l.name.clone(), passthrough: l.passthrough })
             .collect();
-        let sel = KeySel { physical: selected.physical, code: selected.code, key_name: &selected.key_name, sym_name: selected.sym_name.as_deref(), button: selected.button };
+        let sel = KeySel { physical: selected.physical, code: selected.code, key_name: &selected.key_name, sym_name: selected.sym_name.as_deref(), button: selected.button, axis: selected.axis };
         (learn_rows::build_rows(&raw, &prov, &layers, &applies, &sel), None)
     }
 

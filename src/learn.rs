@@ -235,6 +235,37 @@ pub(crate) struct Selected {
     /// The keysym name of the key unmodified (`Return`), for chords written with keysyms.
     pub sym_name: Option<String>,
     pub button: bool,
+    /// The key has an analog axis on this device.
+    pub axis: bool,
+}
+
+/// The live depth of the selected analog key and the peak of its last press.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Meter {
+    pub current: u8,
+    /// Deepest depth of the press in progress.
+    running: u8,
+    /// Peak of the last completed press (depth back to 0).
+    pub last_peak: Option<u8>,
+}
+
+impl Meter {
+    pub(crate) fn sample(&mut self, depth: u8) {
+        self.current = depth;
+        if depth == 0 {
+            if self.running > 0 {
+                self.last_peak = Some(self.running);
+            }
+            self.running = 0;
+        } else {
+            self.running = self.running.max(depth);
+        }
+    }
+
+    /// Peak to show: the press in progress, else the last one.
+    pub(crate) fn shown_peak(&self) -> Option<u8> {
+        if self.running > 0 { Some(self.running) } else { self.last_peak }
+    }
 }
 
 /// What the picture needs of the device, copied when the key is selected.
@@ -255,6 +286,8 @@ pub(crate) enum EntryStep {
     RoleName,
     /// The role's name is settled; ask for the real modifier it also holds.
     RoleAlso(String),
+    /// A new analog slot: `Tap@40`, `LongTap@60`, `Press@30`, ...
+    DepthSlot,
 }
 
 impl EntryStep {
@@ -264,6 +297,7 @@ impl EntryStep {
             EntryStep::LongChord => "Key sent on a long press, e.g. f1 or Control+x",
             EntryStep::RoleName => "Modifier name, e.g. M5",
             EntryStep::RoleAlso(_) => "Real modifier it also holds (Super, Alt, Control, Shift); empty for none",
+            EntryStep::DepthSlot => "Gesture@depth (1-100): Tap@40, LongTap@60, DoubleTap@40, Press@30, Release@30",
         }
     }
 }
@@ -373,15 +407,19 @@ pub(crate) struct LearnState {
     pub held: HashSet<(Option<u32>, u16)>,
     /// The output the overlay draws on when `output = "Pointer"`.
     pub output: String,
+    pub meter: Meter,
 }
 
 impl LearnState {
     pub(crate) fn new(output: String) -> Self {
-        Self { screen: Screen::Browse { cursor: 0 }, selected: None, device: None, rows: Vec::new(), notice: None, held: HashSet::new(), output }
+        Self { screen: Screen::Browse { cursor: 0 }, selected: None, device: None, rows: Vec::new(), notice: None, held: HashSet::new(), output, meter: Meter::default() }
     }
 
     /// Show a freshly pressed key. Cursor and screen start over.
     pub(crate) fn select(&mut self, selected: Selected, card: DeviceCard, rows: Vec<Row>) {
+        if self.selected.as_ref().is_none_or(|s| (s.device, s.physical) != (selected.device, selected.physical)) {
+            self.meter = Meter::default();
+        }
         self.selected = Some(selected);
         self.device = Some(card);
         self.set_rows(rows);
@@ -397,6 +435,18 @@ impl LearnState {
         if let Screen::Browse { .. } = self.screen {
             self.snap_cursor();
         }
+    }
+
+    /// A depth sample for `physical` on `device`: moves the meter if it is the selected key.
+    /// True when something changed on screen.
+    pub(crate) fn note_depth(&mut self, device: Option<u32>, physical: u16, depth: u8) -> bool {
+        let Some(sel) = self.selected.as_ref().filter(|s| s.axis && s.physical == physical && (s.device == device || s.device.is_none() || device.is_none())) else {
+            return false;
+        };
+        let _ = sel;
+        let before = self.meter;
+        self.meter.sample(depth);
+        self.meter != before
     }
 
     fn editable(&self, index: usize) -> bool {
@@ -521,6 +571,9 @@ impl LearnState {
                 if let Some(row) = self.rows.get(cursor).filter(|r| r.editable).cloned() {
                     self.notice = None;
                     self.screen = match row.group {
+                        Group::Analog if row.trigger.is_empty() => {
+                            Screen::Entry { field: TextField::default(), row, step: EntryStep::DepthSlot, browse_cursor: cursor }
+                        }
                         Group::Remap => {
                             let target = row.current.as_ref().and_then(toml::Value::as_str).unwrap_or("");
                             Screen::Entry { field: TextField::with(target), row, step: EntryStep::RemapTarget, browse_cursor: cursor }
@@ -581,6 +634,17 @@ impl LearnState {
                     return Outcome::Stay;
                 }
                 match &step {
+                    EntryStep::DepthSlot => {
+                        let Some((trigger, group)) = crate::learn_rows::depth_slot(&text, &row.chord) else {
+                            self.notice = Some("Use Tap@N, LongTap@N, DoubleTap@N, Press@N or Release@N with N from 1 to 100".to_owned());
+                            stay(self, row, step, field);
+                            return Outcome::Stay;
+                        };
+                        self.notice = None;
+                        let row = Row { group, trigger, summary: String::new(), ..row };
+                        self.screen = Screen::Choose { row, filter: TextField::default(), cursor: 0, chain: None, browse_cursor };
+                        return Outcome::Stay;
+                    }
                     EntryStep::RoleName => {
                         let valid = crate::input_bindings::validate_modifier_entry(&row.trigger, &toml::Value::String(text.clone()));
                         if let Err(e) = valid {
