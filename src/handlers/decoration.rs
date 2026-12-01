@@ -28,7 +28,7 @@ use smithay::reexports::wayland_protocols_misc::server_decoration::server::{
     org_kde_kwin_server_decoration_manager::Mode as KdeDefaultMode,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::WEnum;
+use smithay::reexports::wayland_server::{Resource, WEnum};
 use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::ToplevelSurface;
@@ -86,15 +86,35 @@ impl KdeDecorationHandler for RubixState {
         &self.kde_decoration_state
     }
 
+    fn new_decoration(&mut self, _surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration) {
+        self.announce_kde_mode(decoration);
+    }
+
     /// Overrides the trait default, which echoes back whatever mode the client
-    /// asked for. Rubix answers `Server` unconditionally, matching the
-    /// xdg-decoration side.
+    /// asked for. Rubix's mode is constant, so each object is told once; a
+    /// repeat reply makes GTK3 clients that want CSD re-request Client mode on
+    /// every differing `mode` event, spinning client and compositor forever.
     fn request_mode(
         &mut self,
         _surface: &WlSurface,
         decoration: &OrgKdeKwinServerDecoration,
         _mode: WEnum<KdeMode>,
     ) {
+        self.announce_kde_mode(decoration);
+    }
+
+    fn release(&mut self, decoration: &OrgKdeKwinServerDecoration, _surface: &WlSurface) {
+        self.kde_decorations_announced.retain(|d| d != decoration);
+    }
+}
+
+impl RubixState {
+    fn announce_kde_mode(&mut self, decoration: &OrgKdeKwinServerDecoration) {
+        self.kde_decorations_announced.retain(|d| d.is_alive());
+        if self.kde_decorations_announced.contains(decoration) {
+            return;
+        }
         decoration.mode(RUBIX_KDE_MODE);
+        self.kde_decorations_announced.push(decoration.clone());
     }
 }

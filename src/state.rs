@@ -516,6 +516,8 @@ pub struct RubixState {
     #[allow(dead_code)]
     pub xdg_decoration_state: XdgDecorationState,
     pub kde_decoration_state: KdeDecorationState,
+    /// KDE decoration objects already told the (constant) mode; see handlers/decoration.rs.
+    pub kde_decorations_announced: Vec<smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration>,
     pub layer_shell_state: WlrLayerShellState,
     pub xwayland_shell_state: XWaylandShellState,
     // None until XWaylandEvent::Ready fires and X11Wm::start_wm succeeds.
@@ -952,6 +954,7 @@ impl RubixState {
             xdg_shell_state,
             xdg_decoration_state,
             kde_decoration_state,
+            kde_decorations_announced: Vec::new(),
             layer_shell_state,
             xwayland_shell_state,
             xwm: None,
