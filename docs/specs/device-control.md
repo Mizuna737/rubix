@@ -127,7 +127,7 @@ base = "theme:accent"
 
 [lighting.layer.game]
 base = "#ff2000"
-keys = { t01 = "#ffffff", t02 = "#ffffff" }
+keys = { "1" = "#ffffff", "2" = "#ffffff" }
 
 [lighting.on_binding]
 flash = "theme:foreground"
@@ -170,8 +170,14 @@ duration_ms = 120
 
 K1 can start alongside Rubix batch 7; T1 needs only K1.
 
-## Open questions
-- Multiple clients setting the same control: last write wins, everyone gets
-  `value_changed`. Good enough?
-- Should Rubix also offer a single combined socket that proxies all addons,
-  for UIs that do not want to scan a directory?
+## Decisions (2026-11-30)
+- Multiple clients setting the same control: last write wins, and every
+  subscriber gets `value_changed`.
+- No combined proxy socket in Rubix. Discovery stays a directory scan; the kit
+  ships a client library (discover, connect, list, get, set, invoke,
+  subscribe) that Rubix and other Rust UIs share, and the JSON-lines protocol
+  stays simple enough for UIs in any language. Chosen as the easiest to
+  maintain and extend.
+- Per-key controls (`KeyColors`, `KeyRanges`) name keys by evdev key name
+  (`"1"`, `"tab"`), the same names bindings and device profiles use. Analog
+  bindings follow the same rule (`"1:Press@30"`).
