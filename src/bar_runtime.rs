@@ -473,6 +473,10 @@ impl BarRuntime {
             });
         let bar = self.outputs.get_mut(output)?;
         let earliest = earliest_tick(bar.modules.iter().map(|m| m.next_tick).chain([hover_due]));
+        // `schedule_render` keeps one render timer per output and may have dropped or replaced the
+        // one this armed, so only a render that is running right now proves nothing is lost: forget
+        // the old deadline and re-request every time.
+        bar.armed = None;
         wake_delay(&mut bar.armed, earliest, now)
     }
 }
