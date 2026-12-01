@@ -8,11 +8,11 @@ const SHIFT: u16 = 42;
 const CTRL: u16 = 29;
 
 fn home() -> TypingCfg {
-    TypingCfg { kind: TypingKind::HoldTap { hold: SHIFT }, term_ms: 150, streak_ms: 100 }
+    TypingCfg { kind: TypingKind::HoldTap { hold: SHIFT }, term_ms: 150, streak_ms: 100, dwell_ms: 0 }
 }
 
 fn long() -> TypingCfg {
-    TypingCfg { kind: TypingKind::Long { alt: EmitKey { mods: vec![CTRL], code: 45 } }, term_ms: 200, streak_ms: 150 }
+    TypingCfg { kind: TypingKind::Long { alt: EmitKey { mods: vec![CTRL], code: 45 } }, term_ms: 200, streak_ms: 150, dwell_ms: 0 }
 }
 
 /// Test rig: numbers events with tokens so they read as scripts.
@@ -139,7 +139,7 @@ fn queued_typing_key_in_a_streak_is_plain_after_the_decision() {
 }
 
 fn home_ctrl() -> TypingCfg {
-    TypingCfg { kind: TypingKind::HoldTap { hold: CTRL }, term_ms: 150, streak_ms: 100 }
+    TypingCfg { kind: TypingKind::HoldTap { hold: CTRL }, term_ms: 150, streak_ms: 100, dwell_ms: 0 }
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn long_key_tap_delivers_at_release() {
 fn long_key_held_past_term_sends_the_alternate_once() {
     let mut r = Rig::new();
     r.press(0, X, Some(long()));
-    assert_eq!(r.tick(200), vec![Alt(EmitKey { mods: vec![CTRL], code: 45 })]);
+    assert_eq!(r.tick(200), vec![Alt(EmitKey { mods: vec![CTRL], code: 45 }, 1)]);
     assert_eq!(r.tick(900), vec![]);
     let (_, v, out) = r.release(1000, X);
     assert_eq!((v, out), (Verdict::Consume, vec![]));
@@ -208,7 +208,7 @@ fn long_key_late_timer_still_orders_by_timestamp() {
     let mut r = Rig::new();
     r.press(0, X, Some(long()));
     let (_, _, out) = r.release(250, X);
-    assert_eq!(out, vec![Alt(EmitKey { mods: vec![CTRL], code: 45 })]);
+    assert_eq!(out, vec![Alt(EmitKey { mods: vec![CTRL], code: 45 }, 1)]);
 }
 
 #[test]
@@ -285,4 +285,79 @@ fn key_with_no_typing_config_is_never_delayed() {
     let (_, v, out) = r.release(10, Q);
     assert_eq!((v, out), (Verdict::Pass, vec![]));
     assert!(r.e.is_idle());
+}
+
+fn dwell(ms: Ms) -> TypingCfg {
+    TypingCfg { dwell_ms: ms, ..home() }
+}
+
+#[test]
+fn dwell_zero_is_plain_permissive_hold() {
+    let mut r = Rig::new();
+    r.press(0, A, Some(dwell(0)));
+    let (b, ..) = r.press(5, Q, None);
+    let (brel, _, out) = r.release(10, Q);
+    assert_eq!(out, vec![key(SHIFT, true), Deliver(b), Deliver(brel)]);
+}
+
+#[test]
+fn overlap_under_dwell_rolls_and_types_both() {
+    let mut r = Rig::new();
+    let (a, ..) = r.press(0, A, Some(dwell(60)));
+    let (b, ..) = r.press(20, Q, None);
+    let (brel, _, out) = r.release(40, Q);
+    assert_eq!(out, vec![]);
+    let (arel, _, out) = r.release(80, A);
+    assert_eq!(out, vec![Deliver(a), Deliver(b), Deliver(brel), Deliver(arel)]);
+}
+
+#[test]
+fn overlap_past_dwell_is_a_hold() {
+    let mut r = Rig::new();
+    r.press(0, A, Some(dwell(60)));
+    let (b, ..) = r.press(30, Q, None);
+    let (brel, _, out) = r.release(70, Q);
+    assert_eq!(out, vec![key(SHIFT, true), Deliver(b), Deliver(brel)]);
+}
+
+#[test]
+fn a_later_qualifying_release_still_holds_after_an_early_one_did_not() {
+    let mut r = Rig::new();
+    r.press(0, A, Some(dwell(60)));
+    let (b, ..) = r.press(10, Q, None);
+    let (brel, _, out) = r.release(30, Q);
+    assert_eq!(out, vec![]);
+    let (c, ..) = r.press(50, S, None);
+    let (crel, _, out) = r.release(90, S);
+    assert_eq!(out, vec![key(SHIFT, true), Deliver(b), Deliver(brel), Deliver(c), Deliver(crel)]);
+}
+
+#[test]
+fn dwell_at_or_above_the_term_never_permissive_holds() {
+    let mut r = Rig::new();
+    r.press(0, A, Some(dwell(150)));
+    let (b, ..) = r.press(20, Q, None);
+    let (brel, _, out) = r.release(60, Q);
+    assert_eq!(out, vec![]);
+    assert_eq!(r.tick(150), vec![key(SHIFT, true), Deliver(b), Deliver(brel)]);
+}
+
+#[test]
+fn dwell_is_per_key() {
+    let mut r = Rig::new();
+    r.press(0, A, Some(dwell(60)));
+    r.press(20, Q, None);
+    assert_eq!(r.release(40, Q).2, vec![]);
+    let mut r2 = Rig::new();
+    r2.press(0, A, Some(dwell(10)));
+    r2.press(20, Q, None);
+    assert_eq!(r2.release(40, Q).2[0], key(SHIFT, true));
+}
+
+#[test]
+fn alt_carries_the_long_keys_device() {
+    let mut r = Rig::new();
+    let other = KeyId { device: 7, code: 45 };
+    r.press(0, other, Some(long()));
+    assert_eq!(r.tick(200), vec![Alt(EmitKey { mods: vec![CTRL], code: 45 }, 7)]);
 }

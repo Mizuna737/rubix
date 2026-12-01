@@ -1058,6 +1058,7 @@ struct RawTypingKey {
     tapping_term_ms: Option<u64>,
     long_ms: Option<u64>,
     streak_ms: Option<u64>,
+    dwell_ms: Option<u64>,
 }
 
 /// `[typing.global]` and `[typing.device."<selector>"]` key tables.
@@ -1075,6 +1076,7 @@ struct RawTyping {
     tapping_term_ms: Option<u64>,
     long_ms: Option<u64>,
     streak_ms: Option<u64>,
+    dwell_ms: Option<u64>,
     #[serde(default)]
     global: HashMap<String, RawTypingKey>,
     #[serde(default)]
@@ -2349,6 +2351,7 @@ fn resolve_typing_timing(raw: &RawTyping, problems: &mut Vec<String>) -> crate::
         tapping_term_ms: pick("tapping_term_ms", raw.tapping_term_ms, d.tapping_term_ms),
         long_ms: pick("long_ms", raw.long_ms, d.long_ms),
         streak_ms: pick("streak_ms", raw.streak_ms, d.streak_ms),
+        dwell_ms: raw.dwell_ms.unwrap_or(d.dwell_ms),
     }
 }
 
@@ -2400,7 +2403,7 @@ fn resolve_typing_table(
             problems.push(format!("{table}: '{name}' has a zero term; ignoring the key"));
             continue;
         }
-        out.insert(code, kind.map(|kind| TypingSpec { kind, term_ms: term, streak_ms: key.streak_ms }));
+        out.insert(code, kind.map(|kind| TypingSpec { kind, term_ms: term, streak_ms: key.streak_ms, dwell_ms: key.dwell_ms }));
     }
     out
 }
