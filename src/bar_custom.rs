@@ -237,6 +237,8 @@ pub(crate) struct CustomHost {
     handle: LoopHandle<'static, RubixState>,
     instances: HashMap<String, Instance>,
     pub(crate) feeds: CustomFeeds,
+    /// Output count the wanted set was last reconciled for; cleared on a bar config reload.
+    pub(crate) wanted_for: Option<usize>,
 }
 
 /// Instance name -> command, for every `custom.<name>` listed on a Full edge of
@@ -309,7 +311,7 @@ fn terminate_and_reap(mut child: Child) {
 
 impl CustomHost {
     pub(crate) fn new(handle: LoopHandle<'static, RubixState>) -> Self {
-        Self { handle, instances: HashMap::new(), feeds: CustomFeeds::default() }
+        Self { handle, instances: HashMap::new(), feeds: CustomFeeds::default(), wanted_for: None }
     }
 
     /// Start missing instances; stop ones no longer wanted or whose command changed.

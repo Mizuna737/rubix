@@ -228,8 +228,8 @@ impl BarRuntime {
         let now = Instant::now();
         let wall = WallTime::now();
         let metrics = RendererMetrics(&state.text);
-        let mut names: Vec<String> = Vec::new();
         let mut live = false;
+        let mut stepped = 0;
         for output in state.space.outputs() {
             let Some(geo) = state.space.output_geometry(output) else { continue };
             let name = output.name();
@@ -281,9 +281,12 @@ impl BarRuntime {
                 wall,
             };
             live |= self.step_output(&inputs);
-            names.push(name);
+            stepped += 1;
         }
-        self.outputs.retain(|name, _| names.contains(name));
+        if self.outputs.len() != stepped {
+            let names: Vec<String> = state.space.outputs().filter(|o| state.space.output_geometry(o).is_some()).map(|o| o.name()).collect();
+            self.outputs.retain(|name, _| names.contains(name));
+        }
         live
     }
 

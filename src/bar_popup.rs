@@ -515,6 +515,8 @@ pub(crate) struct Hover {
     pub dismissed: bool,
 }
 
+const CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
 pub(crate) struct MenuState {
     pub output: String,
     pub source: MenuSource,
@@ -527,6 +529,8 @@ pub(crate) struct MenuState {
     pub origin: (f64, f64),
     /// From the last step; hit-testing reads it.
     pub layout: Option<MenuLayout>,
+    /// When the user entries' check marks were last refreshed.
+    pub checked_at: Option<Instant>,
 }
 
 /// A tray menu being fetched: where to open it when it arrives.
@@ -632,6 +636,7 @@ impl crate::state::RubixState {
             side,
             origin,
             layout: None,
+            checked_at: None,
         });
         let serial = SERIAL_COUNTER.next_serial();
         let location = Point::from((origin.0 + local.0, origin.1 + local.1));
@@ -684,6 +689,11 @@ impl crate::state::RubixState {
     /// Patches the open menu's check marks with probe results that arrived since it opened.
     pub(crate) fn refresh_menu_checks(&mut self) {
         let Some(menu) = self.bar_runtime.popup.menu.as_mut() else { return };
+        let now = Instant::now();
+        if menu.checked_at.is_some_and(|at| now.duration_since(at) < CHECK_INTERVAL) {
+            return;
+        }
+        menu.checked_at = Some(now);
         let mut changed = false;
         for (i, entry) in menu.user.iter().enumerate().filter(|(_, e)| e.is_stateful()) {
             changed |= menu.stack.set_checked(USER_ID_BASE + i as i32, entry.is_on());
