@@ -282,6 +282,16 @@ void main() {
 }
 "#;
 
+/// Whether two ring states paint into the same pixels, differing only in how they are
+/// shaded there (colour, effect phase, falloff).
+fn ring_footprint_matches(a: &RingInputs, b: &RingInputs) -> bool {
+    a.area == b.area
+        && a.radius == b.radius
+        && a.border == b.border
+        && a.glow == b.glow
+        && a.opacity == b.opacity
+}
+
 /// Everything that decides what a ring looks like. Compared frame to frame so
 /// an unchanged ring can be reused rather than rebuilt.
 #[derive(PartialEq, Clone, Copy)]
@@ -362,13 +372,16 @@ fn ring_program(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
 /// [`GlesAccess`] so it works on udev's `MultiRenderer` too.
 pub(crate) struct BorderRingElement {
     inner: PixelShaderElement,
+    /// Logical thickness of the band that can hold ring pixels, measured inward from
+    /// the element's outer edge. `None` damages the whole element.
+    edge: Option<i32>,
 }
 
 impl BorderRingElement {
     /// Lets other chrome (the bar's cap) draw a pixel shader through the same
     /// `GlesAccess` routing without a second wrapper type.
     pub(crate) fn new(inner: PixelShaderElement) -> Self {
-        Self { inner }
+        Self { inner, edge: None }
     }
 }
 
@@ -391,8 +404,17 @@ impl Element for BorderRingElement {
     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
         self.inner.geometry(scale)
     }
+    /// The ring is a band around a hole: only the four edge strips can change, so an
+    /// animated tick repaints those rather than the whole window underneath.
     fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
-        self.inner.damage_since(scale, commit)
+        let full = self.inner.damage_since(scale, commit);
+        let Some(edge) = self.edge else { return full };
+        if full.is_empty() {
+            return full;
+        }
+        let size = self.inner.geometry(scale).size;
+        let t = (f64::from(edge) * scale.x.max(scale.y)).ceil() as i32;
+        edge_strips(size.w, size.h, t).into_iter().collect()
     }
     fn alpha(&self) -> f32 {
         self.inner.alpha()
@@ -404,6 +426,21 @@ impl Element for BorderRingElement {
     fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
         OpaqueRegions::default()
     }
+}
+
+/// The four edge strips of a `w` x `h` area, `t` thick, corners included and no overlap;
+/// the whole area when the strips would meet.
+fn edge_strips(w: i32, h: i32, t: i32) -> Vec<Rectangle<i32, Physical>> {
+    let rect = |x, y, w, h| Rectangle::<i32, Physical>::new((x, y).into(), (w, h).into());
+    if t <= 0 || 2 * t >= w || 2 * t >= h {
+        return vec![rect(0, 0, w, h)];
+    }
+    vec![
+        rect(0, 0, w, t),
+        rect(0, h - t, w, t),
+        rect(0, t, t, h - 2 * t),
+        rect(w - t, t, t, h - 2 * t),
+    ]
 }
 
 impl<R> RenderElement<R> for BorderRingElement
@@ -521,11 +558,7 @@ pub(crate) fn occlusion_map(state: &RubixState, output: &Output) -> HashMap<u32,
         if crate::state::is_unmanaged(window) {
             continue;
         }
-        if let Some(id) = state
-            .windows
-            .iter()
-            .find_map(|(id, w)| (w == window).then_some(*id))
-        {
+        if let Some(id) = state.window_id_for_window(window) {
             map.insert(id, covered_fraction(rect, &occluders));
         }
         occluders.push(rect);
@@ -545,7 +578,6 @@ pub(crate) fn occlusion_map(state: &RubixState, output: &Output) -> HashMap<u32,
 /// rounding already make.
 pub(crate) fn style_for_window(state: &RubixState, id: u32, covered: f32) -> WindowStyle {
     let deco = &state.config.decoration;
-    let (app_id, title) = state.window_identity(id);
     let locked = state.effects_locked_windows.contains(&id);
     let focused = state.focused_window_id() == Some(id);
     // The wallpaper-derived borders, when enabled, replace both configured
@@ -561,14 +593,9 @@ pub(crate) fn style_for_window(state: &RubixState, id: u32, covered: f32) -> Win
         .theme_border_colors
         .map(|(focused_color, unfocused_color)| if focused { focused_color } else { unfocused_color });
     let stacked = state.stack_views.iter().any(|v| v.order.contains(&id));
-    let mut style = deco.style_for_stacked(
-        app_id.as_deref(),
-        title.as_deref(),
-        focused,
-        locked,
-        theme_color,
-        stacked,
-    );
+    let mut style = state.with_window_identity(id, |app_id, title| {
+        deco.style_for_stacked(app_id, title, focused, locked, theme_color, stacked)
+    });
     // `min`, not assignment: a window a rule already made more transparent
     // stays that way, and being covered can only ever fade it further. That
     // keeps the interaction monotone, so no rule can be surprised into becoming
@@ -720,35 +747,49 @@ where
                 return element.clone();
             }
         }
-        let element = PixelShaderElement::new(
-            program,
-            inputs.area,
-            // No opaque regions: a ring is a band and a glow over a hole.
-            None,
-            inputs.opacity,
-            vec![
-                Uniform::new("rubix_color", inputs.color),
-                Uniform::new("rubix_radius", inputs.radius),
-                Uniform::new("rubix_border", inputs.border),
-                Uniform::new("rubix_glow", inputs.glow),
-                Uniform::new("rubix_falloff", inputs.falloff),
-                Uniform::new("rubix_effect_color", inputs.effect_color),
-                Uniform::new("rubix_effect", inputs.effect),
-                // Speed folded in here, not in the shader: the shader's phase
-                // is then just `time * TAU` and there is one fewer uniform.
-                Uniform::new(
-                    "rubix_time",
-                    inputs.tick as f32 / style.effect_fps.max(1) as f32 * style.effect_speed,
-                ),
-                Uniform::new("rubix_depth", inputs.depth),
-            ],
-            Kind::Unspecified,
-        );
+        let uniforms = vec![
+            Uniform::new("rubix_color", inputs.color),
+            Uniform::new("rubix_radius", inputs.radius),
+            Uniform::new("rubix_border", inputs.border),
+            Uniform::new("rubix_glow", inputs.glow),
+            Uniform::new("rubix_falloff", inputs.falloff),
+            Uniform::new("rubix_effect_color", inputs.effect_color),
+            Uniform::new("rubix_effect", inputs.effect),
+            // Speed folded in here, not in the shader: the shader's phase
+            // is then just `time * TAU` and there is one fewer uniform.
+            Uniform::new(
+                "rubix_time",
+                inputs.tick as f32 / style.effect_fps.max(1) as f32 * style.effect_speed,
+            ),
+            Uniform::new("rubix_depth", inputs.depth),
+        ];
+        // An animated tick or a colour change keeps the ring's footprint, so the element
+        // keeps its `Id` and only reports new damage; a footprint change makes a fresh
+        // element so the tracker repaints the old ring's pixels too.
+        let element = match cache.get(&id) {
+            Some((old, element)) if ring_footprint_matches(old, &inputs) => {
+                let mut element = element.clone();
+                element.update_uniforms(uniforms);
+                element
+            }
+            _ => PixelShaderElement::new(
+                program,
+                inputs.area,
+                // No opaque regions: a ring is a band and a glow over a hole.
+                None,
+                inputs.opacity,
+                uniforms,
+                Kind::Unspecified,
+            ),
+        };
         cache.insert(id, (inputs, element.clone()));
         element
     });
 
-    Some(BorderRingElement { inner })
+    // Border + glow is how far the ring reaches into the area from its outer edge on the
+    // straight sides; the rounded corners add up to the radius on top of that.
+    let edge = width.max(0) + glow.max(0) + radius.ceil() as i32 + 1;
+    Some(BorderRingElement { inner, edge: Some(edge) })
 }
 
 /// Drop cached rings for windows that no longer exist. Called once per frame by
@@ -895,6 +936,14 @@ mod tests {
     fn a_nearly_covered_window_passes_the_default_threshold() {
         let covered = covered_fraction(rect(0, 0, 100, 100), &[rect(0, 0, 100, 96)]);
         assert!(covered >= 0.9, "got {covered}");
+    }
+
+    #[test]
+    fn edge_strips_tile_the_frame_without_overlap() {
+        let strips = edge_strips(100, 60, 8);
+        let area: i32 = strips.iter().map(|r| r.size.w * r.size.h).sum();
+        assert_eq!(area, 100 * 60 - (100 - 16) * (60 - 16));
+        assert_eq!(edge_strips(10, 60, 8).len(), 1, "strips that meet collapse to the whole area");
     }
 
     #[test]

@@ -314,13 +314,12 @@ impl ResizeSurfaceState {
 }
 
 /// Should be called on `WlSurface::commit`
-pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<()> {
-    let window = space
-        .elements()
-        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
-        .cloned()?;
+pub fn handle_commit(space: &mut Space<Window>, window: &Window, surface: &WlSurface) -> Option<()> {
+    if ResizeSurfaceState::with(surface, |state| matches!(state, ResizeSurfaceState::Idle)) {
+        return None;
+    }
 
-    let mut window_loc = space.element_location(&window)?;
+    let mut window_loc = space.element_location(window)?;
     let geometry = window.geometry();
 
     let new_loc: Point<Option<i32>, Logical> = ResizeSurfaceState::with(surface, |state| {
@@ -353,7 +352,7 @@ pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<(
 
     if new_loc.x.is_some() || new_loc.y.is_some() {
         // If TOP or LEFT side of the window got resized, we have to move it
-        space.map_element(window, window_loc, false);
+        space.map_element(window.clone(), window_loc, false);
     }
 
     Some(())

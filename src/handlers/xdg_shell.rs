@@ -1,6 +1,6 @@
 use smithay::{
     desktop::{
-        find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output, PopupKind, PopupManager, Space,
+        find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output, PopupKind, PopupManager,
         Window, WindowSurfaceType,
     },
     input::{
@@ -17,7 +17,6 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Serial},
     wayland::{
         compositor::with_states,
-        seat::WaylandFocus,
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
             XdgToplevelSurfaceData,
@@ -61,6 +60,7 @@ impl XdgShellHandler for RubixState {
         let window = Window::new_wayland_window(surface);
         window.toplevel().unwrap().send_configure();
         let id = self.next_window_id();
+        self.track_window_surface(id, &window);
         self.unmapped.insert(id, window);
         tracing::info!(
             "new toplevel -> window {id} pid={client_pid:?} (unmapped, {} pending)",
@@ -71,13 +71,10 @@ impl XdgShellHandler for RubixState {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         // A toplevel that never mapped just drops out of `unmapped` -- it was
         // never in the model, so there's nothing to remove/re-tile.
-        let unmapped_id = self
-            .unmapped
-            .iter()
-            .find(|(_, w)| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
-            .map(|(id, _)| *id);
+        let unmapped_id = self.unmapped_id_for_surface(surface.wl_surface());
         if let Some(id) = unmapped_id {
             self.unmapped.remove(&id);
+            self.forget_window_surface(id);
             // A toplevel can request fullscreen (Deliverable 2) before its
             // first commit; if it dies before mapping, the id must not linger
             // in fullscreen_windows -- apply_layout's raise loop and the
@@ -95,11 +92,7 @@ impl XdgShellHandler for RubixState {
         // Reverse-lookup the destroyed surface's id, then evict it from both the
         // model and the registry and re-tile. Skips cleanly if the window was
         // never tracked (nothing to remove).
-        let destroyed_id = self
-            .windows
-            .iter()
-            .find(|(_, w)| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
-            .map(|(id, _)| *id);
+        let destroyed_id = self.window_id_for_surface(surface.wl_surface());
 
         if let Some(id) = destroyed_id {
             self.remove_window_by_id(id);
@@ -136,15 +129,13 @@ impl XdgShellHandler for RubixState {
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let pointer = seat.get_pointer().unwrap();
+            let Some(pointer) = seat.get_pointer() else { return };
 
-            let window = self
-                .space
-                .elements()
-                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
-                .unwrap()
-                .clone();
-            let initial_window_location = self.space.element_location(&window).unwrap();
+            let Some(window) = self.window_id_for_surface(wl_surface).and_then(|id| self.windows.get(&id)).cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else { return };
 
             let grab = MoveSurfaceGrab {
                 start_data,
@@ -168,15 +159,13 @@ impl XdgShellHandler for RubixState {
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let pointer = seat.get_pointer().unwrap();
+            let Some(pointer) = seat.get_pointer() else { return };
 
-            let window = self
-                .space
-                .elements()
-                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
-                .unwrap()
-                .clone();
-            let initial_window_location = self.space.element_location(&window).unwrap();
+            let Some(window) = self.window_id_for_surface(wl_surface).and_then(|id| self.windows.get(&id)).cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else { return };
             let initial_window_size = window.geometry().size;
 
             surface.with_pending_state(|state| {
@@ -203,8 +192,7 @@ impl XdgShellHandler for RubixState {
     fn fullscreen_request(&mut self, surface: ToplevelSurface, wl_output: Option<wl_output::WlOutput>) {
         let wl_surface = surface.wl_surface();
         let hint = wl_output.as_ref().and_then(smithay::output::Output::from_resource).map(|o| o.name());
-        if let Some((id, _)) = self.windows.iter().find(|(_, w)| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface)) {
-            let id = *id;
+        if let Some(id) = self.window_id_for_surface(wl_surface) {
             self.set_window_fullscreen_on(id, true, hint.as_deref(), None);
             self.focus_fullscreen_requester(id);
             surface.with_pending_state(|state| {
@@ -222,12 +210,7 @@ impl XdgShellHandler for RubixState {
         // promotes the id into `self.windows`; do NOT call `apply_layout()`
         // here, the window isn't in the model yet and the promotion path
         // already calls it.
-        if let Some((id, _)) = self
-            .unmapped
-            .iter()
-            .find(|(_, w)| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
-        {
-            let id = *id;
+        if let Some(id) = self.unmapped_id_for_surface(wl_surface) {
             self.fullscreen_windows.insert(id);
             let output = self.resolve_fullscreen_output(id, hint.as_deref(), None);
             let output_size = output
@@ -251,8 +234,7 @@ impl XdgShellHandler for RubixState {
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
         let wl_surface = surface.wl_surface();
-        if let Some((id, _)) = self.windows.iter().find(|(_, w)| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface)) {
-            let id = *id;
+        if let Some(id) = self.window_id_for_surface(wl_surface) {
             self.set_window_fullscreen(id, false);
             surface.with_pending_state(|state| {
                 state.states.unset(xdg_toplevel::State::Fullscreen);
@@ -263,12 +245,7 @@ impl XdgShellHandler for RubixState {
             return;
         }
 
-        if let Some((id, _)) = self
-            .unmapped
-            .iter()
-            .find(|(_, w)| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
-        {
-            let id = *id;
+        if let Some(id) = self.unmapped_id_for_surface(wl_surface) {
             self.fullscreen_windows.remove(&id);
             self.fullscreen_outputs.remove(&id);
             surface.with_pending_state(|state| {
@@ -306,13 +283,9 @@ fn check_grab(
 }
 
 /// Should be called on `WlSurface::commit`
-pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
+pub fn handle_commit(popups: &mut PopupManager, toplevel_window: Option<&Window>, surface: &WlSurface) {
     // Handle toplevel commits.
-    if let Some(window) = space
-        .elements()
-        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
-        .cloned()
-    {
+    if let Some(window) = toplevel_window {
         let initial_configure_sent = with_states(surface, |states| {
             states
                 .data_map
@@ -456,13 +429,7 @@ impl RubixState {
         // Match by wl_surface (not toplevel()) so X11 focus resolves too --
         // toplevel() is None for X11 windows.
         let focus = keyboard.current_focus().and_then(|t| t.surface());
-        let focused_id = focus.and_then(|surface| {
-            self.windows
-                .iter()
-                .find(|(_, w)| w.wl_surface().is_some_and(|s| s.as_ref() == &surface))
-                .map(|(id, _)| *id)
-        });
-        focused_id
+        focus.and_then(|surface| self.window_id_for_surface(&surface))
     }
 
     // NOTE: focused-window ops route through the ACTIVE monitor -- this

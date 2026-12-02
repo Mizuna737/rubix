@@ -127,17 +127,34 @@ thread_local! {
     // so a thread-local is enough here -- no cross-thread access, no need for
     // a Mutex. Rebuilt only when XCURSOR_THEME/XCURSOR_SIZE change.
     static CURSOR_CACHE: RefCell<Option<LoadedCursor>> = const { RefCell::new(None) };
+    /// XCURSOR_THEME / XCURSOR_SIZE as read from the environment, so a frame does not
+    /// hit the environment lock per output. Cleared by `reset_cursor_env`.
+    static CURSOR_ENV: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+}
+
+fn cursor_env() -> (String, u32) {
+    CURSOR_ENV.with(|e| {
+        e.borrow_mut()
+            .get_or_insert_with(|| {
+                let theme = std::env::var("XCURSOR_THEME").unwrap_or_else(|_| "default".to_string());
+                let size = std::env::var("XCURSOR_SIZE").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
+                (theme, size)
+            })
+            .clone()
+    })
+}
+
+/// Forget the cached cursor environment; called on config reload.
+pub(crate) fn reset_cursor_env() {
+    CURSOR_ENV.with(|e| *e.borrow_mut() = None);
 }
 
 fn xcursor_theme() -> String {
-    std::env::var("XCURSOR_THEME").unwrap_or_else(|_| "default".to_string())
+    cursor_env().0
 }
 
 fn xcursor_size() -> u32 {
-    std::env::var("XCURSOR_SIZE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(24)
+    cursor_env().1
 }
 
 /// Load the named cursor from the theme. Tries "default" first, then

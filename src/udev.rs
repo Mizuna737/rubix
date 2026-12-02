@@ -324,6 +324,12 @@ pub(crate) struct SurfaceData {
     /// against. When the desired value changes, the failure budget resets --
     /// a new intent deserves a fresh set of attempts.
     color_state_failed_for: Option<bool>,
+    /// When `render` last ran for this output; paces `nudge_paced` so a client
+    /// re-committing from its frame callback cannot spin the pipeline.
+    last_render: Instant,
+    /// When a flip was last queued and not yet acked by its VBlank. The VBlank
+    /// renders again by itself, so a content nudge arriving meanwhile is redundant.
+    flip_pending_since: Option<Instant>,
     /// Authoritative per-output screen power state (Phase 3 -- was a single
     /// `RubixState::screen_off` global in Phase 1, moved here so one output
     /// can be off while another stays lit). `true` = CRTC atomically disabled
@@ -1182,6 +1188,8 @@ fn connector_connected(
             color_state_deferred: false,
             color_state_failures: 0,
             color_state_failed_for: None,
+            last_render: Instant::now(),
+            flip_pending_since: None,
             power_off: false,
             last_scanout_promoted: None,
             last_scanout_candidate: None,
@@ -1559,7 +1567,11 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     // function already respects for `surface`/`guard`.
     let border_tick = data.border_tick_interval();
 
+    surface.last_render = Instant::now();
     let result = render_surface(surface, &mut renderer, data);
+    if matches!(result, Ok(true)) {
+        surface.flip_pending_since = Some(Instant::now());
+    }
 
     // Service any screencopy captures against the frame we just rendered, using
     // this surface's live renderer (re-renders into its own offscreen buffer).
@@ -1572,6 +1584,7 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     // (as opposed to a repeat while recovery is already pending) -- that is
     // the signal to arm the recovery timer below, once `guard` has dropped.
     let mut trigger_recovery = false;
+    let mut heartbeat = false;
 
     let reschedule = match result {
         Ok(true) => {
@@ -1584,8 +1597,10 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
             false
         }
         Ok(false) => {
-            // Nothing to draw -- no flip, so nothing wakes us. Arm a heartbeat.
-            true
+            // Nothing to draw -- no flip, so nothing wakes us. Content changes arrive as
+            // nudges (commits, input, model changes); this is only the safety net below.
+            heartbeat = true;
+            false
         }
         Err(ref err) => {
             if matches!(err, SwapBuffersError::ContextLost(_)) {
@@ -1653,6 +1668,10 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
         schedule_gpu_recovery(udev, node, gpu_recovery_backoff(data.gpu_recovery_failures));
     }
 
+    if heartbeat && !reschedule {
+        schedule_render(udev, node, crtc, IDLE_HEARTBEAT);
+    }
+
     if reschedule {
         // A window tween wants the next vblank; a border effect wants only its
         // own tick. When both are live the tween's rate wins, since it is
@@ -1706,12 +1725,6 @@ fn render_surface(
     // this properly through the decode/encode passes instead.
     let sdr_tonemap =
         sdr_tonemap_needed(surface.hdr, output_has_hdr_content(state, &surface.output));
-    // Swap in the frame due now. A still wallpaper -- every wallpaper today --
-    // returns false without touching anything; the call is here so that landing
-    // an animated decoder is a change to wallpaper.rs alone. When it does
-    // change, `MemoryRenderBuffer`'s damage bag carries the new frame's damage
-    // into the tracker without anything else needing to know.
-    state.wallpaper.advance_all(std::time::Instant::now());
 
     // Rounding needs to know which texture program each window element would
     // otherwise be drawn with, because there is only one program slot per draw.
@@ -2684,6 +2697,7 @@ fn frame_finish(
         let frame_duration = surface.frame_duration;
         match surface.drm_output.frame_submitted() {
             Ok(feedback) => {
+                surface.flip_pending_since = None;
                 // wp_presentation: the frame is on screen now, so every callback
                 // collected for it gets its `presented` event.
                 //
@@ -2723,6 +2737,39 @@ fn frame_finish(
     // Repaint a touch before the next scanout so the buffer is ready in time.
     let delay = frame_duration.mul_f64(0.6);
     schedule_render(udev, node, crtc, delay);
+}
+
+/// How long an output with nothing to draw waits before rendering anyway. Redraws are
+/// event-driven; this only bounds the damage of a state change that forgot to nudge.
+const IDLE_HEARTBEAT: Duration = Duration::from_secs(1);
+
+/// Request a repaint of `outputs` (`None` = every live CRTC) without letting a burst of
+/// requests run the pipeline faster than the refresh rate: skipped while a queued flip's
+/// VBlank is about to render anyway, otherwise delayed until `last_render` + 0.6 frame --
+/// the same lead the VBlank handler uses. Content nudges (client commits, pointer motion,
+/// model changes) go through here; rare one-shot triggers use `nudge_all_renders`.
+pub(crate) fn nudge_paced(udev: &Rc<RefCell<UdevData>>, outputs: Option<&[Output]>) {
+    let now = Instant::now();
+    let targets: Vec<(DrmNode, crtc::Handle, Duration)> = {
+        let Ok(guard) = udev.try_borrow() else { return };
+        guard
+            .backends
+            .iter()
+            .flat_map(|(node, backend)| backend.surfaces.iter().map(move |(crtc, s)| (*node, *crtc, s)))
+            .filter(|(_, _, s)| !s.power_off)
+            .filter(|(_, _, s)| outputs.is_none_or(|list| list.contains(&s.output)))
+            .filter(|(_, _, s)| {
+                !s.flip_pending_since.is_some_and(|t| now.duration_since(t) < s.frame_duration * 4)
+            })
+            .map(|(node, crtc, s)| {
+                let due = s.last_render + s.frame_duration.mul_f64(0.6);
+                (node, crtc, due.saturating_duration_since(now))
+            })
+            .collect()
+    };
+    for (node, crtc, delay) in targets {
+        schedule_render(udev, node, crtc, delay);
+    }
 }
 
 /// Force an immediate repaint of every live CRTC. Used by screencopy: a capture

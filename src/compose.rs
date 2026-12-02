@@ -562,6 +562,15 @@ where
     };
     let Some(geo) = state.space.output_geometry(output) else { return Vec::new() };
     let maximized = state.stack_views.iter().any(|v| v.monitor == monitor_id && v.maximized);
+    if !state.stack_views.iter().any(|v| v.monitor == monitor_id) {
+        // Nothing to mark: only drop marks left over from a stack that just went away.
+        let mut buffers = state.stack_buffers.borrow_mut();
+        if !buffers.is_empty() {
+            let name = output.name();
+            buffers.retain(|(n, _), _| *n != name);
+        }
+        return Vec::new();
+    }
     let name = output.name();
     let palette = crate::bar_runtime::bar_palette(
         state.theme(),

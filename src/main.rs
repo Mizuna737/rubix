@@ -50,6 +50,7 @@ mod pointer_bindings;
 mod pointer_drag;
 mod pointer_input;
 mod edid;
+mod color_math;
 mod wallpaper;
 mod focus;
 mod grabs;
@@ -919,6 +920,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .insert_source(rx, |event, _, data: &mut RubixState| {
                 if let channel::Event::Msg(message) = event {
                     data.wallpaper.receive_prefetch(message);
+                    data.nudge_paced_all();
                 }
             })
             .is_ok()
@@ -1014,6 +1016,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = data.display_handle.flush_clients();
         // Before the snapshot below, so a layer change it causes is in it.
         if data.layers_dirty || data.ipc_dirty {
+            // Focus, layout and window-set changes restyle borders and move windows
+            // without any client committing.
+            data.nudge_paced_all();
             data.layers_dirty = false;
             data.layers_sync(false);
         }
@@ -1047,6 +1052,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // over IPC, and on every slideshow advance -- never on every frame.
         if let Some((path, theme)) = data.wallpaper.take_theme_update() {
             data.apply_theme_update(&path, &theme, ipc_clients.as_ref());
+            data.nudge_paced_all();
         }
         // State events for addons: drained every cycle, one line each, in order.
         if !data.pending_ipc_events.is_empty() {
