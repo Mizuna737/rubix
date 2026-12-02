@@ -2220,13 +2220,23 @@ impl RubixState {
     /// Returns the SHORTEST interval across live effects -- with mixed rates
     /// the fastest one sets the cadence and the slower ones quantise
     /// themselves out via `RingInputs`.
-    pub(crate) fn border_tick_interval(&self) -> Option<std::time::Duration> {
+    pub(crate) fn border_tick_interval(
+        &self,
+        output: &smithay::output::Output,
+    ) -> Option<std::time::Duration> {
         if !self.config.decoration.any_effect {
             return None;
         }
         let mut fastest: Option<u32> = None;
-        for id in self.windows.keys() {
+        for (id, window) in &self.windows {
             if self.fullscreen_windows.contains(id) {
+                continue;
+            }
+            // Only windows drawn on this output can want it repainted: the
+            // tick used to be global, so every output (the strip included)
+            // re-rendered at the effect rate for any animated window anywhere,
+            // even ones scrolled out of view.
+            if !self.space.outputs_for_element(window).contains(output) {
                 continue;
             }
             // Menus and tooltips carry no border, so nothing about them can

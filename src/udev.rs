@@ -1576,7 +1576,7 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     // dropped: `border_tick_interval` takes `&self` on `RubixState`, and
     // reading it later would fight the same borrow discipline this whole
     // function already respects for `surface`/`guard`.
-    let border_tick = data.border_tick_interval();
+    let border_tick = data.border_tick_interval(&surface.output);
 
     surface.last_render = Instant::now();
     let result = render_surface(surface, &mut renderer, data);
