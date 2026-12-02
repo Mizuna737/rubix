@@ -2054,6 +2054,7 @@ mod tests {
             blur_radius: 0,
             result: decode_file(&fixture("sdr16.avif"), 1.0, 0).map(Wallpaper::new),
             palette: None,
+            initial: false,
         });
         assert!(manager.advance_slideshow(Instant::now() + Duration::from_secs(2)));
         assert!(!manager.output_has_hdr("DP-3"), "now on the SDR image");
@@ -2075,6 +2076,7 @@ mod tests {
             blur_radius: 0,
             result: decode_file(&fixture("sdr16.avif"), 0.5, 0).map(Wallpaper::new),
             palette: None,
+            initial: false,
         });
         assert!(manager.prefetch.is_none(), "stale gain must not be queued");
     }
@@ -2098,6 +2100,7 @@ mod tests {
             blur_radius: 0,
             result: Err("not an image".into()),
             palette: None,
+            initial: false,
         });
         let slideshow = manager.slideshow.as_ref().unwrap();
         assert_eq!(slideshow.entries.len(), 2);
@@ -2120,6 +2123,7 @@ mod tests {
             blur_radius: 0,
             result: decode_file(&fixture("sdr16.avif"), 1.0, 0).map(Wallpaper::new),
             palette: None,
+            initial: false,
         });
         manager.advance_slideshow(Instant::now() + Duration::from_secs(2));
         assert_eq!(manager.loaded.len(), 1, "the previous image must be evicted");
@@ -2155,6 +2159,7 @@ mod tests {
             blur_radius: 0,
             result: decode_file(&fixture("sdr16.avif"), 1.0, 0).map(Wallpaper::new),
             palette: None,
+            initial: false,
         });
         assert!(manager.advance_slideshow(Instant::now() + Duration::from_secs(2)));
         assert_eq!(manager.slideshow.as_ref().unwrap().index, 1);
