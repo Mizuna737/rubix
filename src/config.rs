@@ -2553,12 +2553,12 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bin
     let mut keysym = None;
 
     for token in chord.split('+').map(str::trim) {
-        match token.to_ascii_lowercase().as_str() {
-            "super" | "logo" | "mod4" | "meta" => logo = true,
-            "alt" | "mod1" => alt = true,
-            "ctrl" | "control" => ctrl = true,
-            "shift" => shift = true,
-            _ => {
+        match crate::emit_key::RealMod::parse(token) {
+            Some(crate::emit_key::RealMod::Logo) => logo = true,
+            Some(crate::emit_key::RealMod::Alt) => alt = true,
+            Some(crate::emit_key::RealMod::Ctrl) => ctrl = true,
+            Some(crate::emit_key::RealMod::Shift) => shift = true,
+            None => {
                 if let Some(bit) = vmod_names.bit(token) {
                     vmods |= 1u64 << bit;
                     continue;

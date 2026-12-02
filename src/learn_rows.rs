@@ -226,13 +226,7 @@ pub(crate) struct ParsedTrigger {
 }
 
 fn canonical_mod(token: &str) -> Option<&'static str> {
-    match token.to_ascii_lowercase().as_str() {
-        "super" | "logo" | "mod4" | "meta" => Some("Super"),
-        "alt" | "mod1" => Some("Alt"),
-        "ctrl" | "control" => Some("Control"),
-        "shift" => Some("Shift"),
-        _ => None,
-    }
+    crate::emit_key::RealMod::parse(token).map(crate::emit_key::RealMod::canonical)
 }
 
 const GESTURE_SUFFIXES: &[&str] = &["Tap", "LongTap", "DoubleTap"];

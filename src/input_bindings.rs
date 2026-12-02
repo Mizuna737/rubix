@@ -30,7 +30,6 @@ const GLOBAL_SCOPE: u32 = 0xFFFF;
 const MAX_BINDINGS_PER_SCOPE: usize = 0xFFFF;
 
 /// The real modifier tokens a virtual modifier may not shadow.
-pub const REAL_MODIFIER_TOKENS: &[&str] = &["super", "logo", "mod4", "meta", "alt", "mod1", "ctrl", "control", "shift"];
 
 /// Which device a `[keybinds.device."..."]` table applies to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,7 +131,7 @@ fn parse_modifier_table(raw: HashMap<String, RawModifier>, table: &str, problems
         };
         let lower = name.trim().to_ascii_lowercase();
         let valid = !lower.is_empty() && lower.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !valid || REAL_MODIFIER_TOKENS.contains(&lower.as_str()) {
+        if !valid || crate::emit_key::RealMod::TOKENS.contains(&lower.as_str()) {
             problems.push(format!("{table}: '{name}' (for key '{key}') is not a usable modifier name; ignoring it"));
             continue;
         }
@@ -296,12 +295,12 @@ pub fn parse_gesture_trigger(text: &str, vmods: &VirtualMods) -> Result<Trigger,
     let mut trigger = Trigger { logo: false, alt: false, ctrl: false, shift: false, vmods: 0, code: 0, gesture, depth };
     let mut code = None;
     for token in chord.split('+').map(str::trim) {
-        match token.to_ascii_lowercase().as_str() {
-            "super" | "logo" | "mod4" | "meta" => trigger.logo = true,
-            "alt" | "mod1" => trigger.alt = true,
-            "ctrl" | "control" => trigger.ctrl = true,
-            "shift" => trigger.shift = true,
-            _ => {
+        match crate::emit_key::RealMod::parse(token) {
+            Some(crate::emit_key::RealMod::Logo) => trigger.logo = true,
+            Some(crate::emit_key::RealMod::Alt) => trigger.alt = true,
+            Some(crate::emit_key::RealMod::Ctrl) => trigger.ctrl = true,
+            Some(crate::emit_key::RealMod::Shift) => trigger.shift = true,
+            None => {
                 if let Some(bit) = vmods.bit(token) {
                     trigger.vmods |= 1u64 << bit;
                 } else if let Some(c) = key_code(token) {

@@ -115,12 +115,12 @@ pub fn parse_pointer_trigger(text: &str, vmods: &VirtualMods) -> Option<Result<P
     let trigger = trigger_token(&tokens.last()?.to_ascii_lowercase())?;
     let mut parsed = ParsedPointer { logo: false, alt: false, ctrl: false, shift: false, vmods: 0, trigger };
     for token in &tokens[..tokens.len() - 1] {
-        match token.to_ascii_lowercase().as_str() {
-            "super" | "logo" | "mod4" | "meta" => parsed.logo = true,
-            "alt" | "mod1" => parsed.alt = true,
-            "ctrl" | "control" => parsed.ctrl = true,
-            "shift" => parsed.shift = true,
-            _ => match vmods.bit(token) {
+        match crate::emit_key::RealMod::parse(token) {
+            Some(crate::emit_key::RealMod::Logo) => parsed.logo = true,
+            Some(crate::emit_key::RealMod::Alt) => parsed.alt = true,
+            Some(crate::emit_key::RealMod::Ctrl) => parsed.ctrl = true,
+            Some(crate::emit_key::RealMod::Shift) => parsed.shift = true,
+            None => match vmods.bit(token) {
                 Some(bit) => parsed.vmods |= 1u64 << bit,
                 None => return Some(Err(format!("unknown modifier '{token}' in '{text}'"))),
             },
