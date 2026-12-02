@@ -157,9 +157,8 @@ where
             include_wallpaper: false,
             cursor: crate::compose::CursorMode::Hidden,
             suppress_chrome: false,
+            include_tweens: false,
         },
-        Vec::new(),
-        Vec::new(),
     );
 
     render_and_readback(renderer, cache, skip_if_undamaged, phys, &elements)

@@ -1,11 +1,9 @@
-use std::time::Duration;
 
 use smithay::{
     backend::{
         renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
         winit::{self, WinitEvent},
     },
-    desktop::layer_map_for_output,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
     utils::{Rectangle, Transform},
@@ -93,22 +91,6 @@ pub fn init_winit(
                     // wallpaper beneath the tiled windows.
                     let scale = 1.0_f64;
 
-                    // Decorated ghost + reveal-tween elements, built from
-                    // `active_ghosts`/`active_scales` (populated by
-                    // `step_animations` above, same frame). Rendered between
-                    // top/overlay and the space so tween windows stay above
-                    // tiled windows but below chrome-style layer surfaces. See
-                    // `tween_elements` for the coordinate-space caveat (`pos`
-                    // is not region-local, same as this replaced).
-                    let (tween_elements, tween_backdrops) = crate::rounding::tween_elements(
-                        data,
-                        renderer,
-                        &output,
-                        scale,
-                        crate::rounding::SpaceMode::Fixed(crate::rounding::RoundMode::Plain),
-                        false,
-                    );
-
                     // winit is the dev backend: no HDR output, no capture, so
                     // the wallpaper is drawn plainly. An HDR image here is not
                     // tone-mapped (`tonemap: false`) -- the nested window has
@@ -127,9 +109,8 @@ pub fn init_winit(
                                 include_wallpaper: true,
                                 cursor: crate::compose::CursorMode::Global,
                                 suppress_chrome: false,
+                                include_tweens: true,
                             },
-                            tween_elements,
-                            tween_backdrops,
                         );
 
                     damage_tracker
@@ -148,27 +129,7 @@ pub fn init_winit(
                     crate::screencopy::fulfill_pending(data, renderer, &output);
                 }
 
-                data.space.elements().for_each(|window| {
-                    window.send_frame(
-                        &output,
-                        data.start_time.elapsed(),
-                        Some(Duration::ZERO),
-                        |_, _| Some(output.clone()),
-                    )
-                });
-                // Layer-shell surfaces (waybar, etc.) need frame callbacks too,
-                // or they paint their first buffer and freeze.
-                {
-                    let map = layer_map_for_output(&output);
-                    for layer in map.layers() {
-                        layer.send_frame(
-                            &output,
-                            data.start_time.elapsed(),
-                            Some(Duration::ZERO),
-                            |_, _| Some(output.clone()),
-                        );
-                    }
-                }
+                crate::udev::send_frames(&data.space, &output, data.start_time.elapsed());
 
                 data.space.refresh();
                 data.popups.cleanup();

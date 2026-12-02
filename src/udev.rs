@@ -59,13 +59,13 @@ use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::utils::select_dmabuf_feedback;
 use smithay::backend::renderer::utils::{with_renderer_surface_state, DamageBag};
 use smithay::backend::renderer::element::{
-    Element, Id, Kind, RenderElement, RenderElementPresentationState,
+    Id, Kind, RenderElementPresentationState,
     RenderElementStates, RenderingReason, default_primary_scanout_output_compare,
 };
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture, Uniform};
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiRenderer};
-use smithay::backend::renderer::{Bind, Color32F, Frame, ImportDma, Offscreen, Renderer};
+use smithay::backend::renderer::{Bind, ImportDma, Offscreen, Renderer};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{all_gpus, primary_gpu, UdevBackend, UdevEvent};
@@ -81,7 +81,7 @@ use smithay::desktop::space::SpaceRenderElements;
 use smithay::desktop::utils::{
     surface_primary_scanout_output, update_surface_primary_scanout_output, OutputPresentationFeedback,
 };
-use smithay::desktop::{layer_map_for_output, Window};
+use smithay::desktop::{layer_map_for_output, Space, Window};
 use smithay::output::{Mode as WlMode, Output, PhysicalProperties, Subpixel};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay::wayland::seat::WaylandFocus;
@@ -94,7 +94,7 @@ use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::utils::{
-    Buffer as BufferCoord, DeviceFd, Physical, Point, Rectangle, Scale, Size, Transform,
+    Buffer as BufferCoord, DeviceFd, Physical, Point, Rectangle, Size, Transform,
 };
 
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
@@ -263,25 +263,13 @@ pub(crate) struct SurfaceData {
     /// `surface` borrow `udev_data.backends` -- disjoint fields, but a bare
     /// `&mut UdevData` here would re-merge them). `None` only until the first
     /// successful compile; `Some` forever after (compile failure is handled
-    /// by returning an `Err` from `render_surface_hdr` and falling back to
+    /// by returning an `Err` from `ensure_hdr_resources` and falling back to
     /// SDR for that frame, WITHOUT caching a failure -- see there).
     hdr_shaders: Option<HdrShaders>,
     /// HDR Phase 2 linear offscreen + its damage tracker, sized to the
     /// output's current mode. Re-created only when the mode size changes
-    /// (`render_surface_hdr`'s resize check) -- never per frame.
+    /// (`ensure_hdr_resources`'s resize check) -- never per frame.
     hdr_offscreen: Option<HdrOffscreen>,
-    /// Damage tracking for the HDR composite, which `DrmOutput::render_frame`
-    /// cannot do for us: it only ever sees the finished offscreen, not the
-    /// elements that went into it.
-    ///
-    /// Without this the HDR path never came to rest. `encode_pass` built its
-    /// texture element with a fresh `Id` every frame, so `render_frame` always
-    /// found damage, always queued a flip, and the flip's VBlank always
-    /// scheduled another render -- a full-output composite every vblank on a
-    /// completely idle desktop. SDR never had the problem because its elements
-    /// carry stable ids and an idle frame reports no damage, which is exactly
-    /// why HDR measured several times dearer.
-    hdr_damage_tracker: Option<OutputDamageTracker>,
     /// Stable id for the encode element, minted once per surface.
     hdr_encode_id: Id,
     /// Damage accumulated into the offscreen, handed to the encode element so
@@ -459,7 +447,7 @@ fn get_surface_dmabuf_feedback(
 struct HdrOffscreen {
     texture: GlesTexture,
     /// Buffer-space size the texture was created at (mode.size verbatim --
-    /// see `render_surface_hdr`'s resize check for why not
+    /// see `ensure_hdr_resources`'s resize check for why not
     /// `current_transform().transform_size(mode.size)`).
     size: Size<i32, BufferCoord>,
     /// Drives the decode pass (`OutputDamageTracker::new`, `Transform::
@@ -468,6 +456,18 @@ struct HdrOffscreen {
     /// `copy_output` for the proven prior art of this exact "re-render into
     /// an offscreen of output size" pattern).
     damage_tracker: OutputDamageTracker,
+}
+
+impl HdrOffscreen {
+    /// Forget what the offscreen was last known to hold, so the next decode
+    /// pass repaints and reports the whole output.
+    fn reset_tracker(&mut self) {
+        self.damage_tracker = OutputDamageTracker::new(
+            Size::<i32, Physical>::from((self.size.w, self.size.h)),
+            1.0,
+            Transform::Normal,
+        );
+    }
 }
 
 /// Entry point for the TTY/DRM backend. Mirrors `winit::init_winit`'s signature
@@ -1178,7 +1178,6 @@ fn connector_connected(
             hdr_capable: output_hdr,
             hdr_shaders: None,
             hdr_offscreen: None,
-            hdr_damage_tracker: None,
             hdr_encode_id: Id::new(),
             hdr_encode_damage: DamageBag::default(),
             hdr_last_nits: None,
@@ -1638,25 +1637,8 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
         || (border_tick.is_some() && !matches!(&result, Ok(true)));
 
     let frame_duration = surface.frame_duration;
-    // Send frame callbacks so clients keep producing content.
-    let start = data.start_time;
     let output = surface.output.clone();
-    data.space.elements().for_each(|window| {
-        window.send_frame(&output, start.elapsed(), Some(Duration::ZERO), |_, _| {
-            Some(output.clone())
-        })
-    });
-    // Layer-shell surfaces (waybar, etc.) need frame callbacks too, or they
-    // paint their first buffer and freeze -- they're rendered above but were
-    // never told to produce their next frame.
-    {
-        let map = layer_map_for_output(&output);
-        for layer in map.layers() {
-            layer.send_frame(&output, start.elapsed(), Some(Duration::ZERO), |_, _| {
-                Some(output.clone())
-            });
-        }
-    }
+    send_frames(&data.space, &output, data.start_time.elapsed());
 
     drop(guard);
 
@@ -1692,6 +1674,51 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     }
 }
 
+/// The plain z-ordered element list for `output`: what the SDR path hands to
+/// `render_frame` and the HDR fast path decodes with one renderer-wide program.
+fn build_sdr_elements<'a>(
+    state: &RubixState,
+    renderer: &mut RubixRenderer<'a>,
+    output: &Output,
+    hdr_output: bool,
+    sdr_tonemap: bool,
+    suppress_chrome: bool,
+) -> Vec<RubixRenderElement<RubixRenderer<'a>>> {
+    // Rounding needs to know which texture program each window element would
+    // otherwise be drawn with, because there is only one program slot per draw.
+    // On an `hdr = true` output this whole element list is drawn by
+    // `hdr_decode_pass` with the SDR decode installed renderer-wide, so a
+    // rounded element must use the rounding variant of *that* decode rather
+    // than the plain one. (The HDR-content path does its own, per-window
+    // tagging in `gather_hdr_composite_elements`.)
+    let space_mode = if hdr_output {
+        crate::rounding::SpaceMode::Fixed(RoundMode::Decode(DecodeKind::Sdr))
+    } else if sdr_tonemap {
+        crate::rounding::SpaceMode::TonemapSdr
+    } else {
+        crate::rounding::SpaceMode::Fixed(RoundMode::Plain)
+    };
+
+    // Ghost + reveal-tween elements are built inside compose from
+    // `active_ghosts`/`active_scales` (populated by `step_animations` right
+    // before this call, same frame), between top/overlay and the space. See
+    // `tween_elements` for the coordinate-space caveat.
+    crate::compose::compose_output_elements(
+        state,
+        renderer,
+        output,
+        crate::compose::ComposeOptions {
+            scale: 1.0,
+            space_mode,
+            wrap: crate::compose::WrapMode::Sdr { tonemap: sdr_tonemap },
+            include_wallpaper: true,
+            include_tweens: true,
+            cursor: crate::compose::CursorMode::OutputLocal,
+            suppress_chrome,
+        },
+    )
+}
+
 /// The pure scan-out step, factored out so `render` can hold disjoint borrows of
 /// the GPU manager (via `renderer`) and the surface at once. Returns whether a
 /// flip was queued (i.e. there was damage to present).
@@ -1707,7 +1734,6 @@ fn render_surface(
     // ~L599-656), which would double-render every layer surface if combined
     // with our own pass below. `Space::render_elements_for_region` gives the
     // space's contribution alone.
-    let scale = 1.0_f64;
 
     // Cheap (no renderer work), computed once and reused for cursor
     // suppression, chrome clearing, connector color state, and the HDR
@@ -1723,54 +1749,8 @@ fn render_surface(
     //
     // Only for `!surface.hdr`: an HDR output has the linear pipeline and does
     // this properly through the decode/encode passes instead.
-    let sdr_tonemap =
-        sdr_tonemap_needed(surface.hdr, output_has_hdr_content(state, &surface.output));
-
-    // Rounding needs to know which texture program each window element would
-    // otherwise be drawn with, because there is only one program slot per draw.
-    // On an `hdr = true` output this whole element list is drawn by
-    // `render_surface_hdr` with the SDR decode installed renderer-wide, so a
-    // rounded element must use the rounding variant of *that* decode rather
-    // than the plain one. (The z-run path below does its own, per-window
-    // tagging -- this branch only ever runs when no HDR client is present.)
-    let space_mode = if surface.hdr {
-        crate::rounding::SpaceMode::Fixed(RoundMode::Decode(DecodeKind::Sdr))
-    } else if sdr_tonemap {
-        crate::rounding::SpaceMode::TonemapSdr
-    } else {
-        crate::rounding::SpaceMode::Fixed(RoundMode::Plain)
-    };
-
-    // Decorated ghost + reveal-tween elements, built from `active_ghosts`/
-    // `active_scales` (populated by `step_animations` right before this call,
-    // same frame). Rendered between top/overlay and the space so tween
-    // windows stay above tiled windows but below chrome-style layer surfaces.
-    // See `tween_elements` for the coordinate-space caveat (`pos` is not
-    // region-local).
-    let (tween_elements, tween_backdrops) = crate::rounding::tween_elements(
-        state,
-        renderer,
-        &surface.output,
-        scale,
-        space_mode,
-        sdr_tonemap,
-    );
-
-    let elements: Vec<RubixRenderElement<RubixRenderer<'_>>> = crate::compose::compose_output_elements(
-        &*state,
-        renderer,
-        &surface.output,
-        crate::compose::ComposeOptions {
-            scale,
-            space_mode,
-            wrap: crate::compose::WrapMode::Sdr { tonemap: sdr_tonemap },
-            include_wallpaper: true,
-            cursor: crate::compose::CursorMode::OutputLocal,
-            suppress_chrome: fullscreen_kind.is_some(),
-        },
-        tween_elements,
-        tween_backdrops,
-    );
+    let has_hdr_content = output_has_hdr_content(state, &surface.output);
+    let sdr_tonemap = sdr_tonemap_needed(surface.hdr, has_hdr_content);
 
     // Track when exclusive fullscreen last went away, independent of whether a
     // colour change is wanted right now -- a manual HDR toggle seconds later
@@ -1890,8 +1870,8 @@ fn render_surface(
     // renderer work) run first so the common case (no HDR content anywhere,
     // e.g. every normal desktop frame) takes the exact proven fast path with
     // zero extra cost. Only when it's actually needed is the more expensive
-    // per-window gather (`gather_hdr_composite_elements`) done and the z-run
-    // decode (`render_surface_hdr_zrun`) used instead.
+    // per-window gather (`gather_hdr_composite_elements`) done and per-element
+    // programs used instead of the one renderer-wide decode.
     // The HDR composite path renders into a 16F offscreen and hands
     // `render_frame` a single texture element, which makes direct scanout
     // structurally impossible. Under exclusive fullscreen the connector
@@ -1920,82 +1900,79 @@ fn render_surface(
     //                   would misrender badly. It MUST go through decode+encode.
     let fullscreen_needs_conversion = matches!(fullscreen_kind, Some(DecodeKind::WindowsScrgb));
     if surface.hdr && (fullscreen_kind.is_none() || fullscreen_needs_conversion) {
-        // Ask whether anything actually changed before compositing.
+        // `DrmOutput::render_frame` cannot say whether anything changed on this
+        // path: it only ever sees the finished offscreen as one texture
+        // element. So the decode pass itself reports the damage: the list is
+        // built once and rendered through the offscreen's own damage tracker,
+        // which draws only what changed (opaque-culled) and returns the
+        // damage that drives both the encode pass and the "nothing changed"
+        // early return. An idle desktop costs a geometry walk, and an
+        // animated border costs its edge strips, not a full 4K redraw.
         //
-        // `DrmOutput::render_frame` cannot answer this for the HDR path: it
-        // only ever sees the finished offscreen as one texture element, never
-        // the elements that went into it. So the HDR path has to do its own
-        // element-level damage tracking, and until now it did none -- which is
-        // why it never came to rest. The encode element carried a fresh `Id`
-        // every frame, so `render_frame` always found damage, always queued a
-        // flip, and the flip's VBlank always scheduled another render: a
-        // full-output composite every vblank on an idle desktop.
-        //
-        // `damage_output` computes the damage without drawing anything, so an
-        // unchanged frame costs a geometry walk instead of a 16-bit float
-        // composite plus an encode pass.
-        let tracker = surface
-            .hdr_damage_tracker
-            .get_or_insert_with(|| OutputDamageTracker::from_output(&surface.output));
-        // A change in SDR white repaints everything, for the reason on
-        // `hdr_last_nits`. Checked before the damage query so the query still
-        // runs and keeps its own bookkeeping in step.
-        let nits_changed = surface.hdr_last_nits != Some(state.sdr_white_nits);
-        let hdr_damage: Option<Vec<Rectangle<i32, Physical>>> = match tracker.damage_output(1, &elements) {
-            Ok((Some(damage), _)) if !damage.is_empty() => Some(damage.clone()),
-            Ok(_) => None,
-            Err(err) => {
-                // No mode: nothing sensible to draw. Treat as no damage rather
-                // than compositing blind.
-                tracing::warn!("HDR damage query failed on {:?}: {err:?}", surface.output.name());
-                None
-            }
-        };
-        let output_size = surface
-            .output
-            .current_mode()
-            .map(|m| Size::<i32, Physical>::from((m.size.w, m.size.h)));
-        let hdr_damage = match (nits_changed, output_size) {
-            (true, Some(size)) => Some(vec![Rectangle::new(Point::from((0, 0)), size)]),
-            _ => hdr_damage,
-        };
-        let Some(hdr_damage) = hdr_damage else {
-            // Nothing changed. No flip, so the caller arms a heartbeat instead
-            // of being woken by a VBlank -- the render loop comes to rest.
-            //
-            // Presentation feedback is deliberately left alone: it is only
-            // taken when a frame is actually being built, so there is nothing
-            // here to present or discard, and taking it just to discard it
-            // would destroy callbacks a later frame will honour.
-            return Ok(false);
-        };
-        // Buffer coordinates for the encode element. The offscreen is the
-        // output's own size at scale 1, so this is a relabel, not a transform.
-        surface.hdr_encode_damage.add(
-            hdr_damage
-                .iter()
-                .map(|r| Rectangle::<i32, BufferCoords>::new(
-                    (r.loc.x, r.loc.y).into(),
-                    (r.size.w, r.size.h).into(),
-                )),
-        );
-        // Built up front so a failure inside the HDR pipeline still leaves
-        // something to discard -- see the `.take()` in `encode_pass`.
-        let mut hdr_feedback = Some(take_frame_feedback(state, &surface.output, None));
-        surface.hdr_last_nits = Some(state.sdr_white_nits);
-        let hdr_result = if output_has_hdr_content(state, &surface.output) {
-            let composite_elements =
-                gather_hdr_composite_elements(state, renderer, &surface.output, scale, sdr_tonemap);
-            render_surface_hdr_zrun(surface, renderer, &composite_elements, state.sdr_white_nits, &mut hdr_feedback)
+        // Elements carry their own decode program when HDR content is present
+        // (each draws through its own `RoundedElement`, so z-order is kept
+        // exactly and there is no per-run program swap to partition for);
+        // otherwise one SDR decode is installed for the whole pass.
+        let hdr_elements = if has_hdr_content {
+            gather_hdr_composite_elements(state, renderer, &surface.output, 1.0, sdr_tonemap)
         } else {
-            render_surface_hdr(surface, renderer, &elements, state.sdr_white_nits, &mut hdr_feedback)
+            build_sdr_elements(
+                state,
+                renderer,
+                &surface.output,
+                true,
+                sdr_tonemap,
+                fullscreen_kind.is_some(),
+            )
         };
-        // Anything still here was never queued. Discard explicitly: the SDR
-        // fallback below builds its own, and a silently dropped callback leaves
-        // the client waiting forever.
-        if let Some(mut leftover) = hdr_feedback.take() {
-            leftover.discarded();
-        }
+        // A change in SDR white repaints everything, for the reason on
+        // `hdr_last_nits`.
+        let nits_changed = surface.hdr_last_nits != Some(state.sdr_white_nits);
+        let hdr_result = match ensure_hdr_resources(surface, renderer) {
+            Ok(shaders) => hdr_decode_pass(
+                surface,
+                renderer,
+                &shaders,
+                &hdr_elements,
+                state.sdr_white_nits,
+                has_hdr_content,
+                nits_changed,
+            )
+            .and_then(|damage| {
+                let Some(damage) = damage else {
+                    // Nothing changed. No flip, so the caller arms a heartbeat
+                    // instead of being woken by a VBlank -- the render loop
+                    // comes to rest. Presentation feedback is deliberately left
+                    // alone: it is only taken when a frame is actually being
+                    // built, and taking it just to discard it would destroy
+                    // callbacks a later frame will honour.
+                    return Ok(false);
+                };
+                // Buffer coordinates for the encode element. The offscreen is
+                // the output's own size at scale 1, so this is a relabel, not a
+                // transform.
+                surface.hdr_encode_damage.add(damage.iter().map(|r| {
+                    Rectangle::<i32, BufferCoords>::new(
+                        (r.loc.x, r.loc.y).into(),
+                        (r.size.w, r.size.h).into(),
+                    )
+                }));
+                surface.hdr_last_nits = Some(state.sdr_white_nits);
+                // Taken only now that there is a frame to present; kept in an
+                // Option so a failure inside `encode_pass` still leaves
+                // something to discard -- see the `.take()` there.
+                let mut hdr_feedback = Some(take_frame_feedback(state, &surface.output, None));
+                let presented = encode_pass(surface, renderer, &shaders, &mut hdr_feedback);
+                // Anything still here was never queued. Discard explicitly: the
+                // SDR fallback below builds its own, and a silently dropped
+                // callback leaves the client waiting forever.
+                if let Some(mut leftover) = hdr_feedback.take() {
+                    leftover.discarded();
+                }
+                presented
+            }),
+            Err(err) => Err(err),
+        };
         match hdr_result {
             Ok(presented) => return Ok(presented),
             Err(err) => {
@@ -2006,6 +1983,17 @@ fn render_surface(
             }
         }
     }
+    // The SDR path below leaves the HDR offscreen untouched (fullscreen bypass
+    // or a failed frame), so its damage tracker would go on believing the
+    // offscreen still shows the last composite. Start over on the next one.
+    if surface.hdr {
+        if let Some(offscreen) = surface.hdr_offscreen.as_mut() {
+            offscreen.reset_tracker();
+        }
+    }
+
+    let elements =
+        build_sdr_elements(state, renderer, &surface.output, surface.hdr, sdr_tonemap, fullscreen_kind.is_some());
 
     // Let the primary plane take a fullscreen buffer whose format differs from
     // the swapchain's.
@@ -2104,30 +2092,13 @@ fn render_surface(
     // `render_surface`'s `Result<bool, _>` return type, which the HDR
     // early-returns above depend on. Feedback is sent only from this, the
     // plain `render_frame` path: the HDR composite path
-    // (`render_surface_hdr[_zrun]`) already returned above, and its output is
+    // (`hdr_decode_pass`) already returned above, and its output is
     // a single opaque texture element that can never be scanned out, so
     // there's nothing meaningful to select between there.
-    state.space.elements().for_each(|window| {
-        window.with_surfaces(|wl_surface, states| {
-            update_surface_primary_scanout_output(
-                wl_surface,
-                &surface.output,
-                states,
-                None,
-                &frame.states,
-                default_primary_scanout_output_compare,
-            );
-        });
-        if let Some(fb) = surface.dmabuf_feedback.as_ref() {
-            window.send_dmabuf_feedback(&surface.output, surface_primary_scanout_output, |wl_surface, _| {
-                select_dmabuf_feedback(wl_surface, &frame.states, &fb.render_feedback, &fb.scanout_feedback)
-            });
-        }
-    });
-    {
-        let map = layer_map_for_output(&surface.output);
-        for layer in map.layers() {
-            layer.with_surfaces(|wl_surface, states| {
+    // Windows and layer surfaces are different types with the same two calls.
+    macro_rules! update_scanout_feedback {
+        ($surf:expr) => {
+            $surf.with_surfaces(|wl_surface, states| {
                 update_surface_primary_scanout_output(
                     wl_surface,
                     &surface.output,
@@ -2138,11 +2109,17 @@ fn render_surface(
                 );
             });
             if let Some(fb) = surface.dmabuf_feedback.as_ref() {
-                layer.send_dmabuf_feedback(&surface.output, surface_primary_scanout_output, |wl_surface, _| {
+                $surf.send_dmabuf_feedback(&surface.output, surface_primary_scanout_output, |wl_surface, _| {
                     select_dmabuf_feedback(wl_surface, &frame.states, &fb.render_feedback, &fb.scanout_feedback)
                 });
             }
-        }
+        };
+    }
+    for window in state.space.elements() {
+        update_scanout_feedback!(window);
+    }
+    for layer in layer_map_for_output(&surface.output).layers() {
+        update_scanout_feedback!(layer);
     }
 
     if frame.is_empty {
@@ -2165,6 +2142,19 @@ fn render_surface(
 /// window's bbox must actually contain the whole output geometry, which is
 /// the same condition `DrmCompositor` requires for primary-plane promotion.
 /// Cheap -- no renderer work, just `Space`/surface-state lookups.
+/// Frame callbacks for every window and layer surface on `output`, so clients
+/// keep producing content. Layer surfaces (bars, wallpapers) need them too, or
+/// they paint their first buffer and freeze.
+pub(crate) fn send_frames(space: &Space<Window>, output: &Output, elapsed: Duration) {
+    space.elements().for_each(|window| {
+        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()))
+    });
+    let map = layer_map_for_output(output);
+    for layer in map.layers() {
+        layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+    }
+}
+
 /// Gather this frame's presentation-feedback callbacks for `output`.
 ///
 /// Every surface that contributed to the frame and whose primary scan-out
@@ -2317,7 +2307,7 @@ pub(crate) fn output_has_hdr_content(state: &RubixState, output: &Output) -> boo
 /// z-order as `render_surface`'s plain `elements` (cursor, overlay, top,
 /// ghosts, scaled, space, backdrops, bottom, background, wallpaper). Unlike
 /// the per-window gather this replaces, no element is tagged for a
-/// caller-side partition any more -- `render_surface_hdr_zrun` installs
+/// caller-side partition any more -- `hdr_decode_pass` installs
 /// nothing itself, so every element here must already carry its own decode
 /// program (see `RoundedElement`), installed via `draw`'s
 /// `gles.override_default_tex_program` call.
@@ -2353,23 +2343,12 @@ fn gather_hdr_composite_elements<'a>(
     // already logged the compile failure once.
     let round = crate::rounding::round_shaders(renderer.as_mut());
 
-    // Decorated ghost + reveal-tween elements. `SpaceMode::HdrComposite`
-    // resolves each to its own declared `DecodeKind` the same way an
-    // ordinary window is, rather than the fixed `Decode(Sdr)` this branch
-    // used to hardcode for ghosts -- full parity means a ghost or reveal
-    // copy of an HDR client must decode as HDR here too. `decorate_window`'s
-    // `needs_program` is unconditional under `HdrComposite`, so every
-    // returned element already carries its own program; nothing here needs
-    // to re-wrap them.
-    let (tween_elements, tween_backdrops) = crate::rounding::tween_elements(
-        state,
-        renderer,
-        output,
-        scale,
-        crate::rounding::SpaceMode::HdrComposite,
-        wallpaper_sdr_tonemap,
-    );
-
+    // Ghost + reveal-tween elements are built inside compose: under
+    // `SpaceMode::HdrComposite` each resolves to its own declared `DecodeKind`
+    // the same way an ordinary window does (a ghost or reveal copy of an HDR
+    // client must decode as HDR too), and `decorate_window`'s `needs_program`
+    // is unconditional, so they already carry their program and are not
+    // re-wrapped.
     let elements = crate::compose::compose_output_elements(
         state,
         renderer,
@@ -2380,19 +2359,17 @@ fn gather_hdr_composite_elements<'a>(
             wrap: crate::compose::WrapMode::HdrComposite { round: &round, wallpaper_sdr_tonemap },
             include_wallpaper: true,
             cursor: crate::compose::CursorMode::OutputLocal,
+            include_tweens: true,
             // No fullscreen suppression on this pass today -- exclusive
             // fullscreen takes the direct-scanout path instead.
             suppress_chrome: false,
         },
-        tween_elements,
-        tween_backdrops,
     );
     crate::decoration::prune_ring_cache(state);
     elements
 }
 
-/// Shared HDR resource prep for both the fast (`render_surface_hdr`) and
-/// slow (`render_surface_hdr_zrun`) decode paths: compile the two remaining HDR
+/// Shared HDR resource prep for the decode pass: compile the two remaining HDR
 /// shaders once (cached on `SurfaceData::hdr_shaders` forever after) and
 /// (re)allocate the linear 16F offscreen when the output's mode size has
 /// changed (or on first use) -- never per frame either way. Any failure
@@ -2527,155 +2504,67 @@ fn encode_pass(
     Ok(true)
 }
 
-/// HDR Phase 2/1b's fast-path linear-light pipeline for one `hdr = true`
-/// output with no HDR-declared surfaces on it -- the common case (plain
-/// desktop use). Single decode pass over the SAME `elements` `render_surface`
-/// already built, via `OutputDamageTracker::render_output`, with the
-/// renderer-global texture-program override set to `DECODE_SDR` (now
-/// carrying the `sdr_white_nits` uniform -- Phase 1b moved the BT.709-
-/// >BT.2020 + nits scaling out of the encode shader and into this one) and
-/// the solid-color transform set to `sdr_solid_transform(sdr_white_nits)`
-/// (ditto). Both overrides are cleared immediately after the render call,
-/// win or lose. Then the shared [`encode_pass`].
-fn render_surface_hdr<'a>(
+/// The decode half of the HDR pipeline: `elements` -> linear 16F offscreen,
+/// through the offscreen's own damage tracker (age 1, since the texture
+/// persists between frames). Returns the damage the tracker found, `None` when
+/// nothing changed (nothing was drawn). `force_full` repaints everything.
+///
+/// Solids are never HDR, so one renderer-wide solid-color transform
+/// (`sdr_solid_transform`, live nits) serves the whole pass. Texture programs
+/// come one of two ways:
+/// - `per_element_programs`: HDR content is present, so no single decode fits.
+///   Every element is a `RoundedElement` (or a shader-supplying type like
+///   `BorderRing`) built by `gather_hdr_composite_elements`, and installs its
+///   own program inside its own `draw`; this function installs none.
+/// - otherwise the SDR decode (carrying `sdr_white_nits`) is set renderer-wide
+///   around the render call.
+/// Both renderer-wide overrides are cleared afterwards, win or lose, so they
+/// never leak into the next frame or other outputs sharing this renderer.
+///
+/// Any failure resets the tracker: it records the new element state before
+/// drawing, so after an error it would claim an offscreen that was not updated.
+fn hdr_decode_pass<'a>(
     surface: &mut SurfaceData,
     renderer: &mut RubixRenderer<'a>,
+    shaders: &HdrShaders,
     elements: &[RubixRenderElement<RubixRenderer<'a>>],
     sdr_white_nits: f32,
-    feedback: &mut Option<OutputPresentationFeedback>,
-) -> Result<bool, String> {
-    let shaders = ensure_hdr_resources(surface, renderer)?;
-
-    // --- decode pass: elements -> linear 16F offscreen ----------------------
+    per_element_programs: bool,
+    force_full: bool,
+) -> Result<Option<Vec<Rectangle<i32, Physical>>>, String> {
     {
         let gles: &mut GlesRenderer = renderer.as_mut();
-        gles.set_default_tex_program_override(Some((
-            shaders.decode_sdr.clone(),
-            vec![Uniform::new("sdr_white_nits", sdr_white_nits)],
-        )));
+        if !per_element_programs {
+            gles.set_default_tex_program_override(Some((
+                shaders.decode_sdr.clone(),
+                vec![Uniform::new("sdr_white_nits", sdr_white_nits)],
+            )));
+        }
         gles.set_solid_color_transform(Some(Box::new(sdr_solid_transform(sdr_white_nits))));
     }
-    let decode_result: Result<(), String> = (|| {
-        let offscreen = surface.hdr_offscreen.as_mut().expect("just ensured above");
+    let offscreen = surface.hdr_offscreen.as_mut().expect("just ensured above");
+    if force_full {
+        offscreen.reset_tracker();
+    }
+    let result: Result<Option<Vec<Rectangle<i32, Physical>>>, String> = (|| {
         let mut fb = renderer
             .bind(&mut offscreen.texture)
             .map_err(|e| format!("HDR offscreen bind: {e:?}"))?;
         offscreen
             .damage_tracker
-            .render_output(renderer, &mut fb, 0, elements, [0.0, 0.0, 0.0, 1.0])
-            .map(|_| ())
+            .render_output(renderer, &mut fb, 1, elements, [0.0, 0.0, 0.0, 1.0])
+            .map(|r| r.damage.filter(|d| !d.is_empty()).cloned())
             .map_err(|e| format!("HDR decode render_output: {e:?}"))
     })();
-    // Always clear both overrides, win or lose -- they must never leak into
-    // the next frame or into other (non-HDR) outputs sharing this renderer
-    // (there is exactly one `GlesRenderer` behind `RubixRenderer<'_>` on
-    // Rubix's single-GPU zero-copy configuration).
     {
         let gles: &mut GlesRenderer = renderer.as_mut();
         gles.set_default_tex_program_override(None);
         gles.set_solid_color_transform(None);
     }
-    decode_result?;
-
-    encode_pass(surface, renderer, &shaders, feedback)
-}
-
-/// HDR Phase 1b's slow-path pipeline: used only when [`output_has_hdr_content`]
-/// found at least one HDR-declared surface on this output. Each surface is
-/// decoded through its own transfer function into a shared linear offscreen:
-///
-/// 1. Bind the offscreen and open ONE `MultiFrame`; set the SDR solid-color
-///    transform (live nits) for the whole pass -- solids are never HDR, so a
-///    single renderer-wide transform serves every element.
-/// 2. Clear once, then draw `elements` back-to-front. Each element installs
-///    its own texture program as part of its own `draw` (see
-///    `RoundedElement::draw`'s `swap_round_program`) -- this function does not
-///    touch the program slot itself at all.
-/// 3. Drop the frame -- which discards whatever program the last element left
-///    installed with it -- clear the solid transform, then the shared
-///    [`encode_pass`].
-///
-/// This was several render passes until the fork gained
-/// `MultiFrame::render_frame_mut`. Without it the override could only be set
-/// renderer-wide, so elements had to be grouped into maximal contiguous runs of
-/// equal `DecodeKind`, each run taking its own frame with its own override and
-/// only the first clearing. That machinery existed solely to work around the
-/// missing accessor and is gone; the ordering it went to some trouble to
-/// preserve is now just a single reverse.
-///
-/// The program itself now travels with the element instead: every element in
-/// `elements` is a `RoundedElement` (or a plain shader-supplying type like
-/// `BorderRing`) built by `gather_hdr_composite_elements`, and its own `draw`
-/// installs whatever program it was built with via
-/// `gles.override_default_tex_program` before painting. This function no
-/// longer touches that slot at all -- there is no renderer-level default
-/// program for this pass any more, so an element that carried none would
-/// simply inherit whatever the previous element left active.
-///
-/// Still draws every element with full damage: the offscreen is redrawn
-/// completely every frame. That is the remaining cost, and it is what makes
-/// HDR compositing several times dearer than SDR at idle -- see the
-/// damage-aware HDR work, which this collapse is the prerequisite for.
-fn render_surface_hdr_zrun<'a>(
-    surface: &mut SurfaceData,
-    renderer: &mut RubixRenderer<'a>,
-    elements: &[RubixRenderElement<RubixRenderer<'a>>],
-    sdr_white_nits: f32,
-    feedback: &mut Option<OutputPresentationFeedback>,
-) -> Result<bool, String> {
-    let shaders = ensure_hdr_resources(surface, renderer)?;
-
-    {
-        let gles: &mut GlesRenderer = renderer.as_mut();
-        gles.set_solid_color_transform(Some(Box::new(sdr_solid_transform(sdr_white_nits))));
+    if result.is_err() {
+        offscreen.reset_tracker();
     }
-    let decode_result: Result<(), String> = (|| {
-        let offscreen = surface.hdr_offscreen.as_mut().expect("just ensured above");
-        let mut fb = renderer
-            .bind(&mut offscreen.texture)
-            .map_err(|e| format!("HDR z-run offscreen bind: {e:?}"))?;
-        let size = Size::<i32, Physical>::from((offscreen.size.w, offscreen.size.h));
-        let full_rect = Rectangle::new(Point::from((0, 0)), size);
-
-        let mut frame = renderer
-            .render(&mut fb, size, Transform::Normal)
-            .map_err(|e| format!("HDR z-run render: {e:?}"))?;
-        frame
-            .clear(Color32F::new(0.0, 0.0, 0.0, 1.0), &[full_rect])
-            .map_err(|e| format!("HDR z-run clear: {e:?}"))?;
-
-        // Back-to-front. Each element installs its own decode program inside
-        // its own `draw` (see `RoundedElement::draw`'s `swap_round_program`)
-        // -- this loop no longer touches the program slot itself.
-        //
-        // This was several render passes until now: elements were grouped into
-        // maximal runs of equal DecodeKind and each run got its own frame with
-        // the decode installed renderer-wide, purely because the override could
-        // not be set per element -- `MultiFrame` did not expose the `GlesFrame`
-        // doing the work. Our fork patch adds `render_frame_mut`, so the
-        // program can be swapped between draws inside one frame and the run
-        // machinery has no reason to exist.
-        for elem in elements.iter().rev() {
-            let dst = elem.geometry(Scale::from(1.0));
-            let src = elem.src();
-            let damage = [Rectangle::new(Point::from((0, 0)), dst.size)];
-            let opaque_regions = elem.opaque_regions(Scale::from(1.0));
-            elem.draw(&mut frame, src, dst, &damage, &opaque_regions, None)
-                .map_err(|e| format!("HDR z-run draw: {e:?}"))?;
-        }
-        drop(frame);
-        Ok(())
-    })();
-    {
-        // The tex override now lives on the frame and dies with it. Only the
-        // solid transform is still renderer-wide: solids are never HDR, so one
-        // transform serves the whole pass.
-        let gles: &mut GlesRenderer = renderer.as_mut();
-        gles.set_solid_color_transform(None);
-    }
-    decode_result?;
-
-    encode_pass(surface, renderer, &shaders, feedback)
+    result
 }
 
 /// VBlank handler: a queued flip completed. Ack it to the `DrmOutput`, then
@@ -2802,7 +2691,7 @@ pub(crate) fn nudge_all_renders(udev: &Rc<RefCell<UdevData>>) {
 /// atomic commit); on resets the swapchain's buffer ages (forcing full damage
 /// on the next frame instead of trusting stale age tracking against a panel
 /// that was just dark) and clears the surface's cached `applied_connector_hdr`
-/// (plus `hdr_damage_tracker`), which makes `render_surface` treat the next
+/// (plus the HDR offscreen's damage tracker), which makes `render_surface` treat the next
 /// frame as a color-state change and re-run
 /// `set_hdr_output_properties`/`set_sdr_output_properties` through its normal
 /// compare-and-apply path -- no separate resume path, same one the initial
@@ -2847,14 +2736,14 @@ pub(crate) fn set_screen_power(
                     surface.color_state_deferred = false;
                     surface.color_state_failures = 0;
                     surface.color_state_failed_for = None;
-                    // The HDR encode path keeps its own damage tracker, separate
-                    // from the swapchain buffer ages reset above. It survived the
-                    // blank still believing the last frame's elements are on
-                    // screen, so `damage_output` would report nothing to do and
-                    // skip the encode on the first frame back. Dropping it makes
-                    // the `get_or_insert_with` in `render_surface` rebuild a fresh
-                    // tracker, which reports full damage.
-                    surface.hdr_damage_tracker = None;
+                    // The HDR offscreen's damage tracker is separate from the
+                    // swapchain buffer ages reset above. It survived the blank
+                    // still believing the last frame's elements are on screen, so
+                    // it would report nothing to do and skip the encode on the
+                    // first frame back. A fresh tracker reports full damage.
+                    if let Some(offscreen) = surface.hdr_offscreen.as_mut() {
+                        offscreen.reset_tracker();
+                    }
                     surface.power_off = new_power_off;
                     wake_targets.push((*node, *crtc));
                 } else {

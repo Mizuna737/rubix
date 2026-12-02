@@ -100,12 +100,52 @@ where
     }
 }
 
+/// Compositor chrome (bar, popups, cursor, indicators...) is never client HDR
+/// content, so on the composite pass it takes `Decode(Sdr)` at `white` nits; the
+/// SDR pass leaves it untouched.
+fn wrap_chrome<R>(
+    elems: Vec<RubixRenderElement<R>>,
+    wrap: &WrapMode<'_>,
+    scale: f64,
+    white: f32,
+) -> Vec<RubixRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem + GlesAccess,
+    R::TextureId: Texture + Clone + Send + 'static,
+    RubixRenderElement<R>: RenderElement<R>,
+{
+    match wrap {
+        WrapMode::HdrComposite { round, .. } => {
+            elems.into_iter().map(|e| wrap_decode(e, round, DecodeKind::Sdr, scale, white)).collect()
+        }
+        WrapMode::Sdr { .. } => elems,
+    }
+}
+
+/// A logical rect as physical pixels relative to `origin`. Both corners round
+/// independently so neighbours keep a shared edge; each side is at least 1px.
+fn physical_rect(
+    origin: smithay::utils::Point<i32, smithay::utils::Logical>,
+    (x, y, w, h): (i32, i32, i32, i32),
+    scale: f64,
+) -> smithay::utils::Rectangle<i32, smithay::utils::Physical> {
+    use smithay::utils::{Point, Rectangle, Size};
+    let x0 = ((x - origin.x) as f64 * scale).round() as i32;
+    let y0 = ((y - origin.y) as f64 * scale).round() as i32;
+    let x1 = ((x + w - origin.x) as f64 * scale).round() as i32;
+    let y1 = ((y + h - origin.y) as f64 * scale).round() as i32;
+    Rectangle::new(Point::from((x0, y0)), Size::from(((x1 - x0).max(1), (y1 - y0).max(1))))
+}
+
 pub(crate) struct ComposeOptions<'a> {
     pub scale: f64,
     pub space_mode: SpaceMode,
     /// How layer-shell and wallpaper elements are wrapped before entering the
     /// list.
     pub wrap: WrapMode<'a>,
+    /// Ghost and reveal-tween windows (see `rounding::tween_elements`). Only the
+    /// live outputs draw them; captures show the settled scene.
+    pub include_tweens: bool,
     /// False only for portal capture, which appends no wallpaper today.
     pub include_wallpaper: bool,
     pub cursor: CursorMode,
@@ -119,8 +159,6 @@ pub(crate) fn compose_output_elements<R>(
     renderer: &mut R,
     output: &smithay::output::Output,
     opts: ComposeOptions<'_>,
-    tweens: Vec<RubixRenderElement<R>>,
-    tween_backdrops: Vec<RubixRenderElement<R>>,
 ) -> Vec<RubixRenderElement<R>>
 where
     R: Renderer + ImportAll + ImportMem + GlesAccess,
@@ -135,6 +173,20 @@ where
     let (space_tonemap, wallpaper_tonemap) = match opts.wrap {
         WrapMode::Sdr { tonemap } => (tonemap, tonemap),
         WrapMode::HdrComposite { wallpaper_sdr_tonemap, .. } => (wallpaper_sdr_tonemap, false),
+    };
+
+    // Exclusive fullscreen drops tweens anyway, so skip building them.
+    let (mut tweens, mut tween_backdrops) = if opts.include_tweens && !opts.suppress_chrome {
+        crate::rounding::tween_elements(
+            state,
+            renderer,
+            output,
+            opts.scale,
+            opts.space_mode,
+            space_tonemap,
+        )
+    } else {
+        (Vec::new(), Vec::new())
     };
 
     let mut background: Vec<RubixRenderElement<R>> = Vec::new();
@@ -214,9 +266,6 @@ where
         space_tonemap,
     );
 
-    let mut tweens = tweens;
-    let mut tween_backdrops = tween_backdrops;
-
     // Compositor-drawn cap: above every window and animation, below
     // layer-shell top/overlay (notifications, launchers still draw over it).
     let mut bar = crate::bar::bar_elements(
@@ -230,21 +279,13 @@ where
     // The cap's own elements carry their programs (a masked backdrop quad, a
     // pixel shader in the destination's color space), so the wrap below is
     // a no-op for them.
-    bar = match opts.wrap {
-        WrapMode::HdrComposite { round, .. } => {
-            // Text decodes at the theme's fixed white, not the live SDR brightness.
-            let bar_white = state.config.theme.sdr_white_nits;
-            bar.into_iter().map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, bar_white)).collect()
-        }
-        WrapMode::Sdr { .. } => bar,
-    };
+    // Text decodes at the theme's fixed white, not the live SDR brightness.
+    let bar_white = state.config.theme.sdr_white_nits;
+    bar = wrap_chrome(bar, &opts.wrap, opts.scale, bar_white);
 
     // Tooltips and menus: compositor chrome above windows, layer surfaces and the bar.
     let mut popups = crate::bar::popup_elements(state, renderer, output, opts.scale, opts.space_mode);
-    if let WrapMode::HdrComposite { round, .. } = opts.wrap {
-        let bar_white = state.config.theme.sdr_white_nits;
-        popups = popups.into_iter().map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, bar_white)).collect();
-    }
+    popups = wrap_chrome(popups, &opts.wrap, opts.scale, bar_white);
 
     // Exclusive fullscreen: chrome above the game (layer-shell top/overlay,
     // animation ghosts/reveal-tweens, the bar) must not render, both because
@@ -299,13 +340,7 @@ where
     // The cursor is compositor chrome, never client HDR content, so it is
     // always wrapped `Decode(Sdr)` on the HDR composite pass -- same as
     // every other non-content element here.
-    let cursor_elements: Vec<RubixRenderElement<R>> = match opts.wrap {
-        WrapMode::HdrComposite { round, .. } => cursor_elements
-            .into_iter()
-            .map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, state.sdr_white_nits))
-            .collect(),
-        WrapMode::Sdr { .. } => cursor_elements,
-    };
+    let cursor_elements = wrap_chrome(cursor_elements, &opts.wrap, opts.scale, state.sdr_white_nits);
 
     // DnD ghost icon, built right after the cursor and with exactly the same
     // per-output/translation rules (see the cursor block above): it must
@@ -343,55 +378,25 @@ where
     // the client's own HDR content pipeline), so it gets the same `Decode(Sdr)`
     // wrap as the cursor -- otherwise it comes out colour-mangled on an HDR
     // output.
-    let dnd_icon_elements: Vec<RubixRenderElement<R>> = match opts.wrap {
-        WrapMode::HdrComposite { round, .. } => dnd_icon_elements
-            .into_iter()
-            .map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, state.sdr_white_nits))
-            .collect(),
-        WrapMode::Sdr { .. } => dnd_icon_elements,
-    };
+    let dnd_icon_elements = wrap_chrome(dnd_icon_elements, &opts.wrap, opts.scale, state.sdr_white_nits);
 
     // Edge glow: above windows and bar, below the pointer. Compositor chrome,
     // so the same `Decode(Sdr)` wrap as the cursor.
     let pulse_elements = pulse_glow_elements::<R>(state, output, opts.scale);
-    let pulse_elements: Vec<RubixRenderElement<R>> = match opts.wrap {
-        WrapMode::HdrComposite { round, .. } => pulse_elements
-            .into_iter()
-            .map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, state.sdr_white_nits))
-            .collect(),
-        WrapMode::Sdr { .. } => pulse_elements,
-    };
+    let pulse_elements = wrap_chrome(pulse_elements, &opts.wrap, opts.scale, state.sdr_white_nits);
 
     // Offscreen indicators: lines in the outer gap, just above the windows.
     let indicator_elements = indicator_elements::<R>(state, output, &opts);
-    let indicator_elements: Vec<RubixRenderElement<R>> = match opts.wrap {
-        WrapMode::HdrComposite { round, .. } => indicator_elements
-            .into_iter()
-            .map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, state.sdr_white_nits))
-            .collect(),
-        WrapMode::Sdr { .. } => indicator_elements,
-    };
+    let indicator_elements = wrap_chrome(indicator_elements, &opts.wrap, opts.scale, state.sdr_white_nits);
 
     // Stack marks: one per window of each stacked group, above the windows.
     let stack_elements = stack_indicator_elements::<R>(state, output, &opts);
-    let stack_elements: Vec<RubixRenderElement<R>> = match opts.wrap {
-        WrapMode::HdrComposite { round, .. } => stack_elements
-            .into_iter()
-            .map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, state.sdr_white_nits))
-            .collect(),
-        WrapMode::Sdr { .. } => stack_elements,
-    };
+    let stack_elements = wrap_chrome(stack_elements, &opts.wrap, opts.scale, state.sdr_white_nits);
 
     // A window drag's ghost and drop highlight: above every window and menu,
     // below the cursor. Compositor chrome, so the same `Decode(Sdr)` wrap.
     let drag_elements = drag_ghost_elements::<R>(state, output, &opts);
-    let drag_elements: Vec<RubixRenderElement<R>> = match opts.wrap {
-        WrapMode::HdrComposite { round, .. } => drag_elements
-            .into_iter()
-            .map(|e| wrap_decode(e, round, DecodeKind::Sdr, opts.scale, state.sdr_white_nits))
-            .collect(),
-        WrapMode::Sdr { .. } => drag_elements,
-    };
+    let drag_elements = wrap_chrome(drag_elements, &opts.wrap, opts.scale, state.sdr_white_nits);
 
     // Cursor prepended -- front of the Vec is topmost, and it must draw above
     // everything else, including overlay layers. The DnD icon goes directly
@@ -513,11 +518,8 @@ where
     buffers.retain(|k, _| lines.iter().any(|l| (l.0, l.1) == *k));
     let mut out = Vec::with_capacity(lines.len());
     for (key, ghost, lx, ly, lw, lh) in lines {
-        let x0 = ((lx as f64 - geo.loc.x as f64) * opts.scale).round() as i32;
-        let y0 = ((ly as f64 - geo.loc.y as f64) * opts.scale).round() as i32;
-        let x1 = ((lx as f64 + lw as f64 - geo.loc.x as f64) * opts.scale).round() as i32;
-        let y1 = ((ly as f64 + lh as f64 - geo.loc.y as f64) * opts.scale).round() as i32;
-        let (w, h) = ((x1 - x0).max(1), (y1 - y0).max(1));
+        let r = physical_rect(geo.loc, (lx, ly, lw as i32, lh as i32), opts.scale);
+        let (x0, y0, w, h) = (r.loc.x, r.loc.y, r.size.w, r.size.h);
         // Sized in physical pixels and drawn at scale 1.0 so the geometry is
         // exactly what was rounded above.
         let buffer = buffers
@@ -594,11 +596,8 @@ where
         let rects = crate::stack::mark_rects(view.rect, cfg, gap_half, view.order.len());
         for (id, (x, y, w, h)) in view.order.iter().zip(rects) {
             let color = if *id == view.top { active } else { inactive };
-            let x0 = ((x as f64 - geo.loc.x as f64) * opts.scale).round() as i32;
-            let y0 = ((y as f64 - geo.loc.y as f64) * opts.scale).round() as i32;
-            let x1 = ((x as f64 + w as f64 - geo.loc.x as f64) * opts.scale).round() as i32;
-            let y1 = ((y as f64 + h as f64 - geo.loc.y as f64) * opts.scale).round() as i32;
-            let size = ((x1 - x0).max(1), (y1 - y0).max(1));
+            let r = physical_rect(geo.loc, (x as i32, y as i32, w as i32, h as i32), opts.scale);
+            let (x0, y0, size) = (r.loc.x, r.loc.y, (r.size.w, r.size.h));
             let buffer = buffers
                 .entry((name.clone(), index))
                 .and_modify(|b| b.update(size, color))
@@ -649,11 +648,7 @@ where
     let base = crate::bar_minimap::palette_color(state.config.stack_indicator.active_color, &palette);
     let tint = |alpha: f32| Color32F::new(base[0] * alpha, base[1] * alpha, base[2] * alpha, alpha);
     let to_physical = |r: Rectangle<i32, Logical>| -> Rectangle<i32, Physical> {
-        let x0 = ((r.loc.x - geo.loc.x) as f64 * opts.scale).round() as i32;
-        let y0 = ((r.loc.y - geo.loc.y) as f64 * opts.scale).round() as i32;
-        let x1 = ((r.loc.x + r.size.w - geo.loc.x) as f64 * opts.scale).round() as i32;
-        let y1 = ((r.loc.y + r.size.h - geo.loc.y) as f64 * opts.scale).round() as i32;
-        Rectangle::new(Point::from((x0, y0)), Size::from(((x1 - x0).max(1), (y1 - y0).max(1))))
+        physical_rect(geo.loc, (r.loc.x, r.loc.y, r.size.w, r.size.h), opts.scale)
     };
     let solid = |rect: Rectangle<i32, Physical>, color: Color32F| {
         RubixRenderElement::Solid(SolidColorRenderElement::new(Id::new(), rect, CommitCounter::default(), color, Kind::Unspecified))

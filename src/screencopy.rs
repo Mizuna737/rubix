@@ -575,9 +575,8 @@ where
                 crate::compose::CursorMode::Hidden
             },
             suppress_chrome: false,
+            include_tweens: false,
         },
-        Vec::new(),
-        Vec::new(),
     )
 }
 
