@@ -6,15 +6,6 @@ use crate::layers::{LayerInfo, LayerOp};
 use crate::state::RubixState;
 
 impl RubixState {
-    fn layer_infos(&self) -> Vec<LayerInfo> {
-        self.config
-            .bindings
-            .layers()
-            .iter()
-            .map(|l| LayerInfo { name: l.name.clone(), priority: l.priority })
-            .collect()
-    }
-
     /// Whether each layer's `when` matches the focused window right now. A layer
     /// with no `when`, or no focused window, is off.
     fn layers_auto(&self) -> Vec<bool> {
@@ -40,7 +31,7 @@ impl RubixState {
             self.layer_state = Default::default();
             return;
         }
-        let infos = self.layer_infos();
+        let infos = self.config.bindings.layer_infos();
         let auto = self.layers_auto();
         self.layer_state.set_auto(&infos, &auto);
         self.layers_apply(&infos, force);
@@ -69,7 +60,7 @@ impl RubixState {
 
     /// `ToggleLayer`/`EnableLayer`/`DisableLayer`.
     pub(crate) fn layer_manual(&mut self, op: LayerOp, name: &str) {
-        let infos = self.layer_infos();
+        let infos = self.config.bindings.layer_infos();
         if self.layer_state.apply_manual(&infos, op, name).is_err() {
             tracing::warn!("{op:?} names no layer '{name}'; ignoring it");
             return;

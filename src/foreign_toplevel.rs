@@ -243,6 +243,13 @@ fn states_for(state: &RubixState, id: u32, focused: Option<u32>) -> Vec<Toplevel
 /// Called on the `ipc_dirty` edge in the run loop, alongside the status-bar
 /// broadcast -- the same signal, since both describe "the window set changed".
 pub fn refresh(state: &mut RubixState) {
+    // No manager and no live handle means nobody to tell. A later bind announces
+    // every window in full, so entries left stale here cannot show through.
+    if state.foreign_toplevel.managers.is_empty()
+        && state.foreign_toplevel.toplevels.values().all(|e| e.handles.is_empty())
+    {
+        return;
+    }
     // Taken out wholesale so the diff can read `state` freely; put back intact
     // below. Nothing in the loop can re-enter here (no client dispatch runs).
     let mut ft = std::mem::take(&mut state.foreign_toplevel);

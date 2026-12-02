@@ -1065,7 +1065,10 @@ impl RubixState {
     /// off output regardless of why it was off, so the wake check only needs
     /// to know "is there anything to wake at all".
     pub(crate) fn any_output_off(&self) -> bool {
-        any_off(&self.output_power_status())
+        match &self.udev_handle {
+            Some(udev) => crate::udev::with_power_flags(udev, |flags| any_flag(flags)),
+            None => false,
+        }
     }
 
     /// True only if EVERY known output is currently powered off. Drives the
@@ -1076,7 +1079,10 @@ impl RubixState {
     /// all (nothing has connected yet, or winit): there is nothing to call
     /// "blanked" in that case.
     pub(crate) fn all_outputs_off(&self) -> bool {
-        all_off(&self.output_power_status())
+        match &self.udev_handle {
+            Some(udev) => crate::udev::with_power_flags(udev, |flags| all_flag(flags)),
+            None => false,
+        }
     }
 
     /// Every known output's current power state, `(name, is_off)`. Backs the
@@ -1150,7 +1156,11 @@ impl RubixState {
         }
         let seat = self.seat.clone();
         self.idle_notifier_state.notify_activity(&seat);
-        self.rearm_idle_timer();
+        // An armed timer stays put: its fire handler re-checks `last_activity` and
+        // re-arms for the remainder, so only a disarmed timer needs a fresh look.
+        if self.idle_timer.is_none() {
+            self.rearm_idle_timer();
+        }
     }
 
     /// (Re)arm the idle-timeout calloop timer against the current config and
@@ -1186,6 +1196,14 @@ impl RubixState {
             smithay::reexports::calloop::timer::Timer::from_duration(delay)
         };
         let token = loop_handle.insert_source(timer, move |_, _, data| {
+            // Activity since arming pushed the deadline out (notify_activity leaves
+            // the timer armed): wait out the remainder instead of blanking early.
+            data.idle_timer = None;
+            let timeout = std::time::Duration::from_secs(data.config.idle.screen_off_seconds);
+            if data.last_activity.elapsed() < timeout {
+                data.rearm_idle_timer();
+                return smithay::reexports::calloop::timer::TimeoutAction::Drop;
+            }
             // Guarded again here (not just at arm time): an inhibitor taken
             // out, the screen already turned off some other way, or a window
             // going fullscreen, between arming and firing must not blank it
@@ -3667,14 +3685,31 @@ use smithay::utils::{ClockSource, Monotonic};
 /// output is off. Split out (mirroring `idle_timer_delay` below) so the
 /// any/all distinction between wake-on-input and the idle timer's disarm
 /// guard is unit-testable without a real udev backend -- see state_tests.rs.
+fn any_flag(mut flags: impl Iterator<Item = bool>) -> bool {
+    flags.any(|off| off)
+}
+
+#[cfg(test)]
 fn any_off(statuses: &[(String, bool)]) -> bool {
-    statuses.iter().any(|(_, off)| *off)
+    any_flag(statuses.iter().map(|(_, off)| *off))
 }
 
 /// Pure policy backing `RubixState::all_outputs_off`. Deliberately `false`,
 /// not vacuously `true`, on an empty list -- see that method's doc comment.
+fn all_flag(flags: impl Iterator<Item = bool>) -> bool {
+    let mut seen = false;
+    for off in flags {
+        if !off {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
+
+#[cfg(test)]
 fn all_off(statuses: &[(String, bool)]) -> bool {
-    !statuses.is_empty() && statuses.iter().all(|(_, off)| *off)
+    all_flag(statuses.iter().map(|(_, off)| *off))
 }
 
 /// Pure policy for `RubixState::rearm_idle_timer`: given the current guard

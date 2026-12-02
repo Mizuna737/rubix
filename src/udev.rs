@@ -2858,6 +2858,21 @@ pub(crate) fn output_power_status(udev: &Rc<RefCell<UdevData>>) -> Vec<(String, 
         .collect()
 }
 
+/// Every known output's `power_off` flag, without cloning names. The flags are
+/// handed to `f` as an iterator because they borrow the `UdevData` cell.
+pub(crate) fn with_power_flags<R>(
+    udev: &Rc<RefCell<UdevData>>,
+    f: impl FnOnce(&mut dyn Iterator<Item = bool>) -> R,
+) -> R {
+    let data = udev.borrow();
+    let mut flags = data
+        .backends
+        .values()
+        .flat_map(|backend| backend.surfaces.values())
+        .map(|surface| surface.power_off);
+    f(&mut flags)
+}
+
 /// Arm a one-shot timer that renders `(node, crtc)` after `delay`. All render
 /// entry points funnel through here so the borrow discipline stays in one place.
 /// The timer closure captures its own `udev` clone and reaches `&mut RubixState`

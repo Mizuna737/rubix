@@ -550,6 +550,8 @@ pub struct InputBindings {
     analog_keys: HashSet<u16>,
     has_pointer: bool,
     has_typing: bool,
+    layer_infos: std::rc::Rc<[crate::layers::LayerInfo]>,
+    watches_identity: bool,
 }
 
 fn pack(scope: u32, index: usize) -> u32 {
@@ -616,6 +618,11 @@ impl InputBindings {
                 problems.extend(shadowed_chord_warnings(&format!("layer.{}.keybinds", layer.name), &scope.plain_keys, &roles));
             }
         }
+        let layer_infos = layers
+            .iter()
+            .map(|l| crate::layers::LayerInfo { name: l.name.clone(), priority: l.priority })
+            .collect();
+        let watches_identity = layers.iter().any(|l| l.when.iter().any(|m| m.watches_identity()));
         let mut bindings = InputBindings {
             devices,
             global_gestures,
@@ -632,6 +639,8 @@ impl InputBindings {
             analog_keys: HashSet::new(),
             has_pointer: false,
             has_typing: false,
+            layer_infos,
+            watches_identity,
         };
         bindings.recompute_derived();
         bindings
@@ -655,7 +664,11 @@ impl InputBindings {
     /// Whether any layer's matchers look at app id or title, so a commit may
     /// change the answer.
     pub fn layers_watch_identity(&self) -> bool {
-        self.layers.iter().any(|l| l.when.iter().any(|m| m.watches_identity()))
+        self.watches_identity
+    }
+
+    pub fn layer_infos(&self) -> std::rc::Rc<[crate::layers::LayerInfo]> {
+        self.layer_infos.clone()
     }
 
     /// Layers in force for lookups: the active ones down to and including the
