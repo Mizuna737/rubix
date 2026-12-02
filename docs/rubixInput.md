@@ -230,7 +230,7 @@ For Remap, Role and Typing rows: `{"type":"set_entry","device":1,"group":"Remap"
 {"type":"capture_armed","timeout_ms":15000}
 ```
 
-`chord` (optional, default false) makes the capture skip modifier keys (the real Control/Shift/Alt/Super keys and keys with a `[modifiers]` role): they pass through to the compositor as usual so they can be held, and the next other key is captured; the result lists the modifiers held. `timeout_ms` is optional (default 15000, clamped to 1000..=60000; the deadline
+`chord` (optional, default false) makes the capture skip modifier keys (the real Control/Shift/Alt/Super keys and keys with a `[modifiers]` role): they pass through to the compositor as usual so they can be held, and the next other key is captured; the result lists the modifiers held. Without `chord`, a real modifier press is held back rather than captured: if a non-modifier key from the same device follows within 60 ms while it is still down (a macro pad key that sends Super+Alt+`=`), that key is captured and `modifiers` lists the held modifiers; if the modifier is released first (or the key comes later or from another device), the modifier itself is captured. `timeout_ms` is optional (default 15000, clamped to 1000..=60000; the deadline
 is checked about once a second at worst, so a timeout can arrive up to ~1 s
 late). `persistent` (optional, default false) keeps the capture armed after each
 press: every press yields a `captured` line and the capture stays armed, with no

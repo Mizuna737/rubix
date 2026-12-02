@@ -374,6 +374,8 @@ pub(crate) struct InputIpc {
     capture: Option<Capture>,
     /// Keys whose press a capture swallowed, so their release is swallowed too.
     held: HashSet<(Option<u32>, u16)>,
+    /// A real modifier press a non-chord capture swallowed but has not yet resolved.
+    pending_mod: Option<PendingMod>,
     pub(crate) results: Vec<(u64, CaptureOutcome)>,
     pub(crate) events: Vec<InputEvt>,
     /// Union of what subscribers want, refreshed every loop cycle (see main.rs).
@@ -388,9 +390,46 @@ impl InputIpc {
     }
 
     fn finish(&mut self, status: CaptureStatus) {
+        self.pending_mod = None;
         if let Some(c) = self.capture.take() {
             self.results.push((c.client, CaptureOutcome::bare(status)));
         }
+    }
+}
+
+/// A swallowed modifier press waiting to see whether a non-modifier key follows it.
+struct PendingMod {
+    device: Option<u32>,
+    code: u16,
+    at: Instant,
+    /// What capturing the modifier itself reports, built at its press.
+    outcome: CaptureOutcome,
+}
+
+/// How long after a modifier press a non-modifier key still counts as the same combo.
+const COMBO_WINDOW: Duration = Duration::from_millis(60);
+
+#[derive(Debug, PartialEq, Eq)]
+enum PressStep {
+    /// Swallow it as a new pending modifier.
+    Defer,
+    /// Swallow it; the pending modifier stays pending.
+    Hold,
+    /// Capture it now; any pending modifier is already in the xkb state.
+    Capture,
+    /// Capture the pending modifier itself, then handle this press again.
+    ResolveFirst,
+}
+
+/// `pending` is the device and age of the pending modifier, if any.
+fn press_step(pending: Option<(Option<u32>, Duration)>, device: Option<u32>, is_modifier: bool) -> PressStep {
+    match (pending, is_modifier) {
+        (None, true) => PressStep::Defer,
+        (None, false) => PressStep::Capture,
+        (Some((d, _)), true) if d == device => PressStep::Hold,
+        (Some(_), true) => PressStep::ResolveFirst,
+        (Some((d, age)), false) if d == device && age <= COMBO_WINDOW => PressStep::Capture,
+        (Some(_), false) => PressStep::ResolveFirst,
     }
 }
 
@@ -726,6 +765,7 @@ impl RubixState {
     pub(crate) fn capture_client_gone(&mut self, client: u64) {
         if self.input_ipc.capture.as_ref().is_some_and(|c| c.client == client) {
             self.input_ipc.capture = None;
+            self.input_ipc.pending_mod = None;
         }
     }
 
@@ -767,6 +807,11 @@ impl RubixState {
             if let Some(keyboard) = self.seat.get_keyboard() {
                 keyboard.input_intercept(self, remapped, state, |_, _, _| ());
             }
+            if self.input_ipc.pending_mod.as_ref().is_some_and(|p| p.device == device && p.code == code) {
+                if let Some(p) = self.input_ipc.pending_mod.take() {
+                    self.capture_done(p.outcome);
+                }
+            }
             return true;
         }
         let Some(keyboard) = self.seat.get_keyboard() else { return false };
@@ -774,11 +819,32 @@ impl RubixState {
             return false;
         }
         let facts = crate::input_bindings::device_facts(&self.devices, device);
-        if self.input_ipc.capture.as_ref().is_some_and(|c| c.chord)
-            && (REAL_MODIFIER_CODES.contains(&code) || self.config.bindings.modifier_role(facts.as_ref(), code).is_some())
-        {
+        let chord = self.input_ipc.capture.as_ref().is_some_and(|c| c.chord);
+        let real_modifier = REAL_MODIFIER_CODES.contains(&code);
+        if chord && (real_modifier || self.config.bindings.modifier_role(facts.as_ref(), code).is_some()) {
             return false;
         }
+        if !chord {
+            let pending = self.input_ipc.pending_mod.as_ref().map(|p| (p.device, p.at.elapsed()));
+            match press_step(pending, device, real_modifier) {
+                PressStep::ResolveFirst => {
+                    if let Some(p) = self.input_ipc.pending_mod.take() {
+                        self.capture_done(p.outcome);
+                    }
+                    if !self.capture_active() {
+                        return false;
+                    }
+                    return self.capture_takes_key(physical, remapped, state);
+                }
+                PressStep::Hold => {
+                    keyboard.input_intercept(self, remapped, state, |_, _, _| ());
+                    self.input_ipc.held.insert((device, code));
+                    return true;
+                }
+                PressStep::Defer | PressStep::Capture => {}
+            }
+        }
+        self.input_ipc.pending_mod = None;
         let mods = keyboard.modifier_state();
         let mut modifiers: Vec<String> = [(mods.logo, "Super"), (mods.ctrl, "Control"), (mods.alt, "Alt"), (mods.shift, "Shift")]
             .into_iter()
@@ -791,7 +857,7 @@ impl RubixState {
             .0;
         self.input_ipc.held.insert((device, code));
         let remapped_code = remapped.raw().saturating_sub(8) as u16;
-        self.capture_done(CaptureOutcome {
+        let outcome = CaptureOutcome {
             status: CaptureStatus::Captured,
             device,
             physical: key_name(code).map(str::to_owned),
@@ -799,7 +865,12 @@ impl RubixState {
             sym,
             button: false,
             modifiers,
-        });
+        };
+        if !chord && real_modifier {
+            self.input_ipc.pending_mod = Some(PendingMod { device, code, at: Instant::now(), outcome });
+        } else {
+            self.capture_done(outcome);
+        }
         true
     }
 

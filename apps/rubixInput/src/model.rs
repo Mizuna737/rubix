@@ -223,6 +223,8 @@ pub struct SelKey {
     pub key: Option<String>,
     pub sym: Option<String>,
     pub button: bool,
+    /// Modifiers held when Listen captured the key (a macro pad key sending a combo).
+    pub mods: Vec<String>,
 }
 
 /// A binding's TOML value as the list of actions `set_binding` wants.

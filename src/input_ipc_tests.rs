@@ -72,3 +72,15 @@ fn profile_file_stem_prefers_request_then_current_file_then_name() {
     assert_eq!(profile_stem(None, None, "Razer Tartarus Pro").unwrap(), "razerTartarusPro");
     assert!(profile_stem(Some("../x"), None, "X").is_err());
 }
+
+#[test]
+fn press_step_combo_decisions() {
+    let ms = Duration::from_millis;
+    assert_eq!(press_step(None, Some(1), true), PressStep::Defer);
+    assert_eq!(press_step(None, Some(1), false), PressStep::Capture);
+    assert_eq!(press_step(Some((Some(1), ms(20))), Some(1), false), PressStep::Capture);
+    assert_eq!(press_step(Some((Some(1), ms(90))), Some(1), false), PressStep::ResolveFirst);
+    assert_eq!(press_step(Some((Some(1), ms(20))), Some(2), false), PressStep::ResolveFirst);
+    assert_eq!(press_step(Some((Some(1), ms(5))), Some(1), true), PressStep::Hold);
+    assert_eq!(press_step(Some((Some(1), ms(5))), Some(2), true), PressStep::ResolveFirst);
+}

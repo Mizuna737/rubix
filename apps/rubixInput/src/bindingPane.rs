@@ -9,7 +9,7 @@ use crate::{
     actionEditor::{self, ChainSpec, EntrySpec},
     app::App,
     chordEditor::{ChordEdit, ChordSpec},
-    chordMath::split_chord,
+    chordMath::{canonical_mod, split_chord},
     clipboard::{compatible, is_entry_group, Clip},
     confirm::confirm,
     model::{value_to_actions, KeyBindings, Row},
@@ -92,6 +92,8 @@ impl BindingPane {
             format!("{device_name}  /  {} (acts as {})", kb.physical, kb.key)
         });
         self.empty();
+        self.list.set_selection_mode(gtk::SelectionMode::None);
+        let mods = app.upgrade().and_then(|a| a.st.borrow().sel_key.as_ref().map(|k| k.mods.clone())).unwrap_or_default();
         let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
         for row in &kb.rows {
             // The analog panel owns depth slots, including the empty "add a slot" row.
@@ -129,6 +131,7 @@ impl BindingPane {
                 let add = gtk::Button::with_label("+ Chord");
                 add.set_valign(gtk::Align::Center);
                 let (a, scopes, device, key, name) = (app.clone(), kb.scopes.clone(), kb.device, chord_key(kb), kb.key.clone());
+                let mods = mods.clone();
                 add.connect_clicked(move |_| {
                     let Some(app) = a.upgrade() else { return };
                     let sym = app.st.borrow().sel_key.as_ref().and_then(|k| k.sym.clone());
@@ -140,7 +143,7 @@ impl BindingPane {
                         initial: Vec::new(),
                         fixed_target: None,
                         scopes: scopes.clone(),
-                        chord: Some(ChordSpec { key, mods: Vec::new(), device, edit: None }),
+                        chord: Some(ChordSpec { key, mods: mods.clone(), device, edit: None }),
                     });
                 });
                 line.append(&add);
@@ -151,7 +154,15 @@ impl BindingPane {
             self.list.append(&header);
             let hidden: Vec<&Row> = rows.iter().copied().filter(|r| !r.reachable).collect();
             for row in rows.iter().filter(|r| r.reachable) {
-                self.list.append(&build_row(app, kb, row, &self.pastes));
+                let built = build_row(app, kb, row, &self.pastes);
+                self.list.append(&built);
+                if !mods.is_empty() && row.group == "Chord" && row.source.as_ref().is_some_and(|s| same_mods(&split_chord(&s.key).0, &mods)) {
+                    self.list.set_selection_mode(gtk::SelectionMode::Single);
+                    self.list.select_row(Some(&built));
+                    glib::idle_add_local_once(move || {
+                        built.grab_focus();
+                    });
+                }
             }
             if hidden.is_empty() {
                 continue;
@@ -190,6 +201,16 @@ impl BindingPane {
 fn chord_key(kb: &KeyBindings) -> Option<String> {
     let row = kb.rows.iter().find(|r| r.group == "Chord" && r.source.is_some())?;
     Some(split_chord(&row.source.as_ref()?.key).1)
+}
+
+fn same_mods(a: &[String], b: &[String]) -> bool {
+    let norm = |m: &[String]| {
+        let mut v: Vec<String> = m.iter().map(|t| canonical_mod(t).to_ascii_lowercase()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    norm(a) == norm(b)
 }
 
 fn toggle_text(count: usize, shown: bool) -> String {

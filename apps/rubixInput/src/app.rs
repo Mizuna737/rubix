@@ -554,7 +554,7 @@ impl App {
     }
 
     pub fn select_key_by_click(&self, key: &str) {
-        self.select_key(SelKey { physical: key.to_owned(), key: None, sym: None, button: false });
+        self.select_key(SelKey { physical: key.to_owned(), key: None, sym: None, button: false, mods: Vec::new() });
     }
 
     fn select_key(&self, key: SelKey) {
@@ -681,6 +681,7 @@ impl App {
                     key: text(&line["key"]),
                     sym: text(&line["sym"]),
                     button: line["button"].as_bool().unwrap_or(false),
+                    mods: line["modifiers"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
                 });
             }
             Some("timeout") if was_listening => self.show_message(false, "Listen stopped after being idle for a while."),
