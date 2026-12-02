@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::{
     app::App,
     chordEditor::{ChordSpec, ChordUi},
-    model::{action_label, ActionInfo, Scope},
+    model::{action_label, actions_for, chain_fits, is_drag_trigger, ActionInfo, Scope},
 };
 
 pub struct ChainSpec {
@@ -94,7 +94,8 @@ pub fn open_chain(app: &Rc<App>, mut spec: ChainSpec) {
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some("Search actions"));
     left.append(&search);
-    let actions: Vec<ActionInfo> = app.st.borrow().actions.clone();
+    let drag = is_drag_trigger(&spec.trigger);
+    let actions: Vec<ActionInfo> = actions_for(&app.st.borrow().actions, drag);
     let catalog = gtk::ListBox::new();
     for a in &actions {
         let label = gtk::Label::new(Some(&a.name));
@@ -131,7 +132,7 @@ pub fn open_chain(app: &Rc<App>, mut spec: ChainSpec) {
     right.append(&gtk::ScrolledWindow::builder().child(&chain_list).vexpand(true).build());
     columns.append(&right);
 
-    refresh_chain(&chain_list, &chain, &save);
+    refresh_chain(&chain_list, &chain, &save, drag);
 
     {
         let (chain, chain_list, save, form_slot) = (chain.clone(), chain_list.clone(), save.clone(), form_slot.clone());
@@ -145,7 +146,7 @@ pub fn open_chain(app: &Rc<App>, mut spec: ChainSpec) {
             let (chain, chain_list, save) = (chain.clone(), chain_list.clone(), save.clone());
             let on_add: Rc<dyn Fn(Value)> = Rc::new(move |action| {
                 chain.borrow_mut().push(action);
-                refresh_chain(&chain_list, &chain, &save);
+                refresh_chain(&chain_list, &chain, &save, drag);
             });
             form_slot.append(&build_form(info, &controls, on_add));
         });
@@ -193,12 +194,12 @@ pub fn open_chain(app: &Rc<App>, mut spec: ChainSpec) {
     win.present();
 }
 
-fn refresh_chain(list: &gtk::ListBox, chain: &Rc<RefCell<Vec<Value>>>, save: &gtk::Button) {
+fn refresh_chain(list: &gtk::ListBox, chain: &Rc<RefCell<Vec<Value>>>, save: &gtk::Button, drag: bool) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
     let items = chain.borrow().clone();
-    save.set_sensitive(!items.is_empty());
+    save.set_sensitive(chain_fits(&items, drag));
     for (i, item) in items.iter().enumerate() {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         let label = gtk::Label::new(Some(&action_label(item)));
@@ -212,7 +213,7 @@ fn refresh_chain(list: &gtk::ListBox, chain: &Rc<RefCell<Vec<Value>>>, save: &gt
             let (list, chain, save) = (list.clone(), chain.clone(), save.clone());
             b.connect_clicked(move |_| {
                 f(&mut chain.borrow_mut());
-                refresh_chain(&list, &chain, &save);
+                refresh_chain(&list, &chain, &save, drag);
             });
             b
         };

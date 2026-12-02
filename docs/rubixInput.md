@@ -315,7 +315,7 @@ program name, `rubixInput`, which matches `rubixInput.desktop`. No IPC changes w
 - `model.rs`: typed views of the replies. `trigger.rs`: depth-trigger parsing, marker drag
   mapping, peak tracking. `theme.rs`: `get_theme` JSON to GTK CSS.
 - `devicePane.rs`: device list, Listen toggle, schematic as positioned buttons (live key flash).
-- `bindingPane.rs`: grouped rows, edit / clear / "+ Group" for unbound slots; the Chord group has "+ Chord".
+- `bindingPane.rs`: grouped rows, edit / clear / "+ Group" for unbound slots; the Chord group has "+ Chord". A button's Pointer group has "+ Click with modifier" and "+ Drag with modifier" (modifier picker shared with the chord editor). The action catalog is filtered in the app: drag triggers (`...Drag`) offer only SwapWindow and MoveWindow and need one in the chain; every other trigger hides them. No IPC change; the wheel is not a schematic key, so scroll triggers are not covered.
 - `chordEditor.rs` / `chordMath.rs`: chord editing inside the chain editor: toggles for Super / Control / Alt / Shift and
   every virtual modifier, "Record" (a `capture_next_key` with `chord: true`), a scope chooser for new chords, and a
   conflict prompt (same scope replaced; hides / hidden by other scopes) before saving. Changing an existing chord's

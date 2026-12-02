@@ -216,6 +216,24 @@ impl ActionInfo {
     }
 }
 
+/// Window drags are the only actions a drag trigger accepts, and they do nothing on any other trigger.
+const DRAG_ACTIONS: [&str; 2] = ["SwapWindow", "MoveWindow"];
+
+/// `M5+LeftDrag`: a pointer drag trigger, by its last token.
+pub fn is_drag_trigger(trigger: &str) -> bool {
+    !trigger.contains(':') && trigger.rsplit('+').next().is_some_and(|k| k.trim().to_ascii_lowercase().ends_with("drag"))
+}
+
+/// The catalog a trigger may use: only the window drags on a drag trigger, none of them elsewhere.
+pub fn actions_for(actions: &[ActionInfo], drag: bool) -> Vec<ActionInfo> {
+    actions.iter().filter(|a| DRAG_ACTIONS.contains(&a.name.as_str()) == drag).cloned().collect()
+}
+
+/// A drag trigger needs one of the window drags somewhere in its chain.
+pub fn chain_fits(chain: &[Value], drag: bool) -> bool {
+    !chain.is_empty() && (!drag || chain.iter().any(|a| a.as_str().is_some_and(|n| DRAG_ACTIONS.contains(&n))))
+}
+
 /// What `get_key_bindings` needs to find a key again (also the capture_result fields).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelKey {
@@ -267,6 +285,22 @@ mod tests {
         assert_eq!(value_to_actions(&json!({"action": "A", "description": "d"})), vec![json!("A")]);
         assert_eq!(value_to_actions(&json!({"action": ["A", "B"], "description": "d"})).len(), 2);
         assert!(value_to_actions(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn drag_triggers_get_only_window_drags() {
+        assert!(is_drag_trigger("M5+LeftDrag"));
+        assert!(is_drag_trigger("btn_extra+Middledrag"));
+        assert!(!is_drag_trigger("LeftClick"));
+        assert!(!is_drag_trigger("1:Tap"));
+        let info = |n: &str| ActionInfo { name: n.to_owned(), param: "none".to_owned(), prompt: None };
+        let all = vec![info("ToggleMap"), info("SwapWindow"), info("MoveWindow")];
+        assert_eq!(actions_for(&all, true).len(), 2);
+        assert_eq!(actions_for(&all, false)[0].name, "ToggleMap");
+        assert!(chain_fits(&[json!("MoveWindow")], true));
+        assert!(!chain_fits(&[json!("ToggleMap")], true));
+        assert!(chain_fits(&[json!("ToggleMap")], false));
+        assert!(!chain_fits(&[], false));
     }
 
     #[test]

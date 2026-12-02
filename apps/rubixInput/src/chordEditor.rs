@@ -27,6 +27,8 @@ pub struct ChordSpec {
     pub mods: Vec<String>,
     pub device: Option<u32>,
     pub edit: Option<ChordEdit>,
+    /// A pointer trigger: the key is a button's click or drag, not something to record.
+    pub pointer: bool,
 }
 
 pub struct ChordUi {
@@ -72,7 +74,9 @@ impl ChordUi {
             .collect();
         let record = gtk::ToggleButton::with_label("Record");
         record.set_tooltip_text(Some("Hold the modifiers and press the key"));
-        toggle_row.append(&record);
+        if !spec.pointer {
+            toggle_row.append(&record);
+        }
         let scroller = gtk::ScrolledWindow::builder().child(&toggle_row).vscrollbar_policy(gtk::PolicyType::Never).build();
         root.append(&scroller);
         let status = gtk::Label::new(None);
@@ -164,7 +168,7 @@ impl ChordUi {
         let existing: Vec<(String, String)> = kb
             .rows
             .iter()
-            .filter(|r| r.group == "Chord")
+            .filter(|r| r.group == "Chord" || r.group == "Pointer")
             .filter_map(|r| r.source.as_ref().map(|s| (r.scope.clone(), s.key.clone())))
             .collect();
         let old_key = self.spec.edit.as_ref().map(|e| e.source.key.clone());

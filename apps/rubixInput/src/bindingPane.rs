@@ -143,10 +143,33 @@ impl BindingPane {
                         initial: Vec::new(),
                         fixed_target: None,
                         scopes: scopes.clone(),
-                        chord: Some(ChordSpec { key, mods: mods.clone(), device, edit: None }),
+                        chord: Some(ChordSpec { key, mods: mods.clone(), device, edit: None, pointer: false }),
                     });
                 });
                 line.append(&add);
+                header.set_child(Some(&line));
+            } else if group == "Pointer" && kb.button {
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                head.set_hexpand(true);
+                line.append(&head);
+                for (label, key) in pointer_kinds(&rows) {
+                    let add = gtk::Button::with_label(&format!("+ {label} with modifier"));
+                    add.set_valign(gtk::Align::Center);
+                    let (a, scopes, device) = (app.clone(), kb.scopes.clone(), kb.device);
+                    add.connect_clicked(move |_| {
+                        let Some(app) = a.upgrade() else { return };
+                        actionEditor::open_chain(&app, ChainSpec {
+                            title: format!("Add {key} with modifier"),
+                            trigger: key.clone(),
+                            device,
+                            initial: Vec::new(),
+                            fixed_target: None,
+                            scopes: scopes.clone(),
+                            chord: Some(ChordSpec { key: key.clone(), mods: Vec::new(), device, edit: None, pointer: true }),
+                        });
+                    });
+                    line.append(&add);
+                }
                 header.set_child(Some(&line));
             } else {
                 header.set_child(Some(&head));
@@ -201,6 +224,14 @@ impl BindingPane {
 fn chord_key(kb: &KeyBindings) -> Option<String> {
     let row = kb.rows.iter().find(|r| r.group == "Chord" && r.source.is_some())?;
     Some(split_chord(&row.source.as_ref()?.key).1)
+}
+
+/// The button's click and drag triggers (as ("Click", "LeftClick")), taken from its Pointer rows.
+fn pointer_kinds(rows: &[&Row]) -> Vec<(&'static str, String)> {
+    let keys: Vec<String> = rows.iter().map(|r| split_chord(&r.trigger).1).collect();
+    let drag = keys.iter().find(|k| k.to_ascii_lowercase().ends_with("drag")).cloned();
+    let click = keys.into_iter().find(|k| !k.to_ascii_lowercase().ends_with("drag"));
+    click.map(|k| ("Click", k)).into_iter().chain(drag.map(|k| ("Drag", k))).collect()
 }
 
 fn same_mods(a: &[String], b: &[String]) -> bool {
@@ -327,6 +358,7 @@ fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row, pastes: &Pastes) -> g
                     key,
                     mods,
                     device,
+                    pointer: false,
                     edit: Some(ChordEdit { scope: row2.scope.clone(), source: src.clone(), actions: value_to_actions(&row2.value) }),
                 }),
             });
