@@ -55,7 +55,7 @@
         // Keybinds come from a `HashMap`, so insertion/iteration order is not
         // guaranteed to match between two independent parses of the same
         // text -- compare as a sorted multiset of resolved chords instead.
-        let sort_key = |k: &Keybind| (k.logo, k.alt, k.ctrl, k.shift, k.keysym);
+        let sort_key = |k: &Keybind| (k.mods.logo, k.mods.alt, k.mods.ctrl, k.mods.shift, k.keysym);
         let mut via_sorted: Vec<_> = via_loader.keybinds.iter().map(sort_key).collect();
         let mut direct_sorted: Vec<_> = direct.keybinds.iter().map(sort_key).collect();
         via_sorted.sort();
@@ -321,7 +321,7 @@
     #[test]
     fn chord_parses_modifiers_and_keysym() {
         let kb = parse_chord("Alt+Return", vec![NavAction::MoveToNewColumnRight], &Default::default()).unwrap();
-        assert!(kb.alt && !kb.logo && !kb.ctrl && !kb.shift);
+        assert!(kb.mods.alt && !kb.mods.logo && !kb.mods.ctrl && !kb.mods.shift);
         assert_eq!(kb.keysym, keysym_from_name("Return", KEYSYM_NO_FLAGS).raw());
     }
 

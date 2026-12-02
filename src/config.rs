@@ -1204,12 +1204,8 @@ pub struct OutputConfig {
 /// A resolved chord: the exact modifier set and keysym to match, plus its action.
 #[derive(Clone, Debug)]
 pub struct Keybind {
-    logo: bool,
-    alt: bool,
-    ctrl: bool,
-    shift: bool,
-    /// Virtual modifiers that must be held, as a bit mask over `[modifiers]` names.
-    vmods: u64,
+    /// Real modifiers plus the virtual ones (a bit mask over `[modifiers]` names) that must be held.
+    mods: crate::input_bindings::ModKey,
     keysym: u32,
     /// For the cheat sheet and learn UI in a later batch.
     #[allow(dead_code)]
@@ -1222,9 +1218,9 @@ pub struct Keybind {
 }
 
 impl Keybind {
-    /// (logo, alt, ctrl, shift, virtual-modifier mask, keysym), for labelling.
-    pub fn trigger_parts(&self) -> (bool, bool, bool, bool, u64, u32) {
-        (self.logo, self.alt, self.ctrl, self.shift, self.vmods, self.keysym)
+    /// (modifiers, keysym), for labelling.
+    pub fn trigger_parts(&self) -> (crate::input_bindings::ModKey, u32) {
+        (self.mods, self.keysym)
     }
 
     /// True when the live modifier state and resolved keysym match this bind.
@@ -1233,13 +1229,8 @@ impl Keybind {
     pub fn matches(&self, mods: &ModifiersState, vmask: u64, sym: u32) -> bool {
         use smithay::input::keyboard::keysyms::{KEY_ISO_Left_Tab, KEY_Tab};
         // Shift+Tab resolves to ISO_Left_Tab; a "Shift+Tab" chord is written with Tab.
-        let sym = if self.keysym == KEY_Tab && self.shift && sym == KEY_ISO_Left_Tab { KEY_Tab } else { sym };
-        self.logo == mods.logo
-            && self.alt == mods.alt
-            && self.ctrl == mods.ctrl
-            && self.shift == mods.shift
-            && self.vmods == vmask
-            && self.keysym == sym
+        let sym = if self.keysym == KEY_Tab && self.mods.shift && sym == KEY_ISO_Left_Tab { KEY_Tab } else { sym };
+        self.mods.matches(mods, vmask) && self.keysym == sym
     }
 }
 
@@ -2548,19 +2539,15 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bin
         note_config_problem(format!("chord '{chord}' has an empty action list; ignoring bind"));
         return None;
     };
-    let (mut logo, mut alt, mut ctrl, mut shift) = (false, false, false, false);
-    let mut vmods = 0u64;
+    let mut mods = crate::input_bindings::ModKey::default();
     let mut keysym = None;
 
     for token in chord.split('+').map(str::trim) {
         match crate::emit_key::RealMod::parse(token) {
-            Some(crate::emit_key::RealMod::Logo) => logo = true,
-            Some(crate::emit_key::RealMod::Alt) => alt = true,
-            Some(crate::emit_key::RealMod::Ctrl) => ctrl = true,
-            Some(crate::emit_key::RealMod::Shift) => shift = true,
+            Some(real) => mods.set(real),
             None => {
                 if let Some(bit) = vmod_names.bit(token) {
-                    vmods |= 1u64 << bit;
+                    mods.vmods |= 1u64 << bit;
                     continue;
                 }
                 let sym = keysym_from_name(token, KEYSYM_NO_FLAGS).raw();
@@ -2574,11 +2561,7 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bin
     }
 
     Some(Keybind {
-        logo,
-        alt,
-        ctrl,
-        shift,
-        vmods,
+        mods,
         keysym: keysym?,
         description: None,
         action,
@@ -2826,11 +2809,7 @@ fn resolve_bind_table(
                 continue;
             }
             table.gestures.push(crate::input_bindings::GestureBinding {
-                logo: trigger.logo,
-                alt: trigger.alt,
-                ctrl: trigger.ctrl,
-                shift: trigger.shift,
-                vmods: trigger.vmods,
+                mods: trigger.mods,
                 code: trigger.code,
                 gesture: trigger.gesture,
                 depth: trigger.depth,
@@ -2858,11 +2837,7 @@ fn resolve_bind_table(
                 problems.push(format!("keybinds: SwapWindow and MoveWindow only work on a drag trigger ('{chord}'); they do nothing here"));
             }
             table.pointer.push(PointerBinding {
-                logo: p.logo,
-                alt: p.alt,
-                ctrl: p.ctrl,
-                shift: p.shift,
-                vmods: p.vmods,
+                mods: p.mods,
                 trigger: p.trigger,
                 chain,
                 description,

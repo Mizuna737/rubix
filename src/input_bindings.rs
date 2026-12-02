@@ -226,13 +226,41 @@ impl VirtualMods {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct GestureBinding {
+/// The exact modifier set a trigger needs: real modifiers plus a bit mask over
+/// the `[modifiers]` virtual names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModKey {
     pub logo: bool,
     pub alt: bool,
     pub ctrl: bool,
     pub shift: bool,
     pub vmods: u64,
+}
+
+impl ModKey {
+    pub fn set(&mut self, real: crate::emit_key::RealMod) {
+        use crate::emit_key::RealMod;
+        match real {
+            RealMod::Logo => self.logo = true,
+            RealMod::Alt => self.alt = true,
+            RealMod::Ctrl => self.ctrl = true,
+            RealMod::Shift => self.shift = true,
+        }
+    }
+
+    /// True when the live modifier state and held virtual mask are exactly this set.
+    pub fn matches(&self, mods: &ModifiersState, vmask: u64) -> bool {
+        self.logo == mods.logo
+            && self.alt == mods.alt
+            && self.ctrl == mods.ctrl
+            && self.shift == mods.shift
+            && self.vmods == vmask
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GestureBinding {
+    pub mods: ModKey,
     pub code: u16,
     pub gesture: Gesture,
     /// `Tap@N` and friends: the press must reach this depth (1..=100); 0 for none.
@@ -245,24 +273,14 @@ pub struct GestureBinding {
 
 impl GestureBinding {
     fn matches(&self, code: u16, gesture: Gesture, mods: &ModifiersState, vmask: u64) -> bool {
-        self.code == code
-            && self.gesture == gesture
-            && self.logo == mods.logo
-            && self.alt == mods.alt
-            && self.ctrl == mods.ctrl
-            && self.shift == mods.shift
-            && self.vmods == vmask
+        self.code == code && self.gesture == gesture && self.mods.matches(mods, vmask)
     }
 }
 
 /// A parsed gesture trigger, before its action is attached.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Trigger {
-    pub logo: bool,
-    pub alt: bool,
-    pub ctrl: bool,
-    pub shift: bool,
-    pub vmods: u64,
+    pub mods: ModKey,
     pub code: u16,
     pub gesture: Gesture,
     pub depth: u8,
@@ -292,17 +310,20 @@ pub fn parse_gesture_trigger(text: &str, vmods: &VirtualMods) -> Result<Trigger,
         "DoubleTap" => Gesture::DoubleTap,
         other => return Err(format!("unknown gesture '{other}' in '{text}' (expected Tap, LongTap or DoubleTap, optionally with @depth)")),
     };
-    let mut trigger = Trigger { logo: false, alt: false, ctrl: false, shift: false, vmods: 0, code: 0, gesture, depth };
+    let (mods, code) = parse_key_chord(chord, text, vmods)?;
+    Ok(Trigger { mods, code, gesture, depth })
+}
+
+/// The modifiers and evdev key of `"[mods+]key"`; `text` is the whole trigger, for errors.
+fn parse_key_chord(chord: &str, text: &str, vmods: &VirtualMods) -> Result<(ModKey, u16), String> {
+    let mut mods = ModKey::default();
     let mut code = None;
     for token in chord.split('+').map(str::trim) {
         match crate::emit_key::RealMod::parse(token) {
-            Some(crate::emit_key::RealMod::Logo) => trigger.logo = true,
-            Some(crate::emit_key::RealMod::Alt) => trigger.alt = true,
-            Some(crate::emit_key::RealMod::Ctrl) => trigger.ctrl = true,
-            Some(crate::emit_key::RealMod::Shift) => trigger.shift = true,
+            Some(real) => mods.set(real),
             None => {
                 if let Some(bit) = vmods.bit(token) {
-                    trigger.vmods |= 1u64 << bit;
+                    mods.vmods |= 1u64 << bit;
                 } else if let Some(c) = key_code(token) {
                     if code.replace(c).is_some() {
                         return Err(format!("'{text}' names more than one key"));
@@ -313,19 +334,15 @@ pub fn parse_gesture_trigger(text: &str, vmods: &VirtualMods) -> Result<Trigger,
             }
         }
     }
-    trigger.code = code.ok_or_else(|| format!("'{text}' names no key"))?;
-    Ok(trigger)
+    let code = code.ok_or_else(|| format!("'{text}' names no key"))?;
+    Ok((mods, code))
 }
 
 /// `"[mods+]key:Press@N"` / `"[mods+]key:Release@N"`: an actuation point of an
 /// analog key, depth N in 1..=100.
 #[derive(Clone, Debug)]
 pub struct AnalogBinding {
-    pub logo: bool,
-    pub alt: bool,
-    pub ctrl: bool,
-    pub shift: bool,
-    pub vmods: u64,
+    pub mods: ModKey,
     pub code: u16,
     pub edge: Edge,
     pub depth: u8,
@@ -336,11 +353,7 @@ pub struct AnalogBinding {
 
 impl AnalogBinding {
     fn matches(&self, mods: &ModifiersState, vmask: u64) -> bool {
-        self.logo == mods.logo
-            && self.alt == mods.alt
-            && self.ctrl == mods.ctrl
-            && self.shift == mods.shift
-            && self.vmods == vmask
+        self.mods.matches(mods, vmask)
     }
 }
 
@@ -370,14 +383,10 @@ pub fn parse_analog_trigger(text: &str, vmods: &VirtualMods) -> Result<AnalogBin
         .ok()
         .filter(|d| (1..=MAX_DEPTH).contains(d))
         .ok_or_else(|| format!("'{text}': depth must be a whole number from 1 to {MAX_DEPTH}"))?;
-    let base = parse_gesture_trigger(&format!("{chord}:Tap"), vmods)?;
+    let (mods, code) = parse_key_chord(chord, text, vmods)?;
     Ok(AnalogBinding {
-        logo: base.logo,
-        alt: base.alt,
-        ctrl: base.ctrl,
-        shift: base.shift,
-        vmods: base.vmods,
-        code: base.code,
+        mods,
+        code,
         edge,
         depth,
         chain: Vec::new(),
@@ -998,9 +1007,10 @@ impl InputBindings {
                 out.push(BindingView { scope, key, gesture: gesture.to_owned(), actions: actions.to_vec() });
             }
         };
-        let label = |logo: bool, alt: bool, ctrl: bool, shift: bool, vmods: u64, name: String| {
+        let label = |m: ModKey, name: String| {
+            let vmods = m.vmods;
             let mut text = String::new();
-            for (on, token) in [(logo, "Super"), (ctrl, "Control"), (alt, "Alt"), (shift, "Shift")] {
+            for (on, token) in [(m.logo, "Super"), (m.ctrl, "Control"), (m.alt, "Alt"), (m.shift, "Shift")] {
                 if on {
                     text.push_str(token);
                     text.push('+');
@@ -1015,17 +1025,17 @@ impl InputBindings {
         let key_text = |code: u16| crate::evdev_keys::key_name(code).map_or_else(|| code.to_string(), str::to_owned);
         let mut add_scope = |scope: &str, keybinds: &[Keybind], gestures: &[GestureBinding], analog: &[AnalogBinding]| {
             for kb in keybinds {
-                let (logo, alt, ctrl, shift, vmods, sym) = kb.trigger_parts();
+                let (mods, sym) = kb.trigger_parts();
                 let name = smithay::input::keyboard::xkb::keysym_get_name(smithay::input::keyboard::xkb::Keysym::new(sym));
-                push(scope.to_owned(), label(logo, alt, ctrl, shift, vmods, name), "Chord", &kb.chain);
+                push(scope.to_owned(), label(mods, name), "Chord", &kb.chain);
             }
             for g in gestures {
                 let gesture = if g.depth > 0 { format!("{:?}@{}", g.gesture, g.depth) } else { format!("{:?}", g.gesture) };
-                push(scope.to_owned(), label(g.logo, g.alt, g.ctrl, g.shift, g.vmods, key_text(g.code)), &gesture, &g.chain);
+                push(scope.to_owned(), label(g.mods, key_text(g.code)), &gesture, &g.chain);
             }
             for a in analog {
                 let gesture = format!("{}@{}", if a.edge == Edge::Press { "Press" } else { "Release" }, a.depth);
-                push(scope.to_owned(), label(a.logo, a.alt, a.ctrl, a.shift, a.vmods, key_text(a.code)), &gesture, &a.chain);
+                push(scope.to_owned(), label(a.mods, key_text(a.code)), &gesture, &a.chain);
             }
         };
         for &li in &self.active {
