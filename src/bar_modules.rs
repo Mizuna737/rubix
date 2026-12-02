@@ -142,7 +142,7 @@ pub(crate) trait BarModule {
     }
 }
 
-pub(crate) const KNOWN_MODULES: &[&str] = &["clock", "cpu", "memory", "minimap", "volume", "network", "tray"];
+pub(crate) const KNOWN_MODULES: &[&str] = &["clock", "cpu", "memory", "minimap", "volume", "network", "tray", "layers"];
 
 /// The right-click menu of a module: its own items, then the user's
 /// `[[bar.<module>.menu]]` entries. None when both are empty.
@@ -160,6 +160,7 @@ pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn
         "volume" => Some(Box::new(VolumeModule::new(cfg.volume.clone(), cfg.menus.volume.clone()))),
         "network" => Some(Box::new(crate::bar_network::NetworkModule::new(cfg.network.clone(), cfg.menus.network.clone()))),
         "tray" => Some(Box::new(crate::bar_tray::TrayModule::new(cfg.tray.clone()))),
+        "layers" => Some(Box::new(crate::bar_layers::LayersModule::new(cfg.layers.clone()))),
         _ => {
             let instance = name.strip_prefix(crate::bar_custom::CUSTOM_PREFIX)?;
             let custom = cfg.custom.get(instance)?;

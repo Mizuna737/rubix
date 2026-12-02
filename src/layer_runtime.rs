@@ -29,6 +29,7 @@ impl RubixState {
     pub(crate) fn layers_sync(&mut self, force: bool) {
         if self.config.bindings.layers().is_empty() {
             self.layer_state = Default::default();
+            crate::bar_layers::publish(Vec::new());
             return;
         }
         let infos = self.config.bindings.layer_infos();
@@ -49,6 +50,7 @@ impl RubixState {
         self.reset_analog_points();
         self.ipc_dirty = true;
         let layers = self.active_layer_names();
+        crate::bar_layers::publish(layers.clone());
         self.pending_ipc_events.push(crate::ipc::IpcEvent::LayersChanged { layers });
         tracing::info!("active layers: [{}]", self.active_layer_names().join(", "));
     }

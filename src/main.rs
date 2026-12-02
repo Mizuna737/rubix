@@ -7,6 +7,7 @@ mod bar_audio;
 mod bar_custom;
 mod bar_geometry;
 mod bar_icons;
+mod bar_layers;
 mod bar_layout;
 mod bar_map;
 mod map_search;

@@ -504,6 +504,17 @@ const BAR_TRAY_SCHEMA: &[(&str, Schema)] = &[
     ("hidden", Schema::Leaf),
 ];
 
+const BAR_LAYERS_SCHEMA: &[(&str, Schema)] = &[
+    ("size", Schema::Leaf),
+    ("min_size", Schema::Leaf),
+    ("max_size", Schema::Leaf),
+    ("show_when_empty", Schema::Leaf),
+    ("empty_label", Schema::Leaf),
+    ("separator", Schema::Leaf),
+    ("labels", Schema::FreeForm),
+    ("colors", Schema::FreeForm),
+];
+
 const BAR_VOLUME_SCHEMA: &[(&str, Schema)] = &[
     ("size", Schema::Leaf),
     ("min_size", Schema::Leaf),
@@ -624,6 +635,7 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("volume", Schema::Table(BAR_VOLUME_SCHEMA)),
     ("network", Schema::Table(BAR_NETWORK_SCHEMA)),
     ("tray", Schema::Table(BAR_TRAY_SCHEMA)),
+    ("layers", Schema::Table(BAR_LAYERS_SCHEMA)),
     ("custom", Schema::Keyed(BAR_CUSTOM_SCHEMA)),
     // Keyed by connector name, so the keys cannot be listed.
     ("output", Schema::FreeForm),

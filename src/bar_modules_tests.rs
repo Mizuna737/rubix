@@ -144,6 +144,7 @@ fn configs() -> BarModuleConfigs {
         cpu: BarCpuConfig { interval_ms: 2000, format: "cpu {usage}%".into(), level_bar: true, level_bar_nits: None, level_bar_nits_track: true, emphasis_above: None, emphasis_color: None },
         memory: BarMemoryConfig { interval_ms: 2000, format: "{used}G".into(), level_bar: false, level_bar_nits: None, level_bar_nits_track: true, emphasis_above: None, emphasis_color: None },
         minimap: crate::config::BarMinimapConfig { max_depth: None, cell_width: 8.0, cell_height: 4.0, cell_gap: 2.0, band_nits: Some(400.0), focus_nits: Some(600.0), glow: true, focus_color: crate::config::BarPaletteColor::Glow, on_screen_opacity: 0.7, offscreen_opacity: 0.5, reverse_scroll: false },
+        layers: crate::config::BarLayersConfig { show_when_empty: false, empty_label: "base".into(), separator: " ".into(), labels: Default::default(), colors: Default::default() },
         volume: crate::config::BarVolumeConfig { step: 5.0, max_volume: 100.0, show_percent: true, muted_color: None, level_bar_nits: None, level_bar_nits_track: true },
         network: Default::default(),
         tray: Default::default(),

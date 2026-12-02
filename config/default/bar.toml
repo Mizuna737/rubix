@@ -326,6 +326,20 @@ slots = 5
 # Item ids or titles that are never shown, e.g. ["nm-applet", "Bluetooth"].
 hidden = []
 
+[bar.layers]
+# Active input layers (see input.toml), added to a modules list as "layers".
+# The module is empty, and takes no room beyond the gap between modules, while
+# no layer is active; it redraws as soon as a layer switches on or off.
+# Show empty_label instead of hiding while no layer is active.
+# show_when_empty = false
+# empty_label = "base"
+# Between the names when several layers are active.
+# separator = " "
+# Text shown for a layer instead of its name, and the color it is drawn in
+# ("foreground", "accent", "muted", "glow" or a hex color; default foreground).
+# labels = { gaming = "GAME" }
+# colors = { gaming = "accent" }
+
 [bar.network]
 # The primary interface is the default route with the lowest metric. Wired or
 # Wi-Fi, it shows a state icon, the Wi-Fi name and a signal bar on Wi-Fi (the

@@ -651,6 +651,19 @@ pub struct BarClockConfig {
     pub format: String,
 }
 
+/// `[bar.layers]`: the active input layers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarLayersConfig {
+    /// Show `empty_label` while no layer is active, instead of hiding the module.
+    pub show_when_empty: bool,
+    pub empty_label: String,
+    pub separator: String,
+    /// Text shown for a layer, by layer name; unlisted layers show their name.
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// Text color of a layer, by layer name; unlisted layers take the bar's text color.
+    pub colors: std::collections::BTreeMap<String, BarPaletteColor>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarCpuConfig {
     pub interval_ms: u64,
@@ -849,6 +862,7 @@ pub struct BarModuleConfigs {
     pub volume: BarVolumeConfig,
     pub network: BarNetworkConfig,
     pub tray: BarTrayConfig,
+    pub layers: BarLayersConfig,
     /// `size`/`min_size`/`max_size` per module name (`custom.<name>` for custom instances).
     pub lengths: std::collections::BTreeMap<String, ModuleLength>,
     pub menus: BarModuleMenus,
@@ -1867,6 +1881,18 @@ struct RawBarClock {
 }
 
 #[derive(Deserialize, Default, Clone)]
+struct RawBarLayers {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
+    show_when_empty: Option<bool>,
+    empty_label: Option<String>,
+    separator: Option<String>,
+    labels: Option<HashMap<String, String>>,
+    colors: Option<HashMap<String, String>>,
+}
+
+#[derive(Deserialize, Default, Clone)]
 struct RawBarMinimap {
     size: Option<f32>,
     min_size: Option<f32>,
@@ -2134,6 +2160,7 @@ struct RawBar {
     volume: Option<RawBarVolume>,
     network: Option<RawBarNetwork>,
     tray: Option<RawBarTray>,
+    layers: Option<RawBarLayers>,
     #[serde(default)]
     custom: HashMap<String, RawBarCustom>,
     // Singular to match the `[bar.output."<name>"]` header, same convention as
@@ -3787,7 +3814,7 @@ fn resolve_bar(raw: RawBar) -> BarConfig {
             (name, resolved)
         })
         .collect();
-    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.volume, &raw.network, &raw.tray, &raw.custom);
+    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.volume, &raw.network, &raw.tray, &raw.layers, &raw.custom);
     let mut defaults = defaults;
     let mut outputs: HashMap<String, BarOutputConfig> = outputs;
     prune_undefined_custom(&mut defaults.modules, &module_configs.custom, "");
@@ -3808,6 +3835,7 @@ fn resolve_bar_module_configs(
     volume: &Option<RawBarVolume>,
     network: &Option<RawBarNetwork>,
     tray: &Option<RawBarTray>,
+    layers: &Option<RawBarLayers>,
     custom: &HashMap<String, RawBarCustom>,
 ) -> BarModuleConfigs {
     let (network_cfg, network_menu) = resolve_bar_network(network);
@@ -3818,6 +3846,7 @@ fn resolve_bar_module_configs(
     let minimap = minimap.clone().unwrap_or_default();
     let volume = volume.clone().unwrap_or_default();
     let tray = tray.clone().unwrap_or_default();
+    let layers = layers.clone().unwrap_or_default();
     let size = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(1.0);
     let emphasis_above = |v: Option<f32>| v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
     let emphasis_color = |name: &str, text: &Option<String>| {
@@ -3879,6 +3908,7 @@ fn resolve_bar_module_configs(
         length("volume".into(), volume.size, volume.min_size, volume.max_size),
         length("network".into(), net.size, net.min_size, net.max_size),
         length("tray".into(), tray.size, tray.min_size, tray.max_size),
+        length("layers".into(), layers.size, layers.min_size, layers.max_size),
     ]
     .into_iter()
     .filter(|(_, l)| *l != ModuleLength::default())
@@ -3925,6 +3955,24 @@ fn resolve_bar_module_configs(
             level_bar_nits_track: cpu.level_bar_nits_track.unwrap_or(true),
             emphasis_above: emphasis_above(cpu.emphasis_above),
             emphasis_color: emphasis_color("cpu", &cpu.emphasis_color),
+        },
+        layers: BarLayersConfig {
+            show_when_empty: layers.show_when_empty.unwrap_or(false),
+            empty_label: layers.empty_label.clone().unwrap_or_else(|| "base".to_string()),
+            separator: layers.separator.clone().unwrap_or_else(|| " ".to_string()),
+            labels: layers.labels.iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            colors: layers
+                .colors
+                .iter()
+                .flatten()
+                .filter_map(|(name, text)| match BarPaletteColor::parse(text) {
+                    Some(c) => Some((name.clone(), c)),
+                    None => {
+                        note_config_problem(format!("bar.layers.colors.{name} {text:?} is not a theme color name or a hex color; using the text color"));
+                        None
+                    }
+                })
+                .collect(),
         },
         tray: BarTrayConfig {
             slots: tray.slots.unwrap_or(5).clamp(1, 64),
