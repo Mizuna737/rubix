@@ -586,6 +586,8 @@ pub fn init_udev(
                         keyboard: device.has_capability(DeviceCapability::Keyboard),
                         pointer: device.has_capability(DeviceCapability::Pointer),
                     });
+                    // A node whose open was deferred until libinput claimed it.
+                    data.analog_rescan();
                     return;
                 }
                 InputEvent::DeviceRemoved { device } => {

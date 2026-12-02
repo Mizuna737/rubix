@@ -720,6 +720,9 @@ pub struct RubixState {
     pub(crate) analog_open: HashMap<String, crate::analog_devices::OpenAnalog>,
     pub(crate) analog_points: HashMap<crate::gesture::KeyId, crate::input::CachedPoints>,
     pub(crate) analog_session: Option<crate::analog_devices::SessionOpen>,
+    pub(crate) analog_seen: HashMap<String, std::time::Instant>,
+    pub(crate) analog_warned: std::collections::HashSet<String>,
+    pub(crate) analog_retry_pending: bool,
     // Events for `subscribe_events` clients, drained each loop cycle (ipc.rs).
     pub(crate) pending_ipc_events: Vec<crate::ipc::IpcEvent>,
     // Whether any client is subscribed to `pending_ipc_events`; refreshed every loop cycle.
@@ -941,6 +944,9 @@ impl RubixState {
             analog_open: HashMap::new(),
             analog_points: HashMap::new(),
             analog_session: None,
+            analog_seen: HashMap::new(),
+            analog_warned: std::collections::HashSet::new(),
+            analog_retry_pending: false,
             pending_ipc_events: Vec::new(),
             ipc_events_wanted: false,
             last_theme_json: None,

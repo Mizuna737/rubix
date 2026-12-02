@@ -27,6 +27,10 @@ use crate::state::RubixState;
 /// Opens an input node through the session; None when it could not.
 pub type SessionOpen = Box<dyn FnMut(&Path) -> Option<OwnedFd>>;
 
+/// How long a node with keys waits for libinput to claim it before analog
+/// opens it anyway (libinput ignores some, e.g. joysticks).
+const LIBINPUT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Clone, Copy, Debug)]
 struct Axis {
     abs_code: u16,
@@ -153,16 +157,18 @@ fn read_events(fd: &OwnedFd, axes: &[Axis], samples: &mut Vec<(u16, u8)>) -> boo
 
 impl RubixState {
     fn open_analog_node(&mut self, c: &Candidate) -> Option<OwnedFd> {
-        let opened = match self.analog_session.as_mut() {
-            Some(open) => open(&c.path),
-            None => std::fs::OpenOptions::new()
+        // logind hands a device to one TakeDevice per session, so when libinput
+        // already holds the node the session open fails; the seat ACL still
+        // allows a plain open.
+        let opened = self.analog_session.as_mut().and_then(|open| open(&c.path)).or_else(|| {
+            std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
                 .open(&c.path)
                 .ok()
-                .map(OwnedFd::from),
-        };
-        if opened.is_none() {
+                .map(OwnedFd::from)
+        });
+        if opened.is_none() && self.analog_warned.insert(c.node.clone()) {
             tracing::warn!("analog: could not open {} ({} {:04x}:{:04x})", c.path.display(), c.name, c.vendor, c.product);
         }
         opened
@@ -175,11 +181,26 @@ impl RubixState {
         for node in gone {
             self.analog_close(&node);
         }
+        self.analog_seen.retain(|n, _| found.iter().any(|c| &c.node == n));
+        self.analog_warned.retain(|n| found.iter().any(|c| &c.node == n));
         for c in found {
             if self.analog_open.contains_key(&c.node) {
                 continue;
             }
             let Some(profile) = self.device_profiles.axes_for(c.vendor, c.product, &c.name).cloned() else { continue };
+            // A node with keys is libinput's to open first: the inotify event
+            // can beat libinput's udev hotplug, and opening it here would
+            // starve libinput of the keyboard. Wait for its DeviceAdded (which
+            // rescans), or the grace period if libinput never takes it.
+            let has_keys = read_sysfs(&c.node, "capabilities/key")
+                .is_some_and(|caps| caps.split_whitespace().any(|w| u64::from_str_radix(w, 16).is_ok_and(|v| v != 0)));
+            if has_keys && self.devices.for_node(&c.node).is_none() {
+                let waited = self.analog_seen.entry(c.node.clone()).or_insert_with(std::time::Instant::now).elapsed();
+                if waited < LIBINPUT_GRACE {
+                    self.analog_schedule_retry(LIBINPUT_GRACE - waited);
+                    continue;
+                }
+            }
             let Some(fd) = self.open_analog_node(&c) else { continue };
             let axes: Vec<Axis> = profile
                 .axes
@@ -237,6 +258,19 @@ impl RubixState {
                 pointer: false,
             });
         }
+    }
+
+    fn analog_schedule_retry(&mut self, delay: std::time::Duration) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        if self.analog_retry_pending {
+            return;
+        }
+        self.analog_retry_pending = true;
+        let _ = self.loop_handle.insert_source(Timer::from_duration(delay), |_, _, data: &mut RubixState| {
+            data.analog_retry_pending = false;
+            data.analog_rescan();
+            TimeoutAction::Drop
+        });
     }
 
     /// Apply the depth samples already queued on `node` ahead of a key edge
