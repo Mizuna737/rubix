@@ -19,10 +19,58 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::{MemoryBuffer, MemoryRenderBuffer};
 use smithay::utils::Transform;
 
-/// Cache key: the full identity of a render request. `f32` is not `Hash`, so
+/// Everything but the text that identifies a request. `f32` is not `Hash`, so
 /// `size_px` is quantised to thousandths of a pixel rather than reaching for
 /// a float-hashing crate.
-type CacheKey = (String, Option<String>, i32, [u8; 4]);
+type Variant = (Option<String>, i32, [u8; 4]);
+
+/// A bounded cache keyed by text then variant, so a hit looks up by `&str`
+/// without allocating a key. Full, it drops the older half by last use.
+struct RunCache<V> {
+    map: HashMap<String, Vec<(Variant, u64, V)>>,
+    len: usize,
+    clock: u64,
+}
+
+impl<V> RunCache<V> {
+    fn new() -> Self {
+        Self { map: HashMap::new(), len: 0, clock: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&mut self, text: &str, family: Option<&str>, size: i32, color: [u8; 4]) -> Option<&V> {
+        let variants = self.map.get_mut(text)?;
+        let slot = variants.iter_mut().find(|((f, s, c), _, _)| f.as_deref() == family && *s == size && *c == color)?;
+        self.clock += 1;
+        slot.1 = self.clock;
+        Some(&slot.2)
+    }
+
+    fn insert(&mut self, text: &str, family: Option<&str>, size: i32, color: [u8; 4], value: V) {
+        if self.len >= CACHE_LIMIT {
+            self.evict_half();
+        }
+        self.clock += 1;
+        let entry = ((family.map(str::to_owned), size, color), self.clock, value);
+        self.map.entry(text.to_owned()).or_default().push(entry);
+        self.len += 1;
+    }
+
+    fn evict_half(&mut self) {
+        let mut stamps: Vec<u64> = self.map.values().flatten().map(|v| v.1).collect();
+        let mid = stamps.len() / 2;
+        let (_, cutoff, _) = stamps.select_nth_unstable(mid);
+        let cutoff = *cutoff;
+        self.map.retain(|_, variants| {
+            variants.retain(|v| v.1 >= cutoff);
+            !variants.is_empty()
+        });
+        self.len = self.map.values().map(Vec::len).sum();
+    }
+}
 
 /// Bounds the cache: a clock mints a new run every minute, forever.
 const CACHE_LIMIT: usize = 512;
@@ -68,8 +116,8 @@ fn quantize_size(size_px: f32) -> i32 {
 pub(crate) struct TextRenderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
-    cache: HashMap<CacheKey, TextRun>,
-    metrics_cache: HashMap<(String, Option<String>, i32), (f32, f32)>,
+    cache: RunCache<TextRun>,
+    metrics_cache: RunCache<(f32, f32)>,
 }
 
 impl TextRenderer {
@@ -77,8 +125,8 @@ impl TextRenderer {
         Self {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
-            cache: HashMap::new(),
-            metrics_cache: HashMap::new(),
+            cache: RunCache::new(),
+            metrics_cache: RunCache::new(),
         }
     }
 
@@ -88,8 +136,8 @@ impl TextRenderer {
         if text.is_empty() || size_px <= 0.0 {
             return (0.0, 0.0);
         }
-        let key = (text.to_owned(), family.map(str::to_owned), quantize_size(size_px));
-        if let Some(m) = self.metrics_cache.get(&key) {
+        let size = quantize_size(size_px);
+        if let Some(m) = self.metrics_cache.get(text, family, size, [0; 4]) {
             return *m;
         }
         let metrics = Metrics::new(size_px, size_px * 1.2);
@@ -99,11 +147,8 @@ impl TextRenderer {
         buffer.set_text(text, &family_attrs(family), Shaping::Advanced, None);
         buffer.shape_until_scroll(true);
         let advance = buffer.layout_runs().map(|r| r.line_w).fold(0.0_f32, f32::max);
-        if self.metrics_cache.len() >= CACHE_LIMIT {
-            self.metrics_cache.clear();
-        }
         let out = (advance, metrics.line_height);
-        self.metrics_cache.insert(key, out);
+        self.metrics_cache.insert(text, family, size, [0; 4], out);
         out
     }
 
@@ -118,8 +163,8 @@ impl TextRenderer {
         size_px: f32,
         color: [u8; 4],
     ) -> Option<TextRun> {
-        let key: CacheKey = (text.to_owned(), family.map(str::to_owned), quantize_size(size_px), color);
-        if let Some(run) = self.cache.get(&key) {
+        let size = quantize_size(size_px);
+        if let Some(run) = self.cache.get(text, family, size, color) {
             return Some(run.clone());
         }
 
@@ -146,10 +191,7 @@ impl TextRenderer {
             line_height: rasterized.line_height,
             ascent: rasterized.ascent,
         };
-        if self.cache.len() >= CACHE_LIMIT {
-            self.cache.clear();
-        }
-        self.cache.insert(key, run.clone());
+        self.cache.insert(text, family, size, color, run.clone());
         Some(run)
     }
 }
@@ -307,6 +349,20 @@ fn premultiply(channel: u8, alpha: u8) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn full_run_cache_drops_the_older_half_and_keeps_recent_hits() {
+        let mut cache: super::RunCache<u32> = super::RunCache::new();
+        for i in 0..super::CACHE_LIMIT {
+            cache.insert(&i.to_string(), None, 1, [0; 4], i as u32);
+        }
+        assert_eq!(cache.get("0", None, 1, [0; 4]), Some(&0));
+        cache.insert("new", None, 1, [0; 4], 9);
+        assert!(cache.len() <= super::CACHE_LIMIT / 2 + 2);
+        assert_eq!(cache.get("0", None, 1, [0; 4]), Some(&0));
+        assert_eq!(cache.get("new", None, 1, [0; 4]), Some(&9));
+        assert_eq!(cache.get("1", None, 1, [0; 4]), None);
+    }
+
     use super::*;
 
     fn pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
