@@ -106,3 +106,18 @@ fn forget_device_clears_only_that_device() {
     assert_eq!(e.depth(KEY), 0);
     assert_eq!(e.depth(other), 50);
 }
+
+#[test]
+fn stable_updates_after_prune_match_plain_updates() {
+    let points = [press(30, 5, 0), release(60, 5, 1)];
+    let depths = [10, 35, 70, 55, 20, 40, 90, 10];
+    let mut plain = AnalogEngine::default();
+    let expected = feed(&mut plain, &points, &depths);
+    let mut stable = AnalogEngine::default();
+    stable.prune(KEY, &points);
+    let mut out = Vec::new();
+    for &d in &depths {
+        stable.update_stable(KEY, d, &points, &mut out);
+    }
+    assert_eq!(out.iter().map(|f| (f.edge, f.depth)).collect::<Vec<_>>(), expected);
+}

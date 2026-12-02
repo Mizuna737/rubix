@@ -44,7 +44,7 @@ pub enum PointerTrigger {
 pub struct PointerBinding {
     pub mods: ModKey,
     pub trigger: PointerTrigger,
-    pub chain: Vec<NavAction>,
+    pub chain: std::rc::Rc<[NavAction]>,
     /// For the cheat sheet and learn UI in a later batch.
     pub description: Option<String>,
 }

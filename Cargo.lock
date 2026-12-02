@@ -2251,6 +2251,7 @@ dependencies = [
  "rubix_device_kit",
  "serde",
  "serde_json",
+ "smallvec",
  "smithay",
  "smithay-drm-extras",
  "toml 0.8.23",

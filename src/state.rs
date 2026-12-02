@@ -720,6 +720,7 @@ pub struct RubixState {
     // to open one (None under winit: a plain open). See analog_devices.rs.
     pub(crate) analog: crate::analog::AnalogEngine,
     pub(crate) analog_open: HashMap<String, crate::analog_devices::OpenAnalog>,
+    pub(crate) analog_points: HashMap<crate::gesture::KeyId, crate::input::CachedPoints>,
     pub(crate) analog_session: Option<crate::analog_devices::SessionOpen>,
     // Events for `subscribe_events` clients, drained each loop cycle (ipc.rs).
     pub(crate) pending_ipc_events: Vec<crate::ipc::IpcEvent>,
@@ -937,6 +938,7 @@ impl RubixState {
             typing_running: false,
             analog: Default::default(),
             analog_open: HashMap::new(),
+            analog_points: HashMap::new(),
             analog_session: None,
             pending_ipc_events: Vec::new(),
             ipc_events_wanted: false,
@@ -1879,7 +1881,7 @@ impl RubixState {
         self.rematch_device_profiles();
         // New profiles may declare axes for devices already plugged in, and the
         // points in force came from the old bindings.
-        self.analog.reset_points();
+        self.reset_analog_points();
         self.analog_rescan();
         self.config.animation_duration = new.animation_duration;
         if new.stack_animation.stack_switch == crate::config::StackSwitch::None {

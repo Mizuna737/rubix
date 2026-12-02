@@ -18,6 +18,8 @@
 
 use std::collections::HashMap;
 
+use smallvec::SmallVec;
+
 use crate::gesture::KeyId;
 
 pub const MAX_DEPTH: u8 = 100;
@@ -82,10 +84,21 @@ impl AnalogEngine {
     /// press that jumps past several points acts on them in the order the
     /// finger passed them.
     pub fn update(&mut self, key: KeyId, depth: u8, points: &[Point], out: &mut Vec<AnalogFire>) {
+        self.prune(key, points);
+        self.update_stable(key, depth, points, out);
+    }
+
+    /// Drop the state of points `key` no longer has.
+    pub fn prune(&mut self, key: KeyId, points: &[Point]) {
+        self.state.retain(|(k, edge, d), _| *k != key || points.iter().any(|p| p.edge == *edge && p.depth == *d));
+    }
+
+    /// `update` for a caller that already pruned for this exact `points` set:
+    /// the hot per-sample path skips the full state scan.
+    pub fn update_stable(&mut self, key: KeyId, depth: u8, points: &[Point], out: &mut Vec<AnalogFire>) {
         let depth = depth.min(MAX_DEPTH);
         let previous = self.depth.insert(key, depth).unwrap_or(0);
-        self.state.retain(|(k, edge, d), _| *k != key || points.iter().any(|p| p.edge == *edge && p.depth == *d));
-        let mut order: Vec<&Point> = points.iter().collect();
+        let mut order: SmallVec<[&Point; 8]> = points.iter().collect();
         if depth >= previous {
             order.sort_by_key(|p| (p.depth, p.edge));
         } else {

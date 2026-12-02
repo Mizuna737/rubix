@@ -83,6 +83,7 @@ freedesktop-icons = { version = "0.4", default-features = false }
 # Fuzzy subsequence scoring for the map's search (src/map_search.rs): the matcher behind
 # helix and nucleo, with word-start and consecutive-run bonuses.
 nucleo-matcher = "0.3"
+smallvec = "1"
 
 # Rubix pins a fork of Smithay. Two deltas, in order:
 #

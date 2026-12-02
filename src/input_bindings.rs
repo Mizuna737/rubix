@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use smallvec::SmallVec;
 use smithay::input::keyboard::ModifiersState;
 
 use crate::config::Keybind;
@@ -770,8 +771,8 @@ impl InputBindings {
         facts: Option<&DeviceFacts>,
         pick: impl Fn(&'a DeviceScope) -> &'a Vec<T>,
         global: &'a [T],
-    ) -> Vec<(u32, &'a [T])> {
-        let mut scopes: Vec<(u32, &[T])> = Vec::new();
+    ) -> SmallVec<[(u32, &'a [T]); 8]> {
+        let mut scopes: SmallVec<[(u32, &[T]); 8]> = SmallVec::new();
         for &li in &self.active {
             let layer = &self.layers[li];
             for (si, scope) in layer.scopes.iter().enumerate().filter(|(_, s)| s.selector.applies_to(facts)) {
@@ -943,7 +944,7 @@ impl InputBindings {
             return None;
         }
         let hits = |gesture: Gesture, qualified: bool| {
-            let mut found: Vec<(u8, u32)> = Vec::new();
+            let mut found: SmallVec<[(u8, u32); 4]> = SmallVec::new();
             for (scope, list) in &scopes {
                 for (i, b) in list.iter().enumerate().take(MAX_BINDINGS_PER_SCOPE) {
                     if b.gesture == gesture && (b.depth > 0) == qualified && usable(b) && views.iter().any(|(m, v)| b.matches(code, gesture, m, *v)) {
@@ -960,7 +961,7 @@ impl InputBindings {
             if let Some(id) = plain {
                 depth_tiers.plain.push((gesture, id));
             }
-            let qualified = if axis { hits(gesture, true) } else { Vec::new() };
+            let qualified = if axis { hits(gesture, true) } else { SmallVec::new() };
             depth_tiers.tiers.extend(qualified.iter().map(|(depth, binding)| Tier { gesture, depth: *depth, binding: *binding }));
             ids[slot] = plain.or_else(|| qualified.first().map(|(_, id)| *id));
         }

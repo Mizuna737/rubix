@@ -46,7 +46,7 @@ impl RubixState {
         // without firing, release held virtual modifiers, as on a config reload.
         self.gesture_reset();
         self.config.bindings.set_active_layers(active);
-        self.analog.reset_points();
+        self.reset_analog_points();
         self.ipc_dirty = true;
         let layers = self.active_layer_names();
         self.pending_ipc_events.push(crate::ipc::IpcEvent::LayersChanged { layers });

@@ -24,6 +24,8 @@ use smithay::{
 
 use serde::{Deserialize, Serialize};
 
+use std::rc::Rc;
+
 use crate::focus::KeyboardFocusTarget;
 use crate::state::{PointerWarp, RubixState, Transition};
 use crate::model::grid::{Direction, RevealKind};
@@ -174,7 +176,7 @@ const SDR_WHITE_STEP: f32 = 10.0;
 /// re-deriving modifiers in the backend.
 enum KeyAction {
     /// A binding's actions in order; the first that applies runs.
-    Chain(Vec<NavAction>),
+    Chain(Rc<[NavAction]>),
     SwitchVt(i32),
     /// The key belongs to the gesture engine: not forwarded, nothing to run here.
     Consumed,
@@ -279,6 +281,13 @@ impl RubixState {
         self.pending_ipc_events.push(crate::ipc::IpcEvent::BindingFired { device, key: key_name, gesture, actions });
     }
 
+    /// Forget the cached actuation points and the engine's per-point state:
+    /// the bindings in force are about to differ (layer change, config reload).
+    pub(crate) fn reset_analog_points(&mut self) {
+        self.analog.reset_points();
+        self.analog_points.clear();
+    }
+
     /// One depth sample (0..=100) for an analog key from the raw evdev node
     /// `node`: feed the threshold engine and run what it fires, through the
     /// same fallback-chain dispatch as every other binding.
@@ -290,11 +299,17 @@ impl RubixState {
         let mut fires = Vec::new();
         if self.config.bindings.is_analog_key(code) && !self.learn_open() {
             let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
-            let facts = crate::input_bindings::device_facts(&self.devices, device);
             let vmask = self.gestures.active_mask();
             let also = self.gestures.also_active();
-            let points = self.config.bindings.analog_points(facts.as_ref(), code, &mods, vmask, &also);
-            self.analog.update(key, depth, &points, &mut fires);
+            let fresh = !self.analog_points.get(&key).is_some_and(|c| c.mods == mods && c.vmask == vmask && c.also == also);
+            if fresh {
+                let facts = crate::input_bindings::device_facts(&self.devices, device);
+                let points = self.config.bindings.analog_points(facts.as_ref(), code, &mods, vmask, &also);
+                self.analog.prune(key, &points);
+                self.analog_points.insert(key, CachedPoints { mods, vmask, also, points: points.into() });
+            }
+            let points = Rc::clone(&self.analog_points[&key].points);
+            self.analog.update_stable(key, depth, &points, &mut fires);
         } else {
             self.analog.update(key, depth, &[], &mut fires);
         }
@@ -304,7 +319,7 @@ impl RubixState {
             if self.ipc_events_wanted {
                 self.note_binding_fired(fire.key, format!("{edge}@{}", fire.depth), chain.clone());
             }
-            self.dispatch_chain(chain);
+            self.dispatch_chain(&chain);
         }
     }
 
@@ -318,7 +333,7 @@ impl RubixState {
     /// Run the gestures recognized so far, in order.
     fn run_gesture_fires(&mut self) {
         for chain in std::mem::take(&mut self.pending_gesture_fires) {
-            self.dispatch_chain(chain);
+            self.dispatch_chain(&chain);
         }
     }
 
@@ -487,7 +502,7 @@ impl RubixState {
     /// would for a typed chord; with none, the chord goes to the client.
     fn run_typing_alt(&mut self, alt: &crate::emit_key::EmitKey, device: u32) {
         match self.typing_alt_binding(alt, device) {
-            Some(chain) => self.dispatch_chain(chain),
+            Some(chain) => self.dispatch_chain(&chain),
             None => self.emit_parsed_key(alt),
         }
     }
@@ -495,7 +510,7 @@ impl RubixState {
     /// The chain the binding tables hold for `alt` right now, found the way
     /// `key_filter` finds one: held modifiers plus the chord's own, the keysym
     /// XKB gives that key under them, the same layers and device tables.
-    fn typing_alt_binding(&mut self, alt: &crate::emit_key::EmitKey, device: u32) -> Option<Vec<NavAction>> {
+    fn typing_alt_binding(&mut self, alt: &crate::emit_key::EmitKey, device: u32) -> Option<Rc<[NavAction]>> {
         let keyboard = self.seat.get_keyboard()?;
         let mut mods = keyboard.modifier_state();
         for &m in &alt.mods {
@@ -585,6 +600,7 @@ impl RubixState {
             if removed.device_gone {
                 self.gestures.forget_device(removed.device);
                 self.analog.forget_device(removed.device);
+                self.analog_points.retain(|k, _| k.device != removed.device);
                 self.pending_ipc_events.push(crate::ipc::IpcEvent::DeviceRemoved { id: removed.device });
                 let mut out = Vec::new();
                 self.typing.forget_device(self.gesture_now(), removed.device, &mut out);
@@ -793,7 +809,7 @@ impl RubixState {
         // to keep the client's key state consistent.
         if key_state == KeyState::Pressed {
             match action {
-                Some(KeyAction::Chain(chain)) => self.dispatch_chain(chain),
+                Some(KeyAction::Chain(chain)) => self.dispatch_chain(&chain),
                 // Backend-neutral hand-off: the udev input source picks this
                 // up after the event and calls `session.change_vt`. winit has
                 // no session, so it simply never reads the field.
@@ -1358,12 +1374,12 @@ impl RubixState {
     /// always do; `StackNext`/`StackPrev` do not on an unstacked group or at
     /// either end of a stack, which is what lets a binding fall through to
     /// directional focus.
-    pub(crate) fn dispatch_chain(&mut self, chain: Vec<NavAction>) {
+    pub(crate) fn dispatch_chain(&mut self, chain: &[NavAction]) {
         self.dispatch_chain_with(chain, PointerWarp::Follow);
     }
 
     /// `dispatch_chain`, with the caller deciding whether mouse-follows-focus applies.
-    pub(crate) fn dispatch_chain_with(&mut self, chain: Vec<NavAction>, warp: PointerWarp) {
+    pub(crate) fn dispatch_chain_with(&mut self, chain: &[NavAction], warp: PointerWarp) {
         let applies = |action: &NavAction| match action {
             NavAction::StackNext => self.stack_neighbor(true).is_some(),
             NavAction::StackPrev => self.stack_neighbor(false).is_some(),
@@ -1372,7 +1388,7 @@ impl RubixState {
             NavAction::DeviceControl { device, control, value } => self.device_controls.applies(device, control, value),
             _ => true,
         };
-        if let Some(action) = crate::stack::first_applicable(&chain, applies).cloned() {
+        if let Some(action) = crate::stack::first_applicable(chain, applies).cloned() {
             self.dispatch_nav_with(action, warp);
         }
     }
@@ -1843,4 +1859,13 @@ impl RubixState {
             }
         }
     }
+}
+
+/// The actuation points resolved for one analog key, with the inputs they
+/// were resolved under: a sample reuses them while those are unchanged.
+pub(crate) struct CachedPoints {
+    mods: smithay::input::keyboard::ModifiersState,
+    vmask: u64,
+    also: Vec<(u8, u16)>,
+    points: Rc<[crate::analog::Point]>,
 }

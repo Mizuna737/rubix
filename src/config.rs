@@ -1213,7 +1213,7 @@ pub struct Keybind {
     pub action: NavAction,
     /// Every action in binding order (the first is `action`). Run in order,
     /// stopping at the first one that applies; a plain bind is a chain of one.
-    pub chain: Vec<NavAction>,
+    pub chain: std::rc::Rc<[NavAction]>,
 }
 
 impl Keybind {
@@ -2528,7 +2528,7 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bin
         keysym: keysym?,
         description: None,
         action,
-        chain,
+        chain: chain.into(),
     })
 }
 
@@ -2802,7 +2802,7 @@ fn resolve_bind_table(
             table.pointer.push(PointerBinding {
                 mods: p.mods,
                 trigger: p.trigger,
-                chain,
+                chain: chain.into(),
                 description,
             });
         } else if let Some(mut kb) = parse_chord(&chord, chain, vmods) {

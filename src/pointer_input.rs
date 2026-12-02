@@ -40,7 +40,7 @@ impl RubixState {
 
     /// The actions of the binding `trigger` fires right now (device, real and
     /// virtual modifiers considered), if any.
-    fn pointer_chain(&self, trigger: PointerTrigger) -> Option<Vec<NavAction>> {
+    fn pointer_chain(&self, trigger: PointerTrigger) -> Option<std::rc::Rc<[NavAction]>> {
         let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
         let device = self.input_device.as_ref().and_then(|d| d.device);
         let facts = device_facts(&self.devices, device);
@@ -89,7 +89,7 @@ impl RubixState {
             self.ipc_dirty = true;
         }
         self.pointer_clicks_consumed.insert(button);
-        self.dispatch_chain_with(chain, PointerWarp::Stay);
+        self.dispatch_chain_with(&chain, PointerWarp::Stay);
         true
     }
 
@@ -130,7 +130,7 @@ impl RubixState {
             }
             let notches = self.scroll_accumulators[slot].feed(amount, unit);
             for _ in 0..notches.unsigned_abs().min(8) {
-                self.dispatch_chain_with(chain.clone(), PointerWarp::Stay);
+                self.dispatch_chain_with(&chain, PointerWarp::Stay);
             }
         }
         consumed

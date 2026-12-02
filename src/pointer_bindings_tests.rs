@@ -48,7 +48,7 @@ fn bindings_match_exact_modifiers_and_trigger() {
     let binding = PointerBinding {
         mods: p.mods,
         trigger: p.trigger,
-        chain: vec![NavAction::StackNextWrapping],
+        chain: vec![NavAction::StackNextWrapping].into(),
         description: None,
     };
     let down = PointerTrigger::Scroll(ScrollDirection::Down);
