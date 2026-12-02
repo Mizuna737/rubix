@@ -425,6 +425,8 @@ thread_local! {
 /// redraw only what changed (age 1) once the first full frame is in.
 pub(crate) struct OffscreenCache {
     size: Size<i32, Physical>,
+    /// GL context the renderbuffer name belongs to; a recovered renderer gets a new one.
+    context_id: smithay::backend::renderer::ContextId<smithay::backend::renderer::gles::GlesTexture>,
     buffer: GlesRenderbuffer,
     tracker: OutputDamageTracker,
     rendered: bool,
@@ -454,12 +456,14 @@ where
     RubixRenderElement<R>: RenderElement<R>,
     R: crate::rounding::GlesAccess,
 {
-    if cache.as_ref().is_none_or(|c| c.size != phys) {
+    let context_id = crate::rounding::GlesAccess::gles_renderer(renderer).context_id();
+    if cache.as_ref().is_none_or(|c| c.size != phys || c.context_id != context_id) {
         let buffer = renderer
             .create_buffer(Fourcc::Xrgb8888, Size::<i32, BufferCoord>::from((phys.w, phys.h)))
             .map_err(|e| format!("create_buffer: {e:?}"))?;
         *cache = Some(OffscreenCache {
             size: phys,
+            context_id,
             buffer,
             tracker: OutputDamageTracker::new(phys, 1.0, Transform::Normal),
             rendered: false,

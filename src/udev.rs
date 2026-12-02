@@ -1812,6 +1812,12 @@ fn render_surface(
                 set_sdr_output_properties(&surface.drm_output)
             };
             if staged {
+                // Idle desktop: nothing else would damage this frame, and an empty frame
+                // never commits the staged state.
+                surface.drm_output.with_compositor(|comp| comp.reset_buffer_ages());
+                if let Some(offscreen) = surface.hdr_offscreen.as_mut() {
+                    offscreen.reset_tracker();
+                }
                 surface.applied_connector_hdr = Some(desired_connector_hdr);
                 surface.applied_connector_fullscreen = fullscreen_kind.is_some();
                 surface.fullscreen_gone_at = None;

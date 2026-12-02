@@ -788,8 +788,14 @@ where
 
     // Border + glow is how far the ring reaches into the area from its outer edge on the
     // straight sides; the rounded corners add up to the radius on top of that.
-    let edge = width.max(0) + glow.max(0) + radius.ceil() as i32 + 1;
+    let edge = ring_edge(width, glow, radius);
     Some(BorderRingElement { inner, edge: Some(edge) })
+}
+
+/// Strip thickness covering the ring's reach. The shader's inner edge sits up to
+/// RING_INNER_OVERLAP + 0.5 (smoothstep) + 0.25 (supersample) inside, so round that up, plus one.
+fn ring_edge(width: i32, glow: i32, radius: f32) -> i32 {
+    width.max(0) + glow.max(0) + radius.ceil() as i32 + 3
 }
 
 /// Drop cached rings for windows that no longer exist. Called once per frame by
@@ -936,6 +942,12 @@ mod tests {
     fn a_nearly_covered_window_passes_the_default_threshold() {
         let covered = covered_fraction(rect(0, 0, 100, 100), &[rect(0, 0, 100, 96)]);
         assert!(covered >= 0.9, "got {covered}");
+    }
+
+    #[test]
+    fn ring_edge_covers_inner_overlap_at_zero_radius() {
+        assert_eq!(ring_edge(2, 0, 0.0), 5);
+        assert_eq!(ring_edge(-1, -1, 0.0), 3);
     }
 
     #[test]

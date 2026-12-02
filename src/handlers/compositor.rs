@@ -218,18 +218,13 @@ impl RubixState {
     /// repaints, which is always safe.
     fn nudge_commit(&self, root: &WlSurface, window: Option<&Window>) {
         let Some(udev) = &self.udev_handle else { return };
-        let mut root = root.clone();
-        let mut window = window.cloned();
-        if window.is_none() {
-            if let Some(popup) = self.popups.find_popup(&root) {
-                // A popup repaints wherever its parent does.
-                if let Ok(parent) = smithay::desktop::find_popup_root_surface(&popup) {
-                    window = self.window_id_for_surface(&parent).and_then(|id| self.windows.get(&id)).cloned();
-                    root = parent;
-                }
-            }
-        }
-        let placed = if let Some(window) = &window {
+        let root = root.clone();
+        let window = window.cloned();
+        // A popup can spill onto another output than its parent's, so it repaints all.
+        let is_popup = window.is_none() && self.popups.find_popup(&root).is_some();
+        let placed = if is_popup {
+            None
+        } else if let Some(window) = &window {
             let outputs: Vec<_> = self.space.outputs_for_element(window);
             (!outputs.is_empty()).then_some(outputs)
         } else {
