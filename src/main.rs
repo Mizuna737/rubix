@@ -86,6 +86,82 @@ pub use state::RubixState;
 
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+static GREETER_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `rubix --greeter`: compositor for a login greeter. Set once in `main`
+/// before the config is read; every session-only subsystem checks it.
+pub(crate) fn greeter_mode() -> bool {
+    GREETER_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What `main` was asked to start, after the client subcommands are ruled out.
+#[derive(Debug, PartialEq)]
+enum Launch {
+    /// A normal session, optionally spawning one command (`-c`, nested dev).
+    Session(Option<String>),
+    /// `--greeter -- <command> [args...]`: run the command, exit when it does.
+    Greeter(Vec<String>),
+    Help,
+}
+
+const USAGE: &str = "usage: rubix [-c|--command <cmd>]
+       rubix --greeter -- <command> [args...]
+       rubix screen on|off|toggle|status [OUTPUT]
+       rubix idle poke
+       rubix palette ...
+       rubix theme ...";
+
+/// `None` for anything that is not a known launch form, so a mistyped
+/// subcommand prints usage instead of starting a second compositor.
+fn parse_launch(args: &[String]) -> Option<Launch> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        [] => Some(Launch::Session(None)),
+        ["-c" | "--command", command] => Some(Launch::Session(Some(command.to_string()))),
+        ["-h" | "--help"] => Some(Launch::Help),
+        ["--greeter", rest @ ..] => {
+            let command = rest.strip_prefix(&["--"]).unwrap_or(rest);
+            (!command.is_empty()).then(|| Launch::Greeter(command.iter().map(|a| a.to_string()).collect()))
+        }
+        _ => None,
+    }
+}
+
+/// Spawn the greeter and stop the event loop when it exits, whatever its
+/// status, so greetd can start the chosen session right away.
+fn spawn_greeter(
+    event_loop: &EventLoop<RubixState>,
+    command: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use smithay::reexports::calloop::channel;
+    // No XWayland runs here; an inherited DISPLAY would point at someone else's.
+    let mut child = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .env_remove("DISPLAY")
+        .spawn()
+        .map_err(|e| format!("greeter: failed to spawn {:?}: {e}", command[0]))?;
+    tracing::info!("startup: greeter {:?} spawned at {:.3}s", command[0], since_start());
+    let (tx, rx) = channel::channel::<std::io::Result<std::process::ExitStatus>>();
+    event_loop
+        .handle()
+        .insert_source(rx, |event, _, data: &mut RubixState| {
+            if let channel::Event::Msg(status) = event {
+                match status {
+                    Ok(status) => tracing::info!("greeter exited ({status}) at {:.3}s; shutting down", since_start()),
+                    Err(e) => tracing::warn!("greeter wait failed ({e}); shutting down"),
+                }
+                data.loop_signal.stop();
+            }
+        })
+        .map_err(|e| format!("greeter: failed to register exit watch: {e}"))?;
+    std::thread::Builder::new()
+        .name("greeter-wait".into())
+        .spawn(move || {
+            let _ = tx.send(child.wait());
+        })?;
+    Ok(())
+}
+
 /// Seconds since `main` started, for the `startup:` timeline log lines.
 pub(crate) fn since_start() -> f64 {
     PROCESS_START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
@@ -883,6 +959,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(code) = handle_theme_subcommand(&cli_args) {
         std::process::exit(code);
     }
+    let launch = match parse_launch(&cli_args) {
+        Some(Launch::Help) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Some(launch) => launch,
+        None => {
+            eprintln!("rubix: unrecognized arguments {cli_args:?}\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if matches!(launch, Launch::Greeter(_)) {
+        GREETER_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 
     use tracing_subscriber::fmt::writer::MakeWriterExt;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1001,13 +1091,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         since_start()
     );
 
-    let reserved_display = init_xwayland(&event_loop.handle(), &data.display_handle);
-    if let Some(n) = reserved_display {
-        push_display_env(n);
+    // Session-only subsystems. The greeter gets none of them: no X11, no
+    // session environment pushes or autostart (startup is also emptied in
+    // `Config::resolve`, with idle blanking and the theme hook), no portal
+    // and no device-control addons. Its tray module is refused in
+    // `bar_modules::build_module`.
+    let greeter = match &launch {
+        Launch::Greeter(command) => Some(command),
+        _ => None,
+    };
+    if let Some(command) = greeter {
+        spawn_greeter(&event_loop, command)?;
+    } else {
+        let reserved_display = init_xwayland(&event_loop.handle(), &data.display_handle);
+        if let Some(n) = reserved_display {
+            push_display_env(n);
+        }
+        // Before the first dispatch, which renders the first frame and can
+        // block for seconds on a cold GL shader cache.
+        run_startup_commands(&data, reserved_display);
     }
-    // Before the first dispatch, which renders the first frame and can block
-    // for seconds on a cold GL shader cache.
-    run_startup_commands(&data, reserved_display);
 
     init_config_watch(&event_loop);
 
@@ -1017,18 +1120,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ipc_clients = crate::ipc::init_ipc(&event_loop, data.xdisplay);
 
-    crate::portal::init_portal(&event_loop);
-
-    crate::device_control::init(&event_loop);
+    if greeter.is_none() {
+        crate::portal::init_portal(&event_loop);
+        crate::device_control::init(&event_loop);
+    }
 
     // Optional startup command for nested dev (`rubix -c <cmd>`). No default
     // spawn: launchers (rofi via Super+space) and the config `startup` hook
     // cover normal session bring-up, so an empty desktop is the right default.
-    let mut args = std::env::args().skip(1);
-    let flag = args.next();
-    let arg = args.next();
-
-    if let (Some("-c") | Some("--command"), Some(command)) = (flag.as_deref(), arg) {
+    if let Launch::Session(Some(command)) = &launch {
         let mut cmd = std::process::Command::new(command);
         cmd.envs(data.theme_env.iter().cloned());
         spawn_reaped(cmd);
@@ -1109,6 +1209,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
 
+    tracing::info!("event loop stopped at {:.3}s; exiting", since_start());
     mark_clean_exit();
     Ok(())
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::{parse_launch, Launch};
+
+    fn parse(args: &[&str]) -> Option<Launch> {
+        parse_launch(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn known_forms_parse_and_unknown_ones_do_not() {
+        assert_eq!(parse(&[]), Some(Launch::Session(None)));
+        assert_eq!(parse(&["-c", "kitty"]), Some(Launch::Session(Some("kitty".into()))));
+        assert_eq!(
+            parse(&["--greeter", "--", "regreet", "--x"]),
+            Some(Launch::Greeter(vec!["regreet".into(), "--x".into()]))
+        );
+        assert_eq!(parse(&["--greeter", "regreet"]), Some(Launch::Greeter(vec!["regreet".into()])));
+        assert_eq!(parse(&["--greeter", "--"]), None);
+        assert_eq!(parse(&["--greeter"]), None);
+        assert_eq!(parse(&["-c"]), None);
+        assert_eq!(parse(&["outputs"]), None);
+        assert_eq!(parse(&["--bogus"]), None);
+    }
 }

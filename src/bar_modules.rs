@@ -159,6 +159,8 @@ pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn
         "minimap" => Some(Box::new(crate::bar_minimap::MinimapModule::new(cfg.minimap.clone()))),
         "volume" => Some(Box::new(VolumeModule::new(cfg.volume.clone(), cfg.menus.volume.clone()))),
         "network" => Some(Box::new(crate::bar_network::NetworkModule::new(cfg.network.clone(), cfg.menus.network.clone()))),
+        // The tray would claim StatusNotifierWatcher on the greeter's bus.
+        "tray" if crate::greeter_mode() => None,
         "tray" => Some(Box::new(crate::bar_tray::TrayModule::new(cfg.tray.clone()))),
         "layers" => Some(Box::new(crate::bar_layers::LayersModule::new(cfg.layers.clone()))),
         _ => {

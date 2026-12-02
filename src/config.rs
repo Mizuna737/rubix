@@ -2395,7 +2395,7 @@ impl Config {
         // one so an out-of-range `sdr_white_nits` cannot drag the backdrop
         // reference somewhere the display never goes.
         let sdr_white_nits = raw.sdr_white_nits.clamp(80.0, 300.0);
-        Config {
+        let mut config = Config {
             visible_columns: raw.layout.visible_columns,
             diagnostics: DiagnosticsConfig { config_errors: raw.diagnostics.config_errors, watchdog_secs: raw.diagnostics.watchdog_secs },
             outer_gap: raw.layout.outer_gap,
@@ -2451,7 +2451,16 @@ impl Config {
             },
             stack_indicator: resolve_stack_indicator(raw.stack_indicator),
             learn: resolve_learn(raw.learn),
+        };
+        // The login screen runs no session: nothing to autostart, no screen
+        // blanking under the greeter, no user hook. Applied here so a config
+        // reload cannot bring any of them back.
+        if crate::greeter_mode() {
+            config.startup.clear();
+            config.idle.enabled = false;
+            config.theme.on_change = None;
         }
+        config
     }
 
     /// Re-read and re-merge every `*.toml` file under the user's config
