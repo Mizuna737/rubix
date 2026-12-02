@@ -1,0 +1,6 @@
+[terminal]
+vt = 1
+
+[default_session]
+command = "env XDG_CONFIG_HOME=/var/lib/rubixGreeter/config /var/lib/rubixGreeter/rubix --greeter -- regreet -c /var/lib/rubixGreeter/regreet.toml -s /var/lib/rubixGreeter/regreet.css -l /var/log/regreet/log"
+user = "greeter"

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Rubix
+Comment=Rubix Wayland compositor
+Exec=/usr/local/bin/rubixSession
+Type=Application
+DesktopNames=Rubix

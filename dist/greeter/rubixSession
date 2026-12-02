@@ -1,0 +1,23 @@
+#!/bin/bash
+# Rubix login session launched by greetd. Not exec'd into rubix, so the
+# rubix-session.target stop below still runs when the compositor exits.
+# Re-enters a zsh login shell so the environment matches a tty1 login, with
+# RUBIX_SESSION=1 telling ~/.zprofile not to start its own launcher.
+
+if [[ -z ${RUBIX_SESSION_INNER:-} ]]; then
+    export RUBIX_SESSION=1 RUBIX_SESSION_INNER=1
+    exec zsh -l -c '/usr/local/bin/rubixSession'
+fi
+
+logDir=$HOME/.cache/rubix
+mkdir -p "$logDir/crashes"
+for n in {9..1}; do
+    [[ -f $logDir/session.log.$n ]] && mv "$logDir/session.log.$n" "$logDir/session.log.$((n + 1))"
+done
+[[ -f $logDir/session.log ]] && mv "$logDir/session.log" "$logDir/session.log.1"
+
+"$HOME/Projects/rubix/target/release/rubix" 2>&1 | tee "$logDir/session.log"
+status=${PIPESTATUS[0]}
+(( status != 0 )) && cp "$logDir/session.log" "$logDir/crashes/session-$(date +%Y%m%d-%H%M%S).log"
+systemctl --user stop rubix-session.target 2>/dev/null
+exit "$status"
