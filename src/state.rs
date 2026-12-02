@@ -783,6 +783,17 @@ pub struct RubixState {
     pub(crate) output_power: HashMap<String, ZwlrOutputPowerV1>,
 }
 
+/// Move `window` to `loc` in the space. A window already mapped is relocated in place:
+/// `map_element` would remove and re-append it, re-stacking it above everything on every
+/// animation frame.
+fn place_window(space: &mut Space<Window>, window: &Window, loc: (i32, i32)) {
+    if space.element_location(window).is_some() {
+        space.relocate_element(window, loc);
+    } else {
+        space.map_element(window.clone(), loc, false);
+    }
+}
+
 impl RubixState {
     pub fn new(event_loop: &mut EventLoop<'static, Self>, display: Display<Self>, config: Config) -> Self {
         let start_time = std::time::Instant::now();
@@ -1441,8 +1452,18 @@ impl RubixState {
     }
 
     pub(crate) fn window_identity(&self, id: u32) -> (Option<String>, Option<String>) {
+        self.with_window_identity(id, |app_id, title| (app_id.map(str::to_owned), title.map(str::to_owned)))
+    }
+
+    /// `window_identity` without the copies: runs `f` on borrowed app id and title
+    /// (under the toplevel's lock for Wayland windows, so keep `f` short).
+    pub(crate) fn with_window_identity<R>(
+        &self,
+        id: u32,
+        f: impl FnOnce(Option<&str>, Option<&str>) -> R,
+    ) -> R {
         let Some(window) = self.windows.get(&id) else {
-            return (None, None);
+            return f(None, None);
         };
         match window.underlying_surface() {
             WindowSurface::Wayland(toplevel) => {
@@ -1452,14 +1473,14 @@ impl RubixState {
                         .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
                         .map(|d| d.lock().unwrap());
                     match attrs {
-                        Some(attrs) => (attrs.app_id.clone(), attrs.title.clone()),
-                        None => (None, None),
+                        Some(attrs) => f(attrs.app_id.as_deref(), attrs.title.as_deref()),
+                        None => f(None, None),
                     }
                 })
             }
             WindowSurface::X11(x11) => {
-                let non_empty = |s: String| (!s.is_empty()).then_some(s);
-                (non_empty(x11.class()), non_empty(x11.title()))
+                let (class, title) = (x11.class(), x11.title());
+                f((!class.is_empty()).then_some(class.as_str()), (!title.is_empty()).then_some(title.as_str()))
             }
         }
     }
@@ -1812,6 +1833,7 @@ impl RubixState {
     /// next keypress -- `process_input_event` reads `config.keybinds` fresh each
     /// time, so no re-registration is needed.
     pub fn reload_config(&mut self) {
+        crate::cursor::reset_cursor_env();
         let reloaded = Config::reload();
         // Drained here, not inside the `Some` arm: a config that fails to parse
         // outright is the single most important case to surface, and that is
@@ -2178,7 +2200,7 @@ impl RubixState {
                             self.space.unmap_elem(window);
                         }
                         _ => {
-                            self.space.map_element(window.clone(), (tween.to.x, tween.to.y), false);
+                            place_window(&mut self.space, window, (tween.to.x, tween.to.y));
                         }
                     }
                 }
@@ -2260,7 +2282,7 @@ impl RubixState {
                 }
                 None => {
                     if let Some(window) = self.windows.get(id) {
-                        self.space.map_element(window.clone(), (pos.x, pos.y), false);
+                        place_window(&mut self.space, window, (pos.x, pos.y));
                     }
                 }
             }
@@ -2275,7 +2297,7 @@ impl RubixState {
                 if let Some(window) = self.windows.get(&id) {
                     match tween.kind {
                         TweenKind::Leave => { self.space.unmap_elem(window); }
-                        _ => { self.space.map_element(window.clone(), (tween.to.x, tween.to.y), false); }
+                        _ => { place_window(&mut self.space, window, (tween.to.x, tween.to.y)); }
                     }
                 }
             }

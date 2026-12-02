@@ -1680,6 +1680,9 @@ where
     R::TextureId: Send + Clone + Texture + 'static,
     RubixRenderElement<R>: RenderElement<R>,
 {
+    if state.active_ghosts.is_empty() && state.active_scales.is_empty() && state.active_flips.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     let radius = state.config.decoration.corner_radius as f32;
     let per_window_program = matches!(mode, SpaceMode::TonemapSdr | SpaceMode::HdrComposite);
     let Some(region) = state.space.output_geometry(output) else {
@@ -1688,7 +1691,11 @@ where
     let round = (radius > 0.0 || per_window_program || !state.active_flips.is_empty())
         .then(|| round_shaders(renderer.gles_renderer()))
         .flatten();
-    let occlusion = crate::decoration::occlusion_map(state, output);
+    let occlusion = if state.active_ghosts.is_empty() && state.active_scales.is_empty() {
+        Default::default()
+    } else {
+        crate::decoration::occlusion_map(state, output)
+    };
 
     let mut elements = Vec::new();
     let mut backdrops = Vec::new();
