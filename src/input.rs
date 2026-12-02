@@ -197,6 +197,12 @@ enum KeyAction {
 /// reported as `Super+Super_L` and `Super+Control+Control_L`. A modifier press
 /// is not a chord: it can match no bind, so echoing it makes a listen-mode UI
 /// announce two misses before every real chord.
+/// Ctrl+Alt+Fn resolves (via xkb) to an XF86Switch_VT_n keysym. These are
+/// contiguous, so the VT number is the offset + 1.
+pub(crate) fn vt_for_keysym(sym: u32) -> Option<i32> {
+    (KEY_XF86Switch_VT_1..=KEY_XF86Switch_VT_12).contains(&sym).then(|| (sym - KEY_XF86Switch_VT_1 + 1) as i32)
+}
+
 fn is_modifier_keysym(sym: u32) -> bool {
     // Shift_L (0xffe1) through Hyper_R (0xffee) is one contiguous block
     // covering shift/control/caps/meta/alt/super/hyper. The ISO level shifts
@@ -680,10 +686,7 @@ impl RubixState {
     /// The binding filter for one key edge, before fates: see `key_filter_tracked`.
     fn key_filter(&mut self, key_state: KeyState, mods: &ModifiersState, handle: smithay::input::keyboard::KeysymHandle<'_>) -> FilterResult<KeyAction> {
         let sym = handle.modified_sym().raw();
-        // Ctrl+Alt+Fn resolves (via xkb) to an XF86Switch_VT_n keysym.
-        // These are contiguous, so the VT number is the offset + 1.
-        if (KEY_XF86Switch_VT_1..=KEY_XF86Switch_VT_12).contains(&sym) {
-            let vt = (sym - KEY_XF86Switch_VT_1 + 1) as i32;
+        if let Some(vt) = vt_for_keysym(sym) {
             return FilterResult::Intercept(KeyAction::SwitchVt(vt));
         }
         let pressed = key_state == KeyState::Pressed;
@@ -783,6 +786,11 @@ impl RubixState {
     /// One key edge through the filter and its aftermath: the client, the
     /// gesture engine, bindings. Also how withheld keys are run again.
     fn handle_key(&mut self, key_code: smithay::input::keyboard::Keycode, key_state: KeyState, time: u32) {
+        // Typing-stage replays come back through here too.
+        if self.session_lock.is_locked() {
+            self.locked_key(key_code, key_state, time);
+            return;
+        }
         let serial = SERIAL_COUNTER.next_serial();
         // The filter intercepts our Super chords on BOTH press and release
         // (so the client never sees an orphaned edge) and returns the resolved
@@ -864,6 +872,11 @@ impl RubixState {
             if consume_press {
                 return;
             }
+        }
+
+        if self.session_lock.is_locked() {
+            self.locked_input_event(event);
+            return;
         }
 
         // The learn overlay takes every device: buttons are keys to learn, motion and scrolling
@@ -1380,6 +1393,9 @@ impl RubixState {
 
     /// `dispatch_chain`, with the caller deciding whether mouse-follows-focus applies.
     pub(crate) fn dispatch_chain_with(&mut self, chain: &[NavAction], warp: PointerWarp) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         let applies = |action: &NavAction| match action {
             NavAction::StackNext => self.stack_neighbor(true).is_some(),
             NavAction::StackPrev => self.stack_neighbor(false).is_some(),
@@ -1421,6 +1437,9 @@ impl RubixState {
     /// One key edge straight to the seat (client or active grab), bypassing
     /// the binding filter.
     fn inject_key(&mut self, code: u16, pressed: bool) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         let Some(keyboard) = self.seat.get_keyboard() else { return };
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
         let time = std::time::Duration::from(smithay::utils::Clock::<smithay::utils::Monotonic>::new().now()).as_millis() as u32;
@@ -1441,6 +1460,10 @@ impl RubixState {
     /// `dispatch_nav`, with the caller deciding whether mouse-follows-focus
     /// applies: a pointer-driven action leaves the pointer where it is.
     pub(crate) fn dispatch_nav_with(&mut self, action: NavAction, warp: PointerWarp) {
+        // Bindings, gestures, analog points and IPC `action` all land here.
+        if self.session_lock.is_locked() {
+            return;
+        }
         if matches!(action, NavAction::ToggleMap) {
             self.toggle_map();
             return;

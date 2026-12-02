@@ -398,6 +398,7 @@ const IDLE_SCHEMA: &[(&str, Schema)] = &[
     ("screen_off_seconds", Schema::Leaf),
     ("inhibit_when_fullscreen", Schema::Leaf),
 ];
+const LOCK_SCHEMA: &[(&str, Schema)] = &[("color", Schema::Leaf)];
 const LAYOUT_SCHEMA: &[(&str, Schema)] =
     &[("visible_columns", Schema::Leaf), ("outer_gap", Schema::Leaf), ("inner_gap", Schema::Leaf)];
 const ANIMATION_SCHEMA: &[(&str, Schema)] = &[
@@ -703,6 +704,7 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("rule", Schema::ArrayOfTables(WINDOW_RULE_SCHEMA)),
     ("wallpaper", Schema::Table(WALLPAPER_SCHEMA)),
     ("idle", Schema::Table(IDLE_SCHEMA)),
+    ("lock", Schema::Table(LOCK_SCHEMA)),
     ("theme", Schema::Table(THEME_SCHEMA)),
     ("bar", Schema::Table(BAR_SCHEMA)),
     ("indicators", Schema::Table(INDICATORS_SCHEMA)),

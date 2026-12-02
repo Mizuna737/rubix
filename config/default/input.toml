@@ -368,6 +368,11 @@ mouse_follows_focus = false
 # Rubix; the compositor grants it keyboard focus via layer-shell keyboard
 # interactivity (see focus_interactive_layer).
 "Super+space" = { Spawn = "rofi -show drun" }
+# Lock the screen. Rubix has no built-in locker; any ext-session-lock client
+# works. If the locker crashes the screen stays locked: switch to another VT,
+# then run `swaylock` there with the session's WAYLAND_DISPLAY and
+# XDG_RUNTIME_DIR to get a prompt back.
+# "Super+Ctrl+l" = { Spawn = "swaylock -f -c 000000" }
 # Audio. Bare XF86 media keysyms (resolved case-sensitively by xkb) reach the
 # compositor via libinput on the TTY; each Spawns a pactl command against the
 # default sink/source. The waybar volume module reacts on its own via `pactl

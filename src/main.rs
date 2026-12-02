@@ -67,6 +67,7 @@ mod portal;
 mod rounding;
 mod foreign_toplevel;
 mod screencopy;
+mod session_lock;
 mod stack;
 mod stack_anim;
 mod state;

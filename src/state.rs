@@ -767,6 +767,8 @@ pub struct RubixState {
     #[allow(dead_code)]
     pub(crate) idle_inhibit_manager_state: smithay::wayland::idle_inhibit::IdleInhibitManagerState,
     pub(crate) idle_notifier_state: smithay::wayland::idle_notify::IdleNotifierState<RubixState>,
+    /// ext-session-lock-v1; see src/session_lock.rs.
+    pub(crate) session_lock: crate::session_lock::SessionLock,
 
     // ---- Screen power / wlr-output-power-management-v1 (Phase 3) ----
     //
@@ -804,6 +806,7 @@ impl RubixState {
 
         let compositor_state = CompositorState::new::<Self>(&dh);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
+        let session_lock = crate::session_lock::SessionLock::new(&dh);
         // CLOCK_MONOTONIC: matches the clock DRM reports page-flip timestamps
         // against, so the times we hand clients need no conversion.
         let presentation_state =
@@ -1026,6 +1029,7 @@ impl RubixState {
             idle_inhibited: false,
             idle_inhibit_manager_state,
             idle_notifier_state,
+            session_lock,
             output_power: HashMap::new(),
         };
         // Arm the idle timer from a cold start too -- a session nobody has
@@ -3750,11 +3754,16 @@ fn mouse_follows_focus_target(
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// Set the moment the client is disconnected or killed for a protocol
+    /// error, before its objects are cleaned up; see `session_lock::LockBook::unlock`.
+    pub killed: std::sync::atomic::AtomicBool,
 }
 
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
+        self.killed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 use smithay::utils::{ClockSource, Monotonic};

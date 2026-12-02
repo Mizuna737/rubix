@@ -189,6 +189,10 @@ where
     let scale = 1.0_f64;
 
     let phys = Size::<i32, Physical>::from((geo.size.w.max(1), geo.size.h.max(1)));
+    if state.session_lock.is_locked() {
+        let cover = crate::session_lock::cover_element(state, "portal-window", phys);
+        return render_and_readback(renderer, cache, skip_if_undamaged, phys, &[cover]);
+    }
     let origin: Point<i32, smithay::utils::Logical> = Point::from((0, 0)) - geo.loc;
     let loc = origin.to_physical_precise_round(scale);
 
