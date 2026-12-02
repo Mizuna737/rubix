@@ -3224,11 +3224,52 @@ impl RubixState {
         self.iconified.remove(&id);
     }
 
+    /// Sends the tiled/fullscreen size configure for one window. `sync_fullscreen_prop`
+    /// also updates `_NET_WM_STATE_FULLSCREEN` on X11 clients (snap path only; the
+    /// animate path has never touched it).
+    fn configure_window(window: &Window, rect: &Rect, is_fullscreen: bool, sync_fullscreen_prop: bool) {
+        match window.underlying_surface() {
+            WindowSurface::Wayland(toplevel) => {
+                toplevel.with_pending_state(|state| {
+                    state.size = Some((rect.width as i32, rect.height as i32).into());
+                    if is_fullscreen {
+                        state.states.set(xdg_toplevel::State::Fullscreen);
+                        state.states.unset(xdg_toplevel::State::TiledLeft);
+                        state.states.unset(xdg_toplevel::State::TiledRight);
+                        state.states.unset(xdg_toplevel::State::TiledTop);
+                        state.states.unset(xdg_toplevel::State::TiledBottom);
+                    } else {
+                        state.states.set(xdg_toplevel::State::TiledLeft);
+                        state.states.set(xdg_toplevel::State::TiledRight);
+                        state.states.set(xdg_toplevel::State::TiledTop);
+                        state.states.set(xdg_toplevel::State::TiledBottom);
+                        state.states.unset(xdg_toplevel::State::Fullscreen);
+                    }
+                });
+                toplevel.send_pending_configure();
+            }
+            WindowSurface::X11(x11) => {
+                // Set before the configure so a client reading the property on the
+                // configure event already sees the new value.
+                if sync_fullscreen_prop {
+                    let _ = x11.set_fullscreen(is_fullscreen);
+                }
+                // X11 configure carries position AND size in one rect.
+                let _ = x11.configure(Some(Rectangle::new(
+                    (rect.x as i32, rect.y as i32).into(),
+                    (rect.width as i32, rect.height as i32).into(),
+                )));
+            }
+        }
+    }
+
     pub fn apply_layout(&mut self) {
         let mut targets: Vec<(u32, Rect)> = Vec::new();
         let mut new_lines: HashMap<u32, HashMap<u32, Rect>> = HashMap::new();
+        let mut bounds_by_monitor: HashMap<u32, Rect> = HashMap::new();
         for monitor in &self.workspace.monitors {
             if let Some(bounds) = self.output_bounds_for(monitor.id) {
+                bounds_by_monitor.insert(monitor.id, bounds);
                 targets.extend(monitor.compute_layout(bounds, self.config.outer_gap, self.config.inner_gap));
                 let lines = crate::indicators::indicator_rects(
                     monitor,
@@ -3243,7 +3284,7 @@ impl RubixState {
                 );
             }
         }
-        let old_lines = std::mem::replace(&mut self.line_laid, new_lines.clone());
+        let old_lines = std::mem::replace(&mut self.line_laid, new_lines);
 
         // Stacking: keep every window's grid slot, but hand every member of a
         // stacked group the group's whole rect. Only applies while the group is
@@ -3272,7 +3313,7 @@ impl RubixState {
             }
             let is_maximized = maximized.is_some_and(|w| ids.contains(&w));
             let rect = if is_maximized {
-                self.output_bounds_for(*monitor_id).map(|bounds| {
+                bounds_by_monitor.get(monitor_id).map(|bounds| {
                     let gap = self.config.outer_gap;
                     Rect {
                         x: bounds.x + gap,
@@ -3290,8 +3331,10 @@ impl RubixState {
                 entry.1 = rect;
             }
             let top = crate::stack::stack_top(ids, self.focus_history.recent().map(|e| e.id)).unwrap_or(ids[0]);
-            hidden_by_stack.extend(crate::stack::hidden_members(ids, top));
-            hidden_rects.extend(crate::stack::hidden_members(ids, top).map(|id| (id, rect)));
+            for id in crate::stack::hidden_members(ids, top) {
+                hidden_by_stack.insert(id);
+                hidden_rects.push((id, rect));
+            }
             stack_views.push(crate::stack::StackView {
                 monitor: *monitor_id,
                 rect,
@@ -3391,45 +3434,8 @@ impl RubixState {
                         .unwrap_or(true);
 
                     if state_changed {
-                        match window.underlying_surface() {
-                            WindowSurface::Wayland(toplevel) => {
-                                toplevel.with_pending_state(|state| {
-                                    state.size = Some((rect.width as i32, rect.height as i32).into());
-                                    if is_fullscreen {
-                                        state.states.set(xdg_toplevel::State::Fullscreen);
-                                        state.states.unset(xdg_toplevel::State::TiledLeft);
-                                        state.states.unset(xdg_toplevel::State::TiledRight);
-                                        state.states.unset(xdg_toplevel::State::TiledTop);
-                                        state.states.unset(xdg_toplevel::State::TiledBottom);
-                                    } else {
-                                        state.states.set(xdg_toplevel::State::TiledLeft);
-                                        state.states.set(xdg_toplevel::State::TiledRight);
-                                        state.states.set(xdg_toplevel::State::TiledTop);
-                                        state.states.set(xdg_toplevel::State::TiledBottom);
-                                        state.states.unset(xdg_toplevel::State::Fullscreen);
-                                    }
-                                });
-                                toplevel.send_pending_configure();
-                                self.last_configured.insert(id, (rect.clone(), is_fullscreen));
-                            }
-                            WindowSurface::X11(x11) => {
-                                // The compositor can now enter fullscreen on the
-                                // client's behalf (`ToggleFullscreen`), so
-                                // `_NET_WM_STATE_FULLSCREEN` can no longer be
-                                // assumed already correct -- set it before the
-                                // configure so a client reading the property on
-                                // the configure event already sees the new value.
-                                let _ = x11.set_fullscreen(is_fullscreen);
-                                // X11 configure carries position AND size in one rect.
-                                // map_element below still sets the compositor-side
-                                // location; keep both.
-                                let _ = x11.configure(Some(Rectangle::new(
-                                    (rect.x as i32, rect.y as i32).into(),
-                                    (rect.width as i32, rect.height as i32).into(),
-                                )));
-                                self.last_configured.insert(id, (rect.clone(), is_fullscreen));
-                            }
-                        }
+                        Self::configure_window(&window, &rect, is_fullscreen, true);
+                        self.last_configured.insert(id, (rect.clone(), is_fullscreen));
                     }
 
                     // `relocate_element` for a window already in the Space:
@@ -3458,7 +3464,7 @@ impl RubixState {
                 let Some(bounds) = self
                     .workspace
                     .active_monitor()
-                    .and_then(|m| self.output_bounds_for(m.id))
+                    .and_then(|m| bounds_by_monitor.get(&m.id).cloned())
                 else {
                     self.settle_tweens();
                     return;
@@ -3503,38 +3509,7 @@ impl RubixState {
 
                     let is_fullscreen = self.fullscreen_windows.contains(id);
 
-                    match window.underlying_surface() {
-                        WindowSurface::Wayland(toplevel) => {
-                            toplevel.with_pending_state(|state| {
-                                state.size = Some((rect.width as i32, rect.height as i32).into());
-                                if is_fullscreen {
-                                    state.states.set(xdg_toplevel::State::Fullscreen);
-                                    state.states.unset(xdg_toplevel::State::TiledLeft);
-                                    state.states.unset(xdg_toplevel::State::TiledRight);
-                                    state.states.unset(xdg_toplevel::State::TiledTop);
-                                    state.states.unset(xdg_toplevel::State::TiledBottom);
-                                } else {
-                                    state.states.set(xdg_toplevel::State::TiledLeft);
-                                    state.states.set(xdg_toplevel::State::TiledRight);
-                                    state.states.set(xdg_toplevel::State::TiledTop);
-                                    state.states.set(xdg_toplevel::State::TiledBottom);
-                                    state.states.unset(xdg_toplevel::State::Fullscreen);
-                                }
-                            });
-                            toplevel.send_pending_configure();
-                        }
-                        WindowSurface::X11(x11) => {
-                            // Same rect-carries-position-and-size as the snap
-                            // path; map_element for the tween is driven by the
-                            // plan below (unchanged) -- X11 windows animate
-                            // identically since space placement is
-                            // surface-agnostic.
-                            let _ = x11.configure(Some(Rectangle::new(
-                                (rect.x as i32, rect.y as i32).into(),
-                                (rect.width as i32, rect.height as i32).into(),
-                            )));
-                        }
-                    }
+                    Self::configure_window(&window, rect, is_fullscreen, false);
                 }
 
                 // 4-6. Plan tweens, map enter/move at from-position, store.
@@ -3566,7 +3541,7 @@ impl RubixState {
                     let empty = HashMap::new();
                     let line_plan = Self::plan_line_tweens(
                         old_lines.get(&mid).unwrap_or(&empty),
-                        new_lines.get(&mid).unwrap_or(&empty),
+                        self.line_laid.get(&mid).unwrap_or(&empty),
                         transition,
                         bounds,
                         Instant::now(),
