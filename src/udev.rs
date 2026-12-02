@@ -582,9 +582,11 @@ pub fn init_udev(
                         vendor: device.id_vendor() as u16,
                         product: device.id_product() as u16,
                         name: device.name().into_owned(),
-                        group: device.device_group().as_raw() as usize as u64,
+                        group: crate::devices::usb_group(device.sysname()).unwrap_or(device.device_group().as_raw() as usize as u64),
                         keyboard: device.has_capability(DeviceCapability::Keyboard),
                         pointer: device.has_capability(DeviceCapability::Pointer),
+                        typing_keys: crate::devices::has_typing_keys(|k| device.keyboard_has_key(u32::from(k)).unwrap_or(false)),
+                        virtual_node: crate::devices::is_virtual_node(device.sysname()),
                     });
                     // A node whose open was deferred until libinput claimed it.
                     data.analog_rescan();

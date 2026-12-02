@@ -244,14 +244,12 @@ impl RubixState {
             };
             // The same physical device may already be known through libinput
             // (its digital keys): join that logical device rather than split it.
-            let group = self
-                .devices
-                .all()
-                .iter()
-                .find(|d| d.vendor == c.vendor && d.product == c.product)
-                .map_or(u64::MAX, |d| d.group);
+            let group = crate::devices::usb_group(&c.node).unwrap_or_else(|| {
+                self.devices.all().iter().find(|d| d.vendor == c.vendor && d.product == c.product).map_or(u64::MAX, |d| d.group)
+            });
             self.analog_open.insert(c.node.clone(), OpenAnalog { token, fd: drain_fd, axes: drain_axes });
             tracing::info!("analog: opened {} '{}' {:04x}:{:04x} with {} axes", c.node, c.name, c.vendor, c.product, profile.axes.len());
+            let virtual_node = crate::devices::is_virtual_node(&c.node);
             self.device_added(crate::devices::NodeInfo {
                 node: c.node,
                 vendor: c.vendor,
@@ -260,6 +258,8 @@ impl RubixState {
                 group,
                 keyboard: false,
                 pointer: false,
+                typing_keys: false,
+                virtual_node,
             });
         }
     }

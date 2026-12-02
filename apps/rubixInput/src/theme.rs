@@ -60,6 +60,7 @@ label.muted, .muted { color: @muted@; }
 list row { border-bottom: 1px solid @border@; padding: 4px 6px; }
 list row:selected { background-color: alpha(@accent@, 0.25); color: @fg@; }
 list row.shadowed label { opacity: 0.45; }
+list row.unreachable label { opacity: 0.45; }
 list row.groupHeader { background: transparent; border-bottom: none; padding-top: 10px; }
 list row.groupHeader label { color: @muted@; font-weight: bold; }
 button { background: @surface@; color: @fg@; border: 1px solid @border@; box-shadow: none; background-image: none; }

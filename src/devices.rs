@@ -23,6 +23,50 @@ pub struct NodeInfo {
     pub group: u64,
     pub keyboard: bool,
     pub pointer: bool,
+    /// Has a key in the typing range (see `has_typing_keys`), not just media/power keys.
+    pub typing_keys: bool,
+    /// The node lives under `/devices/virtual/` (uinput, keyd, ...), not on a bus.
+    pub virtual_node: bool,
+}
+
+/// Whether an evdev node sits under `/devices/virtual/` in sysfs.
+pub fn is_virtual_node(sysname: &str) -> bool {
+    std::fs::canonicalize(format!("/sys/class/input/{sysname}")).is_ok_and(|p| p.starts_with("/sys/devices/virtual/"))
+}
+
+/// A group id for nodes that share one USB device (every interface of a Tartarus), derived
+/// from sysfs so it is the same whichever of libinput or the analog scan reports a node first
+/// and whichever libinput group object it hands out. None off USB (virtual, Bluetooth, PS/2).
+pub fn usb_group(sysname: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let path = std::fs::canonicalize(format!("/sys/class/input/{sysname}")).ok()?;
+    usb_device_dir(&path).map(|dir| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        dir.hash(&mut hasher);
+        hasher.finish()
+    })
+}
+
+/// The path of the USB device above a sysfs input node: the parent of the `1-6:1.0`-style
+/// interface directory.
+fn usb_device_dir(path: &std::path::Path) -> Option<&std::path::Path> {
+    path.ancestors().find(|a| {
+        a.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.split_once(':').is_some_and(|(dev, iface)| dev.contains('-') && dev.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'.') && iface.contains('.'))
+        })
+    })?.parent()
+}
+
+/// A key in `KEY_ESC..=KEY_DELETE` (codes 1..=111): letters, digits, function, keypad and
+/// navigation keys. Media, volume and power keys (113 and up) do not count.
+pub fn has_typing_keys(mut has_key: impl FnMut(u16) -> bool) -> bool {
+    (1..=111u16).any(&mut has_key)
+}
+
+/// Whether a device belongs in the app's main list: virtual devices that did not join a
+/// physical one never do; otherwise a matched profile, typing keys or a pointer qualify.
+pub fn is_relevant(physical: bool, has_profile: bool, typing_keys: bool, pointer: bool) -> bool {
+    physical && (has_profile || typing_keys || pointer)
 }
 
 #[derive(Clone, Debug)]
@@ -37,6 +81,9 @@ pub struct LogicalDevice {
     pub nodes: Vec<String>,
     pub keyboard: bool,
     pub pointer: bool,
+    pub typing_keys: bool,
+    /// At least one node is a real bus device; false for a purely virtual device.
+    pub physical: bool,
     /// Display name of the matched profile, if any (set by `set_profile_names`).
     pub profile: Option<String>,
     /// Keys and buttons seen from this device: the fallback key list for
@@ -64,6 +111,8 @@ impl LogicalDevice {
 pub struct NodeAdded {
     pub device: u32,
     pub new_device: bool,
+    /// A virtual-only device just gained its physical node: its listing changed.
+    pub became_physical: bool,
 }
 
 pub struct NodeRemoved {
@@ -80,21 +129,39 @@ pub struct DeviceRegistry {
 impl DeviceRegistry {
     pub fn add_node(&mut self, info: NodeInfo) -> NodeAdded {
         // A node announced twice (resume) must not be counted twice.
-        if let Some(existing) = self.devices.iter().find(|d| d.nodes.contains(&info.node)) {
-            return NodeAdded { device: existing.id, new_device: false };
+        // The analog scan may have claimed it before libinput: keep what libinput knows.
+        if let Some(existing) = self.devices.iter_mut().find(|d| d.nodes.contains(&info.node)) {
+            existing.keyboard |= info.keyboard;
+            existing.pointer |= info.pointer;
+            existing.typing_keys |= info.typing_keys;
+            return NodeAdded { device: existing.id, new_device: false, became_physical: false };
         }
-        let found = self
-            .devices
-            .iter_mut()
-            .find(|d| d.group == info.group && d.vendor == info.vendor && d.product == info.product);
+        let same_ids = |d: &LogicalDevice| d.vendor == info.vendor && d.product == info.product;
+        // A virtual node (tartarusControl's uinput twin) joins the physical device with
+        // the same ids; a physical node adopts a virtual-only device that got here first.
+        // Two identical physical devices stay apart: only their own group joins them.
+        let found = self.devices.iter().position(|d| same_ids(d) && d.group == info.group).or_else(|| {
+            if info.virtual_node {
+                self.devices.iter().position(|d| same_ids(d) && d.physical)
+            } else {
+                self.devices.iter().position(|d| same_ids(d) && !d.physical)
+            }
+        });
         match found {
-            Some(device) => {
+            Some(index) => {
+                let device = &mut self.devices[index];
+                let became_physical = !device.physical && !info.virtual_node;
+                if became_physical {
+                    device.physical = true;
+                    device.group = info.group;
+                }
                 device.nodes.push(info.node.clone());
                 device.node_names.push((info.node, info.name));
                 device.keyboard |= info.keyboard;
                 device.pointer |= info.pointer;
+                device.typing_keys |= info.typing_keys;
                 device.refresh_name();
-                NodeAdded { device: device.id, new_device: false }
+                NodeAdded { device: device.id, new_device: false, became_physical }
             }
             None => {
                 self.next_id += 1;
@@ -107,11 +174,13 @@ impl DeviceRegistry {
                     nodes: vec![info.node.clone()],
                     keyboard: info.keyboard,
                     pointer: info.pointer,
+                    typing_keys: info.typing_keys,
+                    physical: !info.virtual_node,
                     profile: None,
                     seen_keys: BTreeSet::new(),
                     node_names: vec![(info.node, info.name)],
                 });
-                NodeAdded { device: self.next_id, new_device: true }
+                NodeAdded { device: self.next_id, new_device: true, became_physical: false }
             }
         }
     }
@@ -169,6 +238,8 @@ pub struct DeviceView {
     pub pointer: bool,
     /// Keys and buttons seen so far, by config name (code number when unnamed).
     pub seen_keys: Vec<String>,
+    /// Shown in the app's main list: see `is_relevant`.
+    pub relevant: bool,
 }
 
 impl From<&LogicalDevice> for DeviceView {
@@ -181,6 +252,7 @@ impl From<&LogicalDevice> for DeviceView {
             nodes: d.nodes.clone(),
             keyboard: d.keyboard,
             pointer: d.pointer,
+            relevant: is_relevant(d.physical, d.profile.is_some(), d.typing_keys, d.pointer),
             seen_keys: d
                 .seen_keys
                 .iter()

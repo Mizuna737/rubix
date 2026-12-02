@@ -178,7 +178,7 @@ enum Request {
     // One per-key analog knob (`hold_ms` or `hysteresis`); `value: null` removes it. Replies `Reply::WriteResult`.
     SetAnalogKnob { key: String, knob: String, value: Option<u64>, new_file: Option<String> },
     // Swallow the next key or button press from any device and report it in `Reply::CaptureResult`.
-    CaptureNextKey { timeout_ms: Option<u64> },
+    CaptureNextKey { timeout_ms: Option<u64>, #[serde(default)] persistent: bool },
     CancelCapture,
     // Replace this client's live input subscription: key edges of `devices`, depth of one key.
     SubscribeInput { #[serde(default)] devices: Vec<u32>, depth: Option<DepthWatch> },
@@ -574,7 +574,7 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
             Ok(Request::SetAnalogKnob { key, knob, value, new_file }) => {
                 data.ipc_set_analog_knob(&key, &knob, value, new_file.as_deref()).map_or_else(error_reply, Reply::WriteResult)
             }
-            Ok(Request::CaptureNextKey { timeout_ms }) => data.capture_arm(client.id, timeout_ms).map_or_else(error_reply, |timeout_ms| Reply::CaptureArmed { timeout_ms }),
+            Ok(Request::CaptureNextKey { timeout_ms, persistent }) => data.capture_arm(client.id, timeout_ms, persistent).map_or_else(error_reply, |timeout_ms| Reply::CaptureArmed { timeout_ms }),
             Ok(Request::CancelCapture) => {
                 data.capture_cancel(client.id);
                 Reply::Ok

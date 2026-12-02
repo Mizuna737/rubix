@@ -241,6 +241,9 @@ impl RubixState {
         });
         let Some(device) = self.devices.get_mut(added.device) else { return };
         device.profile = profile;
+        if added.became_physical {
+            self.pending_ipc_events.push(crate::ipc::IpcEvent::DeviceAdded { device: (&*device).into() });
+        }
         if added.new_device {
             self.pending_ipc_events.push(crate::ipc::IpcEvent::DeviceAdded { device: (&*device).into() });
             tracing::info!(

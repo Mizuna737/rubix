@@ -1,5 +1,5 @@
 //! Right pane: the selected key's trigger rows, grouped, with edit / clear / add.
-use std::rc::Weak;
+use std::{cell::RefCell, collections::HashSet, rc::{Rc, Weak}};
 
 use gtk4 as gtk;
 use gtk::prelude::*;
@@ -15,6 +15,8 @@ pub struct BindingPane {
     pub root: gtk::Box,
     title: gtk::Label,
     list: gtk::ListBox,
+    // Groups whose unreachable rows the user chose to show; survives the refresh after a write.
+    show_unreachable: Rc<RefCell<HashSet<String>>>,
 }
 
 fn is_entry_group(group: &str) -> bool {
@@ -36,7 +38,7 @@ impl BindingPane {
         let scroll = gtk::ScrolledWindow::builder().child(&list).vexpand(true).build();
         scroll.add_css_class("card");
         root.append(&scroll);
-        BindingPane { root, title, list }
+        BindingPane { root, title, list, show_unreachable: Rc::new(RefCell::new(HashSet::new())) }
     }
 
     fn empty(&self) {
@@ -57,26 +59,83 @@ impl BindingPane {
             format!("{device_name}  /  {} (acts as {})", kb.physical, kb.key)
         });
         self.empty();
-        let mut last_group = "";
+        let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
         for row in &kb.rows {
             // The analog panel owns depth slots, including the empty "add a slot" row.
             if row.group == "Analog" && row.trigger.is_empty() {
                 continue;
             }
-            if row.group != last_group {
-                last_group = &row.group;
-                let header = gtk::ListBoxRow::new();
-                header.set_selectable(false);
-                header.set_activatable(false);
-                header.add_css_class("groupHeader");
-                let label = gtk::Label::new(Some(&row.group));
-                label.set_xalign(0.0);
-                header.set_child(Some(&label));
-                self.list.append(&header);
+            match groups.last_mut() {
+                Some((g, rows)) if *g == row.group => rows.push(row),
+                _ => groups.push((&row.group, vec![row])),
             }
-            self.list.append(&build_row(app, kb, row));
+        }
+        for (group, rows) in groups {
+            let header = gtk::ListBoxRow::new();
+            header.set_selectable(false);
+            header.set_activatable(false);
+            header.add_css_class("groupHeader");
+            let label = gtk::Label::new(Some(group));
+            label.set_xalign(0.0);
+            header.set_child(Some(&label));
+            self.list.append(&header);
+            let hidden: Vec<&Row> = rows.iter().copied().filter(|r| !r.reachable).collect();
+            for row in rows.iter().filter(|r| r.reachable) {
+                self.list.append(&build_row(app, kb, row));
+            }
+            if hidden.is_empty() {
+                continue;
+            }
+            let shown = self.show_unreachable.borrow().contains(group);
+            let rows_widgets: Vec<gtk::ListBoxRow> = hidden.iter().map(|r| build_unreachable(app, kb, r, shown)).collect();
+            let toggle_row = gtk::ListBoxRow::new();
+            toggle_row.set_selectable(false);
+            toggle_row.set_activatable(false);
+            let toggle = gtk::ToggleButton::with_label(&toggle_text(hidden.len(), shown));
+            toggle.set_active(shown);
+            toggle.set_halign(gtk::Align::Start);
+            toggle_row.set_child(Some(&toggle));
+            self.list.append(&toggle_row);
+            for w in &rows_widgets {
+                self.list.append(w);
+            }
+            let (state, group, count) = (self.show_unreachable.clone(), group.to_owned(), hidden.len());
+            toggle.connect_toggled(move |t| {
+                let on = t.is_active();
+                t.set_label(&toggle_text(count, on));
+                if on {
+                    state.borrow_mut().insert(group.clone());
+                } else {
+                    state.borrow_mut().remove(&group);
+                }
+                for w in &rows_widgets {
+                    w.set_visible(on);
+                }
+            });
         }
     }
+}
+
+fn toggle_text(count: usize, shown: bool) -> String {
+    if shown { format!("Hide {count} unreachable") } else { format!("Show {count} unreachable") }
+}
+
+/// A row that cannot fire from this key: dimmed, with the reason under it.
+fn build_unreachable(app: &Weak<App>, kb: &KeyBindings, row: &Row, visible: bool) -> gtk::ListBoxRow {
+    let out = build_row(app, kb, row);
+    out.add_css_class("unreachable");
+    if let Some(line) = out.child() {
+        out.set_child(gtk::Widget::NONE);
+        let stack = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        stack.append(&line);
+        let note = gtk::Label::new(row.note.as_deref());
+        note.set_xalign(0.0);
+        note.add_css_class("muted");
+        stack.append(&note);
+        out.set_child(Some(&stack));
+    }
+    out.set_visible(visible);
+    out
 }
 
 fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row) -> gtk::ListBoxRow {

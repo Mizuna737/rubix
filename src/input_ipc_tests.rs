@@ -56,3 +56,10 @@ fn capture_outcome_serializes_snake_case_status() {
     let cap = serde_json::to_string(&CaptureOutcome::bare(CaptureStatus::Timeout)).unwrap();
     assert!(cap.contains(r#""status":"timeout""#), "{cap}");
 }
+
+#[test]
+fn chords_are_unreachable_when_the_key_is_remapped_away_or_owned_by_gestures() {
+    assert_eq!(chord_note("tab", false, None), None);
+    assert_eq!(chord_note("tab", true, None).as_deref(), Some("tab on this device is handled by its gestures"));
+    assert_eq!(chord_note("tab", true, Some("x")).as_deref(), Some("tab is remapped to x on this device"));
+}

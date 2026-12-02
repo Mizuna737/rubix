@@ -15,6 +15,7 @@ pub struct Device {
     pub name: String,
     pub profile: Option<String>,
     pub seen_keys: Vec<String>,
+    pub relevant: bool,
 }
 
 impl Device {
@@ -24,6 +25,7 @@ impl Device {
             name: text(&v["name"]),
             profile: opt_text(&v["profile"]),
             seen_keys: v["seen_keys"].as_array().map_or_else(Vec::new, |a| a.iter().map(text).collect()),
+            relevant: v["relevant"].as_bool().unwrap_or(true),
         })
     }
 }
@@ -112,6 +114,8 @@ pub struct Row {
     pub editable: bool,
     pub shadowed: bool,
     pub value: Value,
+    pub reachable: bool,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +166,8 @@ impl KeyBindings {
                     editable: r["editable"].as_bool().unwrap_or(false),
                     shadowed: r["shadowed"].as_bool().unwrap_or(false),
                     value: r["value"].clone(),
+                    reachable: r["reachable"].as_bool().unwrap_or(true),
+                    note: opt_text(&r["note"]),
                 })
                 .collect()
         });

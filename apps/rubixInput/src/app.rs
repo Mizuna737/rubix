@@ -19,7 +19,6 @@ use crate::{
     theme,
 };
 
-const CAPTURE_MS: u64 = 15000;
 
 enum Tag {
     Devices,
@@ -500,8 +499,8 @@ impl App {
         }
         self.st.borrow_mut().listening = on;
         if on {
-            self.devices.set_listening(true, "Press a key...");
-            self.send(Tag::Capture, json!({"type": "capture_next_key", "timeout_ms": CAPTURE_MS}));
+            self.devices.set_listening(true, "Listening: press any key");
+            self.send(Tag::Capture, json!({"type": "capture_next_key", "persistent": true}));
         } else {
             self.devices.set_listening(false, "");
             self.send(Tag::Plain, json!({"type": "cancel_capture"}));
@@ -509,12 +508,21 @@ impl App {
     }
 
     fn on_capture(&self, line: &Value) {
-        let was_listening = std::mem::replace(&mut self.st.borrow_mut().listening, false);
-        self.devices.set_listening(false, "");
-        match line["status"].as_str() {
+        let status = line["status"].as_str();
+        // A persistent capture keeps listening after each press; only its end turns Listen off.
+        let was_listening = if status == Some("captured") {
+            self.st.borrow().listening
+        } else {
+            self.devices.set_listening(false, "");
+            std::mem::replace(&mut self.st.borrow_mut().listening, false)
+        };
+        match status {
             Some("captured") => {
                 let device = line["device"].as_u64().and_then(|d| u32::try_from(d).ok());
                 let text = |v: &Value| v.as_str().map(str::to_owned);
+                if !was_listening {
+                    return;
+                }
                 let Some(physical) = text(&line["physical"]) else { return };
                 if device.is_some() && device != self.st.borrow().sel_device {
                     self.devices.set_devices(&self.st.borrow().devices.clone(), device);
@@ -531,7 +539,7 @@ impl App {
                     button: line["button"].as_bool().unwrap_or(false),
                 });
             }
-            Some("timeout") if was_listening => self.show_message(false, "Listen timed out without a key press."),
+            Some("timeout") if was_listening => self.show_message(false, "Listen stopped after being idle for a while."),
             _ => {}
         }
     }

@@ -19,9 +19,9 @@ Regular xdg toplevel, app id `rubixInput`, Rust + gtk4-rs (0.11, same as
 
 - **Left pane:** device list (from Rubix), then a schematic of the selected
   device drawn from its profile (key rects + labels). Click a key to select it.
-  A **Listen** toggle: while on, the next physical key/button press on any
+  A **Listen** toggle: while on, every physical key/button press on any
   device is captured by Rubix (its binding does not run) and selects that
-  device + key here. Keys light up live as they are pressed (event stream).
+  device + key here; it stays on until toggled off (persistent capture). Keys light up live as they are pressed (event stream).
 - **Right pane:** the selected key's bindings, one row per trigger: Tap,
   LongTap, DoubleTap (+ their `@N` forms), Press@N, Release@N, Hold@N, with
   modifiers (e.g. `Shift+w`) and scope (global / device table / layer).
@@ -93,8 +93,20 @@ snake_case; enum values and action names are the Rust identifiers
 Request `{"type":"list_devices"}`. Reply:
 
 ```json
-{"type":"devices","devices":[{"id":1,"name":"Razer Tartarus Pro","vendor_product":"1532:0244","profile":"Razer Tartarus Pro","nodes":["event7","event8"],"keyboard":true,"pointer":false,"seen_keys":["1","2","kp1"]}]}
+{"type":"devices","devices":[{"id":1,"name":"Razer Tartarus Pro","vendor_product":"1532:0244","profile":"Razer Tartarus Pro","nodes":["event7","event8"],"keyboard":true,"pointer":false,"relevant":true,"seen_keys":["1","2","kp1"]}]}
 ```
+
+Nodes join one logical device when they share a USB device (compared by sysfs path, so every interface of a Tartarus is one device, whichever of libinput or the analog scan reports a node first) or, off USB, a libinput device group. A virtual node (sysfs path under `/devices/virtual/`: uinput, keyd, ...) whose
+vendor:product matches a physical device joins that device's logical device,
+whichever appears first (tartarusControl's "(analog)" twin is one Tartarus);
+two identical physical devices stay separate. `relevant` is true for a
+device with at least one physical node and a matched profile, a key in the
+typing range (evdev codes 1..=111: letters, digits, function, keypad,
+navigation; not media, volume or power keys), or pointer capability. It is
+false for virtual devices that joined no physical one and for media/power-only
+nodes. The app lists relevant devices and puts the rest under a collapsed
+"Other devices" expander. When a virtual-only device gains its physical node
+(same `id`), a `device_added` event is pushed again so clients refresh.
 
 `profile` is the matched profile's display name or null. `seen_keys` is what
 has been pressed so far (the key list to fall back on when there is no
@@ -139,6 +151,7 @@ Reply (the learn overlay's list, as data):
  "analog":{"hold_ms":150,"hold_ms_overridden":false,"hysteresis":3,"hysteresis_overridden":true}}
 ```
 
+- Each row carries `reachable` (default true) and `note`. Only `Chord` rows are ever marked `reachable: false`, with a `note` saying why: the key has gesture bindings or a modifier role on this device (its presses go to the gesture recognizer, so no plain `Key` chord fires, whichever table holds it): "tab on this device is handled by its gestures"; or the request names no `key` but a remap moves the pressed key to another one on this device: "tab is remapped to x on this device". Whether the device can produce a chord's modifiers is not checked. The app hides unreachable rows behind a per-group "Show N unreachable" toggle.
 - `rows`, in display order: Remap, Role (modifier role), Typing, Tap, LongTap, DoubleTap, Hold, Analog, Chord (plain `Key` chords), Pointer. `group` values are those Rust names.
 - A row with `source` null is an unbound slot: it is offered so the user can bind it. Set it with `set_binding` (or `set_entry` for Remap, Role, Typing) using `trigger`; for the Analog slot with an empty `trigger` the app builds the trigger itself (`"<key>:Press@40"`, a depth in 1..=99).
 - `editable` false rows (Hold, read-only notes) are display only.
@@ -203,7 +216,12 @@ For Remap, Role and Typing rows: `{"type":"set_entry","device":1,"group":"Remap"
 
 `timeout_ms` is optional (default 15000, clamped to 1000..=60000; the deadline
 is checked about once a second at worst, so a timeout can arrive up to ~1 s
-late). While armed, the next key or button press from any device is
+late). `persistent` (optional, default false) keeps the capture armed after each
+press: every press yields a `captured` line and the capture stays armed, with no
+gap in which a press could reach its binding, until `cancel_capture`, the client
+disconnecting, the session locking (ends as `cancelled`) or 5 minutes without a
+press (ends as `timeout`; `timeout_ms` is ignored and the armed reply reports
+`300000`). While armed, the next key or button press from any device is
 swallowed: its binding does not run and no client sees it (its release is
 swallowed too). Everything else is unchanged, except that analog depth bindings
 do not fire while armed. Control+Alt+F1..F12 is never captured (VT switch). It
@@ -224,7 +242,7 @@ the key as pressed, `key` after remapping, `sym` the unmodified keysym name
 `key`). Feed `device`+`physical`+`key`+`sym`+`button` straight into
 `get_key_bindings`. `{"type":"cancel_capture"}` replies `{"type":"ok"}` and, if a
 capture of this client was pending, the `cancelled` line follows. Disconnecting
-drops a pending capture silently.
+drops a pending capture silently. Locking the session ends any capture as `cancelled`.
 
 ### subscribe_input (live key and depth stream)
 

@@ -28,6 +28,8 @@ use crate::state::RubixState;
 
 pub(crate) const CAPTURE_DEFAULT_MS: u64 = 15_000;
 const CAPTURE_MAX_MS: u64 = 60_000;
+/// A persistent capture ends after this long without a press.
+const CAPTURE_PERSISTENT_IDLE_MS: u64 = 300_000;
 const DEPTH_MIN_GAP: Duration = Duration::from_millis(16);
 
 // ---- action catalog ----
@@ -117,6 +119,9 @@ pub(crate) struct RowView {
     shadowed: bool,
     /// The entry's raw value as JSON (an action, an array chain, or a table).
     value: Option<serde_json::Value>,
+    /// False when the binding cannot fire from this device's key; `note` says why.
+    reachable: bool,
+    note: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -152,7 +157,18 @@ pub(crate) struct KeyBindingsView {
     analog: Option<AnalogView>,
 }
 
-fn row_view(row: Row, raw: &toml::Table) -> RowView {
+/// Why plain `Key` chords of a key cannot fire on this device, if they cannot: a key the
+/// gesture recognizer owns (it has gesture bindings or a modifier role there) never reaches
+/// the chord matcher, and a key remapped away never produces its own name.
+fn chord_note(key: &str, gesture_owned: bool, remapped_to: Option<&str>) -> Option<String> {
+    if let Some(to) = remapped_to {
+        return Some(format!("{key} is remapped to {to} on this device"));
+    }
+    gesture_owned.then(|| format!("{key} on this device is handled by its gestures"))
+}
+
+fn row_view(row: Row, raw: &toml::Table, chord_note: Option<&str>) -> RowView {
+    let unreachable = row.group == Group::Chord && chord_note.is_some();
     let value = row
         .current
         .as_ref()
@@ -168,6 +184,8 @@ fn row_view(row: Row, raw: &toml::Table) -> RowView {
         editable: row.editable,
         shadowed: row.shadowed,
         value,
+        reachable: !unreachable,
+        note: if unreachable { chord_note.map(str::to_owned) } else { None },
     }
 }
 
@@ -316,6 +334,8 @@ impl InputSub {
 struct Capture {
     client: u64,
     deadline: Instant,
+    /// Keeps capturing after each press, until cancelled; `deadline` is then an idle limit.
+    persistent: bool,
 }
 
 /// The compositor-side state for all of the above.
@@ -380,7 +400,17 @@ impl RubixState {
         let name = key_name(code).map_or_else(|| code.to_string(), str::to_owned);
         let axis = !button && device.and_then(|id| self.devices.get(id)).is_some_and(|d| d.nodes.iter().any(|n| self.key_has_axis(Some(n), physical_code)));
         let sel = KeySel { physical: physical_code, code, key_name: &name, sym_name: sym, button, axis };
-        let rows = learn_rows::build_rows(&raw, &prov, &layers, &applies, &sel).into_iter().map(|r| row_view(r, &raw)).collect();
+        let remapped_to = (!button && key.is_none())
+            .then(|| {
+                let d = device.and_then(|id| self.devices.get(id));
+                let to = self.config.bindings.resolve_remap(&self.config.remap, d.map(|d| d.ident()).as_ref(), physical_code);
+                (to != physical_code).then(|| key_name(to).map_or_else(|| to.to_string(), str::to_owned))
+            })
+            .flatten();
+        let gesture_owned = !button
+            && self.config.bindings.key_setup(facts.as_ref(), code, &smithay::input::keyboard::ModifiersState::default(), 0, &[], axis).is_some();
+        let note = chord_note(&name, gesture_owned, remapped_to.as_deref());
+        let rows = learn_rows::build_rows(&raw, &prov, &layers, &applies, &sel).into_iter().map(|r| row_view(r, &raw, note.as_deref())).collect();
         let chain = learn_rows::scope_chain_full(&raw, &layers, &applies);
         let scopes = chain
             .scopes
@@ -558,7 +588,7 @@ impl RubixState {
     // ---- capture ----
 
     fn capture_active(&self) -> bool {
-        self.input_ipc.capture.as_ref().is_some_and(|c| c.deadline > Instant::now())
+        self.input_ipc.capture.as_ref().is_some_and(|c| c.deadline > Instant::now()) && !self.session_lock.is_locked()
     }
 
     /// Analog samples of a key a capture is about to take (or has taken and not yet seen
@@ -567,15 +597,15 @@ impl RubixState {
         self.capture_active() || self.input_ipc.held.contains(&(device, code))
     }
 
-    pub(crate) fn capture_arm(&mut self, client: u64, timeout_ms: Option<u64>) -> Result<u64, String> {
+    pub(crate) fn capture_arm(&mut self, client: u64, timeout_ms: Option<u64>, persistent: bool) -> Result<u64, String> {
         if self.session_lock.is_locked() {
             return Err("session is locked".to_owned());
         }
         if self.capture_active() && self.input_ipc.capture.as_ref().is_some_and(|c| c.client != client) {
             return Err("another client has a capture pending".to_owned());
         }
-        let ms = timeout_ms.unwrap_or(CAPTURE_DEFAULT_MS).clamp(1000, CAPTURE_MAX_MS);
-        self.input_ipc.capture = Some(Capture { client, deadline: Instant::now() + Duration::from_millis(ms) });
+        let ms = if persistent { CAPTURE_PERSISTENT_IDLE_MS } else { timeout_ms.unwrap_or(CAPTURE_DEFAULT_MS).clamp(1000, CAPTURE_MAX_MS) };
+        self.input_ipc.capture = Some(Capture { client, deadline: Instant::now() + Duration::from_millis(ms), persistent });
         Ok(ms)
     }
 
@@ -594,17 +624,28 @@ impl RubixState {
         }
     }
 
-    /// Called every loop cycle: a capture past its deadline ends as `timeout`.
+    /// Called every loop cycle: a capture past its deadline ends as `timeout`, and locking
+    /// the session ends one as `cancelled` (the keys typed at the lock screen are secret).
     pub(crate) fn capture_expire(&mut self) {
-        if self.input_ipc.capture.as_ref().is_some_and(|c| c.deadline <= Instant::now()) {
+        if self.input_ipc.capture.is_none() {
+            return;
+        }
+        if self.session_lock.is_locked() {
+            self.input_ipc.finish(CaptureStatus::Cancelled);
+        } else if self.input_ipc.capture.as_ref().is_some_and(|c| c.deadline <= Instant::now()) {
             self.input_ipc.finish(CaptureStatus::Timeout);
         }
     }
 
     fn capture_done(&mut self, outcome: CaptureOutcome) {
-        if let Some(c) = self.input_ipc.capture.take() {
-            self.input_ipc.results.push((c.client, outcome));
+        let Some(c) = self.input_ipc.capture.as_mut() else { return };
+        let client = c.client;
+        if c.persistent {
+            c.deadline = Instant::now() + Duration::from_millis(CAPTURE_PERSISTENT_IDLE_MS);
+        } else {
+            self.input_ipc.capture = None;
         }
+        self.input_ipc.results.push((client, outcome));
     }
 
     /// A keyboard-node key edge, after remapping. True when a capture took it (the press that

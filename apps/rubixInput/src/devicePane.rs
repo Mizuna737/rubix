@@ -15,15 +15,39 @@ use crate::{
 
 const UNIT: f64 = 46.0;
 
+fn fill(list: &gtk::ListBox, devices: &[&Device]) -> Vec<u32> {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+    devices
+        .iter()
+        .map(|d| {
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let name = gtk::Label::new(Some(&d.name));
+            name.set_xalign(0.0);
+            let sub = gtk::Label::new(Some(d.profile.as_deref().unwrap_or("no profile")));
+            sub.set_xalign(0.0);
+            sub.add_css_class("muted");
+            row.append(&name);
+            row.append(&sub);
+            list.append(&row);
+            d.id
+        })
+        .collect()
+}
+
 pub struct DevicePane {
     pub root: gtk::Box,
     list: gtk::ListBox,
+    other: gtk::ListBox,
+    other_box: gtk::Expander,
     fixed: gtk::Fixed,
     listen: gtk::ToggleButton,
     status: gtk::Label,
     cancel: gtk::Button,
     buttons: RefCell<HashMap<String, gtk::Button>>,
     ids: RefCell<Vec<u32>>,
+    other_ids: RefCell<Vec<u32>>,
     selected_key: RefCell<Option<String>>,
     // Programmatic changes must not echo back as user selections.
     quiet: Cell<bool>,
@@ -39,7 +63,7 @@ impl DevicePane {
 
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let listen = gtk::ToggleButton::with_label("Listen");
-        listen.set_tooltip_text(Some("Capture the next physical key press and select it"));
+        listen.set_tooltip_text(Some("Capture every physical key press (its binding does not run) and select it, until switched off"));
         let status = gtk::Label::new(None);
         status.add_css_class("listening");
         status.set_hexpand(true);
@@ -53,7 +77,15 @@ impl DevicePane {
 
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::Single);
-        let list_scroll = gtk::ScrolledWindow::builder().child(&list).min_content_height(110).max_content_height(160).build();
+        let other = gtk::ListBox::new();
+        other.set_selection_mode(gtk::SelectionMode::Single);
+        let other_box = gtk::Expander::new(Some("Other devices"));
+        other_box.set_child(Some(&other));
+        other_box.set_visible(false);
+        let lists = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        lists.append(&list);
+        lists.append(&other_box);
+        let list_scroll = gtk::ScrolledWindow::builder().child(&lists).min_content_height(110).max_content_height(160).build();
         list_scroll.set_propagate_natural_height(true);
         root.append(&list_scroll);
 
@@ -62,18 +94,24 @@ impl DevicePane {
         schem_scroll.add_css_class("card");
         root.append(&schem_scroll);
 
-        let a = app.clone();
-        list.connect_row_selected(move |_, row| {
-            let (Some(row), Some(app)) = (row, a.upgrade()) else { return };
-            let pane = &app.devices;
-            if pane.quiet.get() {
-                return;
-            }
-            let id = pane.ids.borrow().get(usize::try_from(row.index()).unwrap_or(usize::MAX)).copied();
-            if let Some(id) = id {
-                app.select_device(id);
-            }
-        });
+        for (which, widget) in [(false, &list), (true, &other)] {
+            let a = app.clone();
+            widget.connect_row_selected(move |_, row| {
+                let (Some(row), Some(app)) = (row, a.upgrade()) else { return };
+                let pane = &app.devices;
+                if pane.quiet.get() {
+                    return;
+                }
+                let ids = if which { &pane.other_ids } else { &pane.ids };
+                let id = ids.borrow().get(usize::try_from(row.index()).unwrap_or(usize::MAX)).copied();
+                if let Some(id) = id {
+                    pane.quiet.set(true);
+                    (if which { &pane.list } else { &pane.other }).unselect_all();
+                    pane.quiet.set(false);
+                    app.select_device(id);
+                }
+            });
+        }
         let a = app.clone();
         listen.connect_toggled(move |btn| {
             let Some(app) = a.upgrade() else { return };
@@ -92,12 +130,15 @@ impl DevicePane {
         DevicePane {
             root,
             list,
+            other,
+            other_box,
             fixed,
             listen,
             status,
             cancel,
             buttons: RefCell::new(HashMap::new()),
             ids: RefCell::new(Vec::new()),
+            other_ids: RefCell::new(Vec::new()),
             selected_key: RefCell::new(None),
             quiet: Cell::new(false),
         }
@@ -105,28 +146,23 @@ impl DevicePane {
 
     pub fn set_devices(&self, devices: &[Device], selected: Option<u32>) {
         self.quiet.set(true);
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
-        }
-        let mut ids = Vec::new();
-        for d in devices {
-            let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            let name = gtk::Label::new(Some(&d.name));
-            name.set_xalign(0.0);
-            let sub = gtk::Label::new(Some(d.profile.as_deref().unwrap_or("no profile")));
-            sub.set_xalign(0.0);
-            sub.add_css_class("muted");
-            row.append(&name);
-            row.append(&sub);
-            self.list.append(&row);
-            ids.push(d.id);
-        }
-        if let Some(index) = selected.and_then(|s| ids.iter().position(|i| *i == s)) {
-            if let Some(row) = self.list.row_at_index(i32::try_from(index).unwrap_or(0)) {
-                self.list.select_row(Some(&row));
+        let (main, rest): (Vec<&Device>, Vec<&Device>) = devices.iter().partition(|d| d.relevant);
+        let ids = fill(&self.list, &main);
+        let other_ids = fill(&self.other, &rest);
+        self.other_box.set_visible(!rest.is_empty());
+        self.other_box.set_label(Some(&format!("Other devices ({})", rest.len())));
+        for (list, ids, expand) in [(&self.list, &ids, false), (&self.other, &other_ids, true)] {
+            if let Some(index) = selected.and_then(|s| ids.iter().position(|i| *i == s)) {
+                if let Some(row) = list.row_at_index(i32::try_from(index).unwrap_or(0)) {
+                    list.select_row(Some(&row));
+                    if expand {
+                        self.other_box.set_expanded(true);
+                    }
+                }
             }
         }
         *self.ids.borrow_mut() = ids;
+        *self.other_ids.borrow_mut() = other_ids;
         self.quiet.set(false);
     }
 
