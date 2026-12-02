@@ -1405,23 +1405,30 @@ struct RawLayer {
 struct RawAnalog {
     #[serde(default = "default_analog_hysteresis")]
     hysteresis: u8,
+    #[serde(default = "default_analog_hold_ms")]
+    hold_ms: u64,
     #[serde(default)]
     key: HashMap<String, RawAnalogKey>,
 }
 
 impl Default for RawAnalog {
     fn default() -> Self {
-        RawAnalog { hysteresis: default_analog_hysteresis(), key: HashMap::new() }
+        RawAnalog { hysteresis: default_analog_hysteresis(), hold_ms: default_analog_hold_ms(), key: HashMap::new() }
     }
 }
 
 #[derive(Deserialize)]
 struct RawAnalogKey {
     hysteresis: Option<u8>,
+    hold_ms: Option<u64>,
 }
 
 fn default_analog_hysteresis() -> u8 {
     crate::input_bindings::DEFAULT_ANALOG_HYSTERESIS
+}
+
+fn default_analog_hold_ms() -> u64 {
+    crate::input_bindings::DEFAULT_ANALOG_HOLD_MS
 }
 
 /// `[gestures]`: global thresholds, with per-key overrides in `[gestures.key."<key>"]`.
@@ -2975,6 +2982,7 @@ fn resolve_analog_timing(raw: RawAnalog, problems: &mut Vec<String>) -> crate::i
     }
     let hysteresis = clamp(raw.hysteresis, "hysteresis".into(), problems);
     let mut per_key = HashMap::new();
+    let mut hold_ms_per_key = HashMap::new();
     let mut keys: Vec<_> = raw.key.into_iter().collect();
     keys.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, over) in keys {
@@ -2985,8 +2993,11 @@ fn resolve_analog_timing(raw: RawAnalog, problems: &mut Vec<String>) -> crate::i
         if let Some(h) = over.hysteresis {
             per_key.insert(code, clamp(h, format!("key '{name}' hysteresis"), problems));
         }
+        if let Some(ms) = over.hold_ms {
+            hold_ms_per_key.insert(code, ms);
+        }
     }
-    crate::input_bindings::AnalogTiming { hysteresis, per_key }
+    crate::input_bindings::AnalogTiming { hysteresis, per_key, hold_ms: raw.hold_ms, hold_ms_per_key }
 }
 
 fn resolve_gesture_timing(raw: RawGestures, problems: &mut Vec<String>) -> crate::input_bindings::GestureTiming {

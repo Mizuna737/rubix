@@ -117,11 +117,23 @@ mouse_follows_focus = false
 #   "1:Tap@80"      = "ToggleMaximize"        peak reached 80 or more
 #   "1:LongTap@60"  = "ToggleStack"           held past long_tap_ms, peak 60+
 #   "1:DoubleTap@50" = "Quit"                 both taps reached 50 (the shallower counts)
-# Keys without an axis ignore @N bindings (learn mode marks them). Hold@N is not supported.
+# Keys without an axis ignore @N bindings (learn mode marks them).
+# Hold at depth: "KEY:Hold@N" (N 1..100) fires once per press when depth has
+# stayed at or above N for hold_ms. A sensor that saturates at 100 reads a quick
+# firm tap and a deliberate deep push alike; dwell time tells them apart.
+#   "w:Hold@95"     = "MoveFocusedWindowUp"   deep push held for hold_ms
+# Dipping below N minus hysteresis restarts the dwell; jitter just under N does
+# not. When it fires the press is spent: that key's Tap, LongTap and DoubleTap
+# (and their @N forms) do not also fire on release. Press@N / Release@N points
+# on the same key are independent. With several Hold@N on one key only the
+# deepest one the key is dwelling at can fire (a shallower one waits for it),
+# once per press.
 #   [analog]
 #   hysteresis = 5                 percent of travel (default 5)
+#   hold_ms = 150                  dwell for Hold@N, milliseconds (default 150)
 #   [analog.key."1"]
 #   hysteresis = 10                this key only
+#   hold_ms = 250                  this key only
 # Needs read access to the device node, which Rubix gets through the session
 # (logind/seatd) like libinput does; under the nested winit backend it opens
 # /dev/input/eventN directly.

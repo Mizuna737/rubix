@@ -3,11 +3,11 @@ use super::*;
 const KEY: KeyId = KeyId { device: 1, code: 2 };
 
 fn press(depth: u8, hysteresis: u8, binding: u32) -> Point {
-    Point { edge: Edge::Press, depth, hysteresis, binding }
+    Point { edge: Edge::Press, depth, hysteresis, hold_ms: 0, binding }
 }
 
 fn release(depth: u8, hysteresis: u8, binding: u32) -> Point {
-    Point { edge: Edge::Release, depth, hysteresis, binding }
+    Point { edge: Edge::Release, depth, hysteresis, hold_ms: 0, binding }
 }
 
 fn feed(engine: &mut AnalogEngine, points: &[Point], depths: &[u8]) -> Vec<(Edge, u8)> {
@@ -120,4 +120,90 @@ fn stable_updates_after_prune_match_plain_updates() {
         stable.update_stable(KEY, d, &points, &mut out);
     }
     assert_eq!(out.iter().map(|f| (f.edge, f.depth)).collect::<Vec<_>>(), expected);
+}
+
+fn hold(depth: u8, hysteresis: u8, hold_ms: Ms, binding: u32) -> Point {
+    Point { edge: Edge::Hold, depth, hysteresis, hold_ms, binding }
+}
+
+fn hold_fires(e: &mut AnalogEngine, now: Ms, points: &[Point]) -> Vec<u8> {
+    let mut out = Vec::new();
+    e.hold_tick(KEY, now, points, &mut out);
+    out.iter().map(|f| f.depth).collect()
+}
+
+#[test]
+fn hold_fires_after_dwell_once_per_press() {
+    let mut e = AnalogEngine::default();
+    let points = [hold(90, 5, 150, 0)];
+    e.hold_sample(KEY, 100, 1000, &points);
+    assert_eq!(e.hold_deadline(KEY, &points), Some(1150));
+    assert!(hold_fires(&mut e, 1149, &points).is_empty());
+    assert_eq!(hold_fires(&mut e, 1150, &points), vec![90]);
+    assert!(hold_fires(&mut e, 1300, &points).is_empty());
+    // Still deep: samples after the fire do not re-arm it.
+    e.hold_sample(KEY, 100, 1400, &points);
+    assert_eq!(e.hold_deadline(KEY, &points), None);
+    // Release re-arms for the next press.
+    e.hold_sample(KEY, 0, 1500, &points);
+    e.hold_sample(KEY, 95, 1600, &points);
+    assert_eq!(hold_fires(&mut e, 1750, &points), vec![90]);
+}
+
+#[test]
+fn hold_dwell_restarts_only_below_hysteresis_floor() {
+    let mut e = AnalogEngine::default();
+    let points = [hold(90, 5, 150, 0)];
+    e.hold_sample(KEY, 95, 0, &points);
+    e.hold_sample(KEY, 86, 100, &points);
+    assert_eq!(hold_fires(&mut e, 150, &points), vec![90]);
+
+    let mut e = AnalogEngine::default();
+    e.hold_sample(KEY, 95, 0, &points);
+    e.hold_sample(KEY, 84, 100, &points);
+    assert_eq!(e.hold_deadline(KEY, &points), None);
+    e.hold_sample(KEY, 92, 120, &points);
+    assert!(hold_fires(&mut e, 150, &points).is_empty());
+    assert_eq!(hold_fires(&mut e, 270, &points), vec![90]);
+}
+
+#[test]
+fn hold_never_fires_after_release_or_device_removal() {
+    let mut e = AnalogEngine::default();
+    let points = [hold(90, 5, 150, 0)];
+    e.hold_sample(KEY, 100, 0, &points);
+    assert!(e.hold_release(KEY));
+    assert!(hold_fires(&mut e, 500, &points).is_empty());
+    e.hold_sample(KEY, 100, 600, &points);
+    e.forget_device(KEY.device);
+    assert!(hold_fires(&mut e, 900, &points).is_empty());
+}
+
+#[test]
+fn deepest_dwelling_hold_wins_and_shallower_waits() {
+    let mut e = AnalogEngine::default();
+    let points = [hold(60, 5, 150, 1), hold(95, 5, 150, 2)];
+    e.hold_sample(KEY, 70, 0, &points);
+    e.hold_sample(KEY, 100, 100, &points);
+    // The shallow dwell is complete at 150 but the deeper one is dwelling.
+    assert!(hold_fires(&mut e, 150, &points).is_empty());
+    assert_eq!(e.hold_deadline(KEY, &points), Some(250));
+    assert_eq!(hold_fires(&mut e, 250, &points), vec![95]);
+    assert!(hold_fires(&mut e, 400, &points).is_empty());
+
+    // Only the shallow point reached: it fires on its own.
+    let mut e = AnalogEngine::default();
+    e.hold_sample(KEY, 70, 0, &points);
+    assert_eq!(hold_fires(&mut e, 150, &points), vec![60]);
+}
+
+#[test]
+fn point_change_keeps_fired_latch_but_restarts_dwell() {
+    let mut e = AnalogEngine::default();
+    let points = [hold(90, 5, 150, 0)];
+    e.hold_sample(KEY, 100, 0, &points);
+    assert_eq!(hold_fires(&mut e, 150, &points), vec![90]);
+    e.reset_points();
+    e.hold_sample(KEY, 100, 200, &points);
+    assert_eq!(e.hold_deadline(KEY, &points), None);
 }

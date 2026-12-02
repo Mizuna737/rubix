@@ -349,7 +349,7 @@ fn parse_key_chord(chord: &str, text: &str, vmods: &VirtualMods) -> Result<(ModK
     Ok((mods, code))
 }
 
-/// `"[mods+]key:Press@N"` / `"[mods+]key:Release@N"`: an actuation point of an
+/// `"[mods+]key:Press@N"` / `"[mods+]key:Release@N"` / `"[mods+]key:Hold@N"`: an actuation point of an
 /// analog key, depth N in 1..=100.
 #[derive(Clone, Debug)]
 pub struct AnalogBinding {
@@ -367,11 +367,11 @@ impl AnalogBinding {
     }
 }
 
-/// The `Press@N` / `Release@N` suffix of a trigger, if `text` has one.
+/// The `Press@N` / `Release@N` / `Hold@N` suffix of a trigger, if `text` has one.
 fn analog_suffix(text: &str) -> Option<(&str, &str)> {
     let (chord, suffix) = text.rsplit_once(':')?;
     let suffix = suffix.trim();
-    (suffix.starts_with("Press") || suffix.starts_with("Release")).then_some((chord, suffix))
+    (suffix.starts_with("Press") || suffix.starts_with("Release") || suffix.starts_with("Hold")).then_some((chord, suffix))
 }
 
 pub fn is_analog_trigger(text: &str) -> bool {
@@ -381,11 +381,12 @@ pub fn is_analog_trigger(text: &str) -> bool {
 /// Parse an analog trigger; the key, modifiers and error style are those of
 /// [`parse_gesture_trigger`].
 pub fn parse_analog_trigger(text: &str, vmods: &VirtualMods) -> Result<AnalogBinding, String> {
-    let (chord, suffix) = analog_suffix(text).ok_or_else(|| format!("'{text}' is not a Press@N or Release@N trigger"))?;
+    let (chord, suffix) = analog_suffix(text).ok_or_else(|| format!("'{text}' is not a Press@N, Release@N or Hold@N trigger"))?;
     let (edge, rest) = match suffix.split_once('@') {
         Some(("Press", n)) => (Edge::Press, n),
         Some(("Release", n)) => (Edge::Release, n),
-        _ => return Err(format!("'{text}': expected Press@<depth> or Release@<depth>")),
+        Some(("Hold", n)) => (Edge::Hold, n),
+        _ => return Err(format!("'{text}': expected Press@<depth>, Release@<depth> or Hold@<depth>")),
     };
     let depth = parse_depth(rest.trim()).ok_or_else(|| depth_error(text))?;
     let (mods, code) = parse_key_chord(chord, text, vmods)?;
@@ -408,27 +409,35 @@ pub struct BindingView {
     pub scope: String,
     /// The trigger without its gesture: modifiers then key, e.g. `M5+1`, `Super+Return`.
     pub key: String,
-    /// `Chord` (a plain chord), `Tap`, `LongTap`, `DoubleTap`, `Press@30`, `Release@30`.
+    /// `Chord` (a plain chord), `Tap`, `LongTap`, `DoubleTap`, `Press@30`, `Release@30`, `Hold@95`.
     pub gesture: String,
     pub actions: Vec<NavAction>,
 }
 
-/// `[analog]`: the default hysteresis and per-key overrides.
+pub const DEFAULT_ANALOG_HOLD_MS: Ms = 150;
+
+/// `[analog]`: the default hysteresis and hold time, with per-key overrides.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnalogTiming {
     pub hysteresis: u8,
     pub per_key: HashMap<u16, u8>,
+    pub hold_ms: Ms,
+    pub hold_ms_per_key: HashMap<u16, Ms>,
 }
 
 impl Default for AnalogTiming {
     fn default() -> Self {
-        AnalogTiming { hysteresis: DEFAULT_ANALOG_HYSTERESIS, per_key: HashMap::new() }
+        AnalogTiming { hysteresis: DEFAULT_ANALOG_HYSTERESIS, per_key: HashMap::new(), hold_ms: DEFAULT_ANALOG_HOLD_MS, hold_ms_per_key: HashMap::new() }
     }
 }
 
 impl AnalogTiming {
     fn for_key(&self, code: u16) -> u8 {
         self.per_key.get(&code).copied().unwrap_or(self.hysteresis)
+    }
+
+    fn hold_ms_for_key(&self, code: u16) -> Ms {
+        self.hold_ms_per_key.get(&code).copied().unwrap_or(self.hold_ms)
     }
 }
 
@@ -985,12 +994,13 @@ impl InputBindings {
         let views = Self::mod_views(mods, vmask, also);
         let scopes = self.gather_scopes(facts, |s| &s.analog, &self.global_analog);
         let hysteresis = self.analog_timing.for_key(code);
+        let hold_ms = self.analog_timing.hold_ms_for_key(code);
         let mut points: Vec<Point> = Vec::new();
         for (scope, list) in &scopes {
             for (i, b) in list.iter().enumerate().take(MAX_BINDINGS_PER_SCOPE).filter(|(_, b)| b.code == code) {
                 let hit = views.iter().any(|(m, v)| b.matches(m, *v));
                 if hit && !points.iter().any(|p| p.edge == b.edge && p.depth == b.depth) {
-                    points.push(Point { edge: b.edge, depth: b.depth, hysteresis, binding: pack(*scope, i) });
+                    points.push(Point { edge: b.edge, depth: b.depth, hysteresis, hold_ms, binding: pack(*scope, i) });
                 }
             }
         }
@@ -1034,7 +1044,7 @@ impl InputBindings {
                 push(scope.to_owned(), label(g.mods, key_text(g.code)), &gesture, &g.chain);
             }
             for a in analog {
-                let gesture = format!("{}@{}", if a.edge == Edge::Press { "Press" } else { "Release" }, a.depth);
+                let gesture = format!("{}@{}", a.edge.name(), a.depth);
                 push(scope.to_owned(), label(a.mods, key_text(a.code)), &gesture, &a.chain);
             }
         };

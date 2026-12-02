@@ -288,7 +288,7 @@ fn depth_suffixes_group_with_their_plain_gesture_and_axis_keys_offer_a_new_slot(
     assert!(parse_trigger("1:Tap@0").unwrap().suffix.is_none());
     assert_eq!(depth_slot("LongTap@60", "1"), Some(("1:LongTap@60".to_owned(), Group::LongTap)));
     assert_eq!(depth_slot("Press@30", "1"), Some(("1:Press@30".to_owned(), Group::Analog)));
-    assert!(depth_slot("Tap", "1").is_none() && depth_slot("Hold@5", "1").is_none() && depth_slot("Tap@101", "1").is_none());
+    assert!(depth_slot("Tap", "1").is_none() && depth_slot("Hold@5", "1") == Some(("1:Hold@5".to_owned(), Group::Analog)) && depth_slot("Tap@101", "1").is_none());
     let mut with_axis = sel(KEY_1, KEY_1, "1");
     with_axis.axis = true;
     let rows = build_rows(&raw(), &prov(), &[], &tartarus, &with_axis);

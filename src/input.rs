@@ -303,6 +303,7 @@ impl RubixState {
         self.gestures.note_depth(key, depth);
         self.learn_note_depth(key, depth);
         let mut fires = Vec::new();
+        let mut held_points: Rc<[crate::analog::Point]> = Rc::from([]);
         if self.config.bindings.is_analog_key(code) && !self.learn_open() {
             let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
             let vmask = self.gestures.active_mask();
@@ -316,17 +317,45 @@ impl RubixState {
             }
             let points = Rc::clone(&self.analog_points[&key].points);
             self.analog.update_stable(key, depth, &points, &mut fires);
+            held_points = points;
         } else {
             self.analog.update(key, depth, &[], &mut fires);
         }
+        self.analog.hold_sample(key, depth, self.gesture_now(), &held_points);
+        self.run_hold_fires();
+        self.run_analog_fires(fires);
+        self.rearm_gesture_timer();
+    }
+
+    fn run_analog_fires(&mut self, fires: Vec<crate::analog::AnalogFire>) {
         for fire in fires {
             let Some(chain) = self.config.bindings.analog_chain(fire.binding).map(<[NavAction]>::to_vec) else { continue };
-            let edge = if fire.edge == crate::analog::Edge::Press { "Press" } else { "Release" };
             if self.ipc_events_wanted {
-                self.note_binding_fired(fire.key, format!("{edge}@{}", fire.depth), chain.clone());
+                self.note_binding_fired(fire.key, format!("{}@{}", fire.edge.name(), fire.depth), chain.clone());
             }
             self.dispatch_chain(&chain);
         }
+    }
+
+    /// Fire the `Hold@N` points whose dwell has completed. A fired hold owns
+    /// its press: the key's digital gestures are cancelled for it.
+    fn run_hold_fires(&mut self) {
+        let now = self.gesture_now();
+        let mut fires = Vec::new();
+        for key in self.analog.hold_keys() {
+            if let Some(cached) = self.analog_points.get(&key) {
+                self.analog.hold_tick(key, now, &cached.points, &mut fires);
+            }
+        }
+        for fire in &fires {
+            self.gestures.cancel_press(fire.key);
+        }
+        self.run_analog_fires(fires);
+    }
+
+    /// The earliest moment a `Hold@N` dwell completes.
+    fn hold_next_deadline(&self) -> Option<u64> {
+        self.analog.hold_keys().into_iter().filter_map(|k| self.analog.hold_deadline(k, &self.analog_points.get(&k)?.points)).min()
     }
 
     /// Does the node the event came from carry an analog axis for this key?
@@ -348,11 +377,14 @@ impl RubixState {
     /// virtual modifier is active for this very key), then, if the key is itself
     /// a gesture key for this device, starts its own gesture.
     fn gesture_filter(&mut self, code: u16, pressed: bool, mods: &smithay::input::keyboard::ModifiersState) -> bool {
+        let device = self.input_device.as_ref().and_then(|d| d.device);
+        let key = crate::gesture::KeyId { device: device.unwrap_or(0), code };
+        if !pressed && self.analog.hold_release(key) {
+            self.rearm_gesture_timer();
+        }
         if self.gestures.is_idle() && (!pressed || !self.config.bindings.is_gesture_key(code)) {
             return false;
         }
-        let device = self.input_device.as_ref().and_then(|d| d.device);
-        let key = crate::gesture::KeyId { device: device.unwrap_or(0), code };
         let now = self.gesture_now();
         let mut fires = Vec::new();
         let consumed = if pressed {
@@ -573,7 +605,7 @@ impl RubixState {
 
     /// Keep one calloop timer aimed at the engine's earliest double-tap deadline.
     fn rearm_gesture_timer(&mut self) {
-        let want = [self.gestures.next_deadline(), self.typing.next_deadline()].into_iter().flatten().min();
+        let want = [self.gestures.next_deadline(), self.typing.next_deadline(), self.hold_next_deadline()].into_iter().flatten().min();
         if self.gesture_timer.map(|(_, at)| at) == want {
             return;
         }
@@ -588,6 +620,7 @@ impl RubixState {
             let mut fires = Vec::new();
             data.gestures.tick(data.gesture_now(), &mut fires);
             data.queue_gesture_fires(fires);
+            data.run_hold_fires();
             let mut out = Vec::new();
             data.typing.tick(data.gesture_now(), &mut out);
             data.typing_actions.extend(out);

@@ -229,10 +229,10 @@ fn canonical_mod(token: &str) -> Option<&'static str> {
     crate::emit_key::RealMod::parse(token).map(crate::emit_key::RealMod::canonical)
 }
 
-/// `Tap`, `LongTap`, `DoubleTap`, each optionally `@N`, or `Press@N` / `Release@N`.
+/// `Tap`, `LongTap`, `DoubleTap`, each optionally `@N`, or `Press@N` / `Release@N` / `Hold@N`.
 fn is_gesture_suffix(s: &str) -> bool {
     match s.split_once('@') {
-        Some((kind, n)) => (gesture_from_name(kind).is_some() || matches!(kind, "Press" | "Release")) && parse_depth(n).is_some(),
+        Some((kind, n)) => (gesture_from_name(kind).is_some() || matches!(kind, "Press" | "Release" | "Hold")) && parse_depth(n).is_some(),
         None => gesture_from_name(s).is_some(),
     }
 }
@@ -243,7 +243,7 @@ fn is_depth_gesture(suffix: &str) -> bool {
 }
 
 /// The trigger text and group for a depth slot typed as `Tap@40`, `LongTap@60`,
-/// `DoubleTap@40`, `Press@30` or `Release@30` on `key_name`.
+/// `DoubleTap@40`, `Press@30`, `Release@30` or `Hold@95` on `key_name`.
 pub(crate) fn depth_slot(text: &str, key_name: &str) -> Option<(String, Group)> {
     let text = text.trim();
     let (kind, _) = text.split_once('@')?;
@@ -682,7 +682,7 @@ pub(crate) fn build_rows(raw: &toml::Table, prov: &Provenance, layers: &[LayerRe
             trigger: String::new(),
             chord: sel.key_name.to_owned(),
             scope: String::new(),
-            summary: "Add a depth slot: Tap@N, LongTap@N, DoubleTap@N, Press@N, Release@N".to_owned(),
+            summary: "Add a depth slot: Tap@N, LongTap@N, DoubleTap@N, Press@N, Release@N, Hold@N".to_owned(),
             source: None,
             editable: true,
             shadowed: false,

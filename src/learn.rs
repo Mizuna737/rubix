@@ -303,7 +303,7 @@ impl EntryStep {
             EntryStep::LongChord => "Key sent on a long press, e.g. f1 or Control+x",
             EntryStep::RoleName => "Modifier name, e.g. M5",
             EntryStep::RoleAlso(_) => "Real modifier it also holds (Super, Alt, Control, Shift); empty for none",
-            EntryStep::DepthSlot => "Gesture@depth (1-100): Tap@40, LongTap@60, DoubleTap@40, Press@30, Release@30",
+            EntryStep::DepthSlot => "Gesture@depth (1-100): Tap@40, LongTap@60, DoubleTap@40, Press@30, Release@30, Hold@95",
         }
     }
 }
@@ -725,7 +725,7 @@ impl LearnState {
                 match &step {
                     EntryStep::DepthSlot => {
                         let Some((trigger, group)) = crate::learn_rows::depth_slot(&text, &row.chord) else {
-                            self.notice = Some("Use Tap@N, LongTap@N, DoubleTap@N, Press@N or Release@N with N from 1 to 100".to_owned());
+                            self.notice = Some("Use Tap@N, LongTap@N, DoubleTap@N, Press@N, Release@N or Hold@N with N from 1 to 100".to_owned());
                             stay(self, row, step, field);
                             return Outcome::Stay;
                         };

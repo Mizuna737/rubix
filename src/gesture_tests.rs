@@ -355,3 +355,37 @@ fn long_tap_peak_covers_the_whole_hold() {
     let fires = up(&mut e, 400, A);
     assert_eq!((fires[0].gesture, fires[0].peak), (Gesture::LongTap, Some(95)));
 }
+
+#[test]
+fn cancelled_press_fires_no_gesture_on_release() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { tap: Some(1), long_tap: Some(2), double_tap: Some(3), ..cfg() };
+    down(&mut e, 0, A, c);
+    e.cancel_press(A);
+    assert!(up(&mut e, 400, A).is_empty());
+    assert_eq!(e.next_deadline(), None);
+    // The next press is a normal one again.
+    down(&mut e, 1000, A, KeyCfg { tap: Some(1), ..cfg() });
+    assert_eq!(up(&mut e, 1050, A), vec![fire(A, Gesture::Tap, 1)]);
+}
+
+#[test]
+fn cancelled_press_settles_a_waiting_first_tap_as_a_tap() {
+    let mut e = GestureEngine::default();
+    let c = KeyCfg { tap: Some(1), double_tap: Some(3), ..cfg() };
+    down(&mut e, 0, A, c);
+    assert!(up(&mut e, 50, A).is_empty());
+    down(&mut e, 100, A, c);
+    e.cancel_press(A);
+    assert!(up(&mut e, 150, A).is_empty());
+    assert_eq!(tick(&mut e, 250), vec![fire(A, Gesture::Tap, 1)]);
+}
+
+#[test]
+fn cancelled_modifier_key_stays_a_modifier() {
+    let mut e = GestureEngine::default();
+    down(&mut e, 0, A, KeyCfg { modifier: Some(2), tap: Some(1), ..cfg() });
+    e.cancel_press(A);
+    assert_eq!(e.active_mask(), 1 << 2);
+    assert!(up(&mut e, 50, A).is_empty());
+}

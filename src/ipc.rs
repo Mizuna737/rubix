@@ -251,7 +251,7 @@ pub(crate) enum IpcEvent {
     /// The set of active binding layers changed; `layers` is highest precedence first.
     LayersChanged { layers: Vec<String> },
     /// A gesture or analog binding fired. `device` is the logical device id when
-    /// known; `gesture` is Tap, LongTap, DoubleTap, Press@N or Release@N.
+    /// known; `gesture` is Tap, LongTap, DoubleTap, Press@N, Release@N or Hold@N.
     BindingFired { device: Option<u32>, key: String, gesture: String, actions: Vec<NavAction> },
     DeviceAdded { device: crate::devices::DeviceView },
     DeviceRemoved { id: u32 },

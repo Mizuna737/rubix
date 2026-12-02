@@ -284,6 +284,18 @@ impl GestureEngine {
         consumed
     }
 
+    /// An analog `Hold@N` fired for this press: it is the press's action, so
+    /// the release fires no Tap, LongTap or DoubleTap. The key keeps its
+    /// virtual-modifier role if it has one, and a tap of it that was waiting
+    /// out a double-tap window settles as a plain tap at its deadline.
+    pub fn cancel_press(&mut self, key: KeyId) {
+        let Some(h) = self.held.iter_mut().find(|h| h.key == key) else { return };
+        self.pending.extend(h.first_tap.take());
+        if h.phase == Phase::Pending {
+            h.phase = if h.cfg.modifier.is_some() { Phase::Modifier } else { Phase::Spent };
+        }
+    }
+
     /// Drop all in-flight gesture state without firing anything: held virtual
     /// modifiers let go, taps waiting on a window are forgotten. Used on config
     /// reload, where the snapshots in flight describe bindings that are gone.
