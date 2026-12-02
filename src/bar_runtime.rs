@@ -419,6 +419,11 @@ impl BarRuntime {
         self.module_index_at(output, pos).is_some()
     }
 
+    /// Whether any output has a module with a hit rect, so a hover can land at all.
+    pub(crate) fn has_hit_rects(&self) -> bool {
+        self.outputs.values().any(|b| b.modules.iter().any(|m| m.tween.clip.is_some()))
+    }
+
     fn module_index_at(&self, output: &str, pos: (f64, f64)) -> Option<usize> {
         let (px, py) = (pos.0 as f32, pos.1 as f32);
         self.outputs.get(output)?.modules.iter().position(|m| {

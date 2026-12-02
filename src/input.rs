@@ -263,8 +263,10 @@ impl RubixState {
                 _ => (fire.binding, 0),
             };
             if let Some(chain) = self.config.bindings.gesture_chain(binding).map(<[NavAction]>::to_vec) {
-                let name = if depth > 0 { format!("{:?}@{depth}", fire.gesture) } else { format!("{:?}", fire.gesture) };
-                self.note_binding_fired(fire.key, name, chain.clone());
+                if self.ipc_events_wanted {
+                    let name = if depth > 0 { format!("{:?}@{depth}", fire.gesture) } else { format!("{:?}", fire.gesture) };
+                    self.note_binding_fired(fire.key, name, chain.clone());
+                }
                 self.pending_gesture_fires.push(chain);
             }
         }
@@ -299,7 +301,9 @@ impl RubixState {
         for fire in fires {
             let Some(chain) = self.config.bindings.analog_chain(fire.binding).map(<[NavAction]>::to_vec) else { continue };
             let edge = if fire.edge == crate::analog::Edge::Press { "Press" } else { "Release" };
-            self.note_binding_fired(fire.key, format!("{edge}@{}", fire.depth), chain.clone());
+            if self.ipc_events_wanted {
+                self.note_binding_fired(fire.key, format!("{edge}@{}", fire.depth), chain.clone());
+            }
             self.dispatch_chain(chain);
         }
     }
@@ -634,23 +638,31 @@ impl RubixState {
     pub(crate) fn remap_key(&mut self, node: String, code: smithay::input::keyboard::Keycode, pressed: bool) -> smithay::input::keyboard::Keycode {
         // xkb keycodes are evdev codes offset by 8.
         let evdev = code.raw().saturating_sub(8) as u16;
-        let (device_id, ident) = match self.devices.for_node_mut(&node) {
+        let remapping = !(self.config.remap.is_empty() && self.held_remaps.is_empty() && !self.config.bindings.layer_remap_active());
+        let mut device_id = None;
+        let mut target = code;
+        match self.devices.for_node_mut(&node) {
             Some(d) => {
                 if pressed {
                     d.seen_keys.insert(evdev);
                 }
-                (Some(d.id), Some((d.vendor, d.product, d.name.clone())))
+                device_id = Some(d.id);
+                if remapping {
+                    let ident = crate::remap::DeviceIdent { vendor: d.vendor, product: d.product, name: &d.name };
+                    let (remap, bindings) = (&self.config.remap, &self.config.bindings);
+                    let to = self.held_remaps.translate(&node, evdev, pressed, |c| bindings.resolve_remap(remap, Some(&ident), c));
+                    target = smithay::input::keyboard::Keycode::new(to as u32 + 8);
+                }
             }
-            None => (None, None),
-        };
-        self.input_device = Some(crate::devices::EventDevice { node: node.clone(), device: device_id });
-        if self.config.remap.is_empty() && self.held_remaps.is_empty() && !self.config.bindings.layer_remap_active() {
-            return code;
+            None if remapping => {
+                let (remap, bindings) = (&self.config.remap, &self.config.bindings);
+                let to = self.held_remaps.translate(&node, evdev, pressed, |c| bindings.resolve_remap(remap, None, c));
+                target = smithay::input::keyboard::Keycode::new(to as u32 + 8);
+            }
+            None => {}
         }
-        let ident = ident.as_ref().map(|(vendor, product, name)| crate::remap::DeviceIdent { vendor: *vendor, product: *product, name });
-        let (remap, bindings) = (&self.config.remap, &self.config.bindings);
-        let target = self.held_remaps.translate(&node, evdev, pressed, |c| bindings.resolve_remap(remap, ident.as_ref(), c));
-        smithay::input::keyboard::Keycode::new(target as u32 + 8)
+        self.input_device = Some(crate::devices::EventDevice { node, device: device_id });
+        target
     }
 
     /// The binding filter for one key edge, before fates: see `key_filter_tracked`.
@@ -663,7 +675,9 @@ impl RubixState {
             return FilterResult::Intercept(KeyAction::SwitchVt(vt));
         }
         let pressed = key_state == KeyState::Pressed;
-        if let Some(node) = self.input_device.as_ref().map(|d| d.node.clone()) {
+        let code = handle.raw_code().raw().saturating_sub(8) as u16;
+        if let Some(node) = self.input_device.as_ref().map(|d| d.node.as_str()).filter(|n| self.key_has_axis(Some(n), code)) {
+            let node = node.to_owned();
             self.analog_drain(&node);
         }
         // A window drag owns the keyboard: only Escape (which cancels it)
@@ -672,9 +686,6 @@ impl RubixState {
         if pressed && self.pointer_drag_active() {
             return if sym == KEY_Escape { FilterResult::Forward } else { FilterResult::Intercept(KeyAction::Consumed) };
         }
-        // A gesture key (declared by a gesture binding or as a virtual
-        // modifier) belongs to the engine, press and release.
-        let code = handle.raw_code().raw().saturating_sub(8) as u16;
         // Typing keys decide tap or hold before anything else sees them; a key
         // they withheld comes back through here with `typing_replay` set.
         if !self.typing_replay && (self.typing_filter(code, pressed) || (pressed && self.also_filter(code))) {
@@ -979,7 +990,7 @@ impl RubixState {
                 }
 
                 let loc = self.clamp_to_outputs(origin + delta);
-                let new_under = self.surface_under(loc);
+                let new_under = if loc == origin { under.clone() } else { self.surface_under(loc) };
 
                 // Confined: reject outright any motion that would leave the
                 // constraining surface or its region. The previous code clamped
@@ -1098,13 +1109,7 @@ impl RubixState {
 
                 if !pointer.is_grabbed() {
                     let pos = pointer.current_location();
-                    let on_bar = self
-                        .output_at(pos)
-                        .zip(self.output_at(pos).and_then(|o| self.space.output_geometry(&o)))
-                        .is_some_and(|(o, geo)| {
-                            self.bar_runtime.module_at(&o.name(), (pos.x - geo.loc.x as f64, pos.y - geo.loc.y as f64))
-                        });
-                    if on_bar {
+                    if self.bar_module_at(pos) {
                         if button_state == ButtonState::Pressed {
                             use crate::bar_modules::{ClickButton, ModuleEvent};
                             let which = match button {
@@ -1205,11 +1210,7 @@ impl RubixState {
 
                 let pointer = self.seat.get_pointer().expect("pointer added to seat at startup");
                 let pos = pointer.current_location();
-                let on_bar = self.output_at(pos).is_some_and(|o| {
-                    self.space.output_geometry(&o).is_some_and(|geo| {
-                        self.bar_runtime.module_at(&o.name(), (pos.x - geo.loc.x as f64, pos.y - geo.loc.y as f64))
-                    })
-                });
+                let on_bar = self.bar_module_at(pos);
                 if self.menu_is_open() {
                     match self.menu_outside(pos) {
                         crate::bar_popup::MenuOutside::Inside => return,

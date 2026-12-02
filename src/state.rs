@@ -718,6 +718,8 @@ pub struct RubixState {
     pub(crate) analog_session: Option<crate::analog_devices::SessionOpen>,
     // Events for `subscribe_events` clients, drained each loop cycle (ipc.rs).
     pub(crate) pending_ipc_events: Vec<crate::ipc::IpcEvent>,
+    // Whether any client is subscribed to `pending_ipc_events`; refreshed every loop cycle.
+    pub(crate) ipc_events_wanted: bool,
     // The last solved theme as published over IPC, for `get_theme`.
     pub(crate) last_theme_json: Option<serde_json::Value>,
     /// Peripheral addons' controls and values, kept current by `device_control`'s threads.
@@ -920,6 +922,7 @@ impl RubixState {
             analog_open: HashMap::new(),
             analog_session: None,
             pending_ipc_events: Vec::new(),
+            ipc_events_wanted: false,
             last_theme_json: None,
             device_controls: Default::default(),
             key_in_flight: None,
@@ -1440,8 +1443,12 @@ impl RubixState {
         // back to the first known output for a point in a dead zone between
         // heads (gaps from non-adjacent placement), so behaviour never
         // regresses versus the single-output case.
-        let output = self.output_at(pos).unwrap_or(self.space.outputs().next()?.clone());
+        let output = match self.output_at(pos) {
+            Some(output) => output,
+            None => self.space.outputs().next()?.clone(),
+        };
         let output = &output;
+        let insets = self.config.bar.insets_for(&output.name());
         let output_loc = self.space.output_geometry(output).map(|g| g.loc).unwrap_or_default();
         let layers = layer_map_for_output(output);
         // layer_geometry / layer_under work in output-local coords; shift the global
@@ -1449,14 +1456,14 @@ impl RubixState {
         let local = pos - output_loc.to_f64();
 
         let hit_layer = |layer: &LayerSurface| -> Option<(WlSurface, Point<f64, Logical>)> {
-            let base = crate::bar::layer_geometry(self, output, &layers, layer)?.loc.to_f64() + output_loc.to_f64();
+            let base = crate::bar::layer_geometry_in(insets, &layers, layer)?.loc.to_f64() + output_loc.to_f64();
             layer
                 .surface_under(pos - base, WindowSurfaceType::ALL)
                 .map(|(s, p)| (s, p.to_f64() + base))
         };
 
         // Above the tiled windows.
-        let layer_under = |kind: WlrLayer| crate::bar::layer_under(self, output, &layers, kind, local);
+        let layer_under = |kind: WlrLayer| crate::bar::layer_under(insets, &layers, kind, local);
         if let Some(layer) = layer_under(WlrLayer::Overlay).or_else(|| layer_under(WlrLayer::Top))
         {
             if let Some(hit) = hit_layer(layer) {
@@ -2824,6 +2831,9 @@ impl RubixState {
     /// Thin wrapper over `fullscreen_veto` -- see there for why the predicate
     /// itself is a free function.
     pub(crate) fn focused_window_is_fullscreen(&self, pointer: Point<f64, Logical>) -> bool {
+        if self.fullscreen_windows.is_empty() {
+            return false;
+        }
         let focused = self.focused_window_id();
         let focused_output = focused.and_then(|id| self.output_name_of_window(id));
         let pointer_output = self.output_at(pointer).map(|o| o.name());

@@ -440,6 +440,7 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
             Ok(Request::ListLayers) => Reply::Layers { layers: data.layer_views() },
             Ok(Request::SubscribeEvents) => {
                 client.events_subscribed.set(true);
+                data.ipc_events_wanted = true;
                 Reply::Ok
             }
             Ok(Request::GetBindings { device }) => {
@@ -584,6 +585,11 @@ pub(crate) fn broadcast_chord(registry: &ClientRegistry, chord: &str, action: Op
         }
         client.write_stream.write_all(line.as_bytes()).is_ok()
     });
+}
+
+/// Whether any client is subscribed to state events.
+pub(crate) fn events_wanted(registry: &ClientRegistry) -> bool {
+    registry.borrow().iter().any(|c| c.events_subscribed.get())
 }
 
 /// Push queued state events to every `subscribe_events` client, one line each,

@@ -483,8 +483,7 @@ pub(crate) fn layer_offset(anchor: Anchor, zone: ExclusiveZone, insets: BarInset
 }
 
 /// Offset for `layer` on `output`, from its own anchor and zone.
-pub(crate) fn layer_shift(state: &RubixState, output: &Output, layer: &LayerSurface) -> Point<i32, Logical> {
-    let insets = state.config.bar.insets_for(&output.name());
+fn layer_shift(insets: BarInsets, layer: &LayerSurface) -> Point<i32, Logical> {
     if insets == BarInsets::default() {
         return Point::default();
     }
@@ -500,15 +499,24 @@ pub(crate) fn layer_geometry(
     map: &LayerMap,
     layer: &LayerSurface,
 ) -> Option<Rectangle<i32, Logical>> {
+    layer_geometry_in(state.config.bar.insets_for(&output.name()), map, layer)
+}
+
+/// `layer_geometry` with the output's insets already resolved, for callers
+/// that test several layers in a row.
+pub(crate) fn layer_geometry_in(
+    insets: BarInsets,
+    map: &LayerMap,
+    layer: &LayerSurface,
+) -> Option<Rectangle<i32, Logical>> {
     let mut geo = map.layer_geometry(layer)?;
-    geo.loc += layer_shift(state, output, layer);
+    geo.loc += layer_shift(insets, layer);
     Some(geo)
 }
 
 /// `LayerMap::layer_under`, honoring the same shift. `point` is output-local.
 pub(crate) fn layer_under<'a>(
-    state: &RubixState,
-    output: &Output,
+    insets: BarInsets,
     map: &'a LayerMap,
     kind: smithay::wayland::shell::wlr_layer::Layer,
     point: Point<f64, Logical>,
@@ -516,7 +524,7 @@ pub(crate) fn layer_under<'a>(
     map.layers_on(kind).rev().find(|layer| {
         let Some(placed) = map.layer_geometry(layer) else { return false };
         let mut bbox = layer.bbox_with_popups();
-        bbox.loc += placed.loc - layer.geometry().loc + layer_shift(state, output, layer);
+        bbox.loc += placed.loc - layer.geometry().loc + layer_shift(insets, layer);
         bbox.to_f64().contains(point)
     })
 }

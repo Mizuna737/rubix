@@ -529,6 +529,23 @@ impl GestureTiming {
     }
 }
 
+/// Up to three modifier views, held inline so a key lookup allocates nothing.
+pub struct ModViews {
+    items: [(ModifiersState, u64); 3],
+    len: usize,
+}
+
+impl ModViews {
+    pub fn iter(&self) -> std::slice::Iter<'_, (ModifiersState, u64)> {
+        self.items[..self.len].iter()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
 /// Everything beyond the global `[keybinds]` chords.
 #[derive(Clone, Debug, Default)]
 pub struct InputBindings {
@@ -792,8 +809,8 @@ impl InputBindings {
     /// against while real modifiers are asserted for virtual ones: as held,
     /// then with the asserted real modifiers hidden (`M5+x`), then with their
     /// virtual bits hidden (`Super+x`). `also` is the engine's active list.
-    pub fn mod_views(mods: &ModifiersState, vmask: u64, also: &[(u8, u16)]) -> Vec<(ModifiersState, u64)> {
-        let mut views = vec![(*mods, vmask)];
+    pub fn mod_views(mods: &ModifiersState, vmask: u64, also: &[(u8, u16)]) -> ModViews {
+        let mut views = ModViews { items: [(*mods, vmask); 3], len: 1 };
         if also.is_empty() {
             return views;
         }
@@ -809,8 +826,9 @@ impl InputBindings {
             }
             no_virtual &= !(1u64 << bit);
         }
-        views.push((no_real, vmask));
-        views.push((*mods, no_virtual));
+        views.items[1] = (no_real, vmask);
+        views.items[2] = (*mods, no_virtual);
+        views.len = 3;
         views
     }
 

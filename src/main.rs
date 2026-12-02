@@ -1008,6 +1008,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A bounded timeout wakes an idle loop so the watchdog heartbeat keeps beating.
     event_loop.run(Some(std::time::Duration::from_secs(1)), &mut data, move |data| {
         watchdog::pet();
+        data.ipc_events_wanted = ipc_clients.as_ref().is_some_and(crate::ipc::events_wanted);
         data.space.refresh();
         data.popups.cleanup();
         let _ = data.display_handle.flush_clients();

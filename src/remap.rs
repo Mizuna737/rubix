@@ -138,7 +138,7 @@ impl RemapConfig {
 /// the device's identity changed, while it was down.
 #[derive(Default)]
 pub struct HeldKeys {
-    held: HashMap<(String, u16), u16>,
+    held: HashMap<String, HashMap<u16, u16>>,
 }
 
 impl HeldKeys {
@@ -149,19 +149,26 @@ impl HeldKeys {
     pub fn translate(&mut self, source: &str, code: u16, pressed: bool, resolve: impl FnOnce(u16) -> u16) -> u16 {
         if pressed {
             let to = resolve(code);
-            self.held.insert((source.to_owned(), code), to);
+            match self.held.get_mut(source) {
+                Some(keys) => {
+                    keys.insert(code, to);
+                }
+                None => {
+                    self.held.insert(source.to_owned(), HashMap::from([(code, to)]));
+                }
+            }
             to
         } else {
-            self.held.remove(&(source.to_owned(), code)).unwrap_or(code)
+            self.held.get_mut(source).and_then(|keys| keys.remove(&code)).unwrap_or(code)
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.held.is_empty()
+        self.held.values().all(HashMap::is_empty)
     }
 
     pub fn forget_source(&mut self, source: &str) {
-        self.held.retain(|(s, _), _| s != source);
+        self.held.remove(source);
     }
 }
 

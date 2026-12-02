@@ -578,6 +578,9 @@ const BTN_LEFT: u32 = 0x110;
 impl crate::state::RubixState {
     /// The pointer moved (global coordinates) with no grab: track the module it rests on.
     pub(crate) fn bar_hover(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) {
+        if self.bar_runtime.popup.hover.is_none() && !self.bar_runtime.has_hit_rects() {
+            return;
+        }
         let output = self.output_at(pos);
         let geo = output.as_ref().and_then(|o| self.space.output_geometry(o));
         let name = output.filter(|_| geo.is_some()).map(|o| o.name());

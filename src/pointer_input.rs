@@ -53,7 +53,7 @@ impl RubixState {
     }
 
     /// Whether a bar module sits under `pos`.
-    fn bar_module_at(&self, pos: Point<f64, Logical>) -> bool {
+    pub(crate) fn bar_module_at(&self, pos: Point<f64, Logical>) -> bool {
         self.output_at(pos).is_some_and(|o| {
             self.space
                 .output_geometry(&o)
