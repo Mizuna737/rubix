@@ -258,3 +258,25 @@ The stream is independent of `subscribe` and `subscribe_events`.
 - `{"type":"get_theme"}` -> `{"type":"theme","theme":null}` or `{"type":"theme","theme":{"wallpaper":"...","background":{"hex":"#101418","abs10k":0.003,"lc":0.0},"surface":{...},"foreground":{...},"muted":{...},"accent":{...},"border":{...},"glow":{...},"ansi":{"red":{...},...,"cyan":{...}},"effective_background":...,"met_targets":true}}`. The same shape is pushed as `{"type":"theme_changed","theme":{...}}` to clients that sent `subscribe`.
 - `{"type":"subscribe_events"}` -> `{"type":"ok"}`, then lines `{"type":"event","event":"binding_fired","device":1,"key":"1","gesture":"Tap","actions":["ToggleMap"]}` (`gesture` is `Tap`, `LongTap`, `DoubleTap`, optionally `@N`, or `Press@N`/`Release@N`/`Hold@N`), `{"type":"event","event":"layers_changed","layers":["game"]}`, `{"type":"event","event":"device_added","device":<list_devices entry>}`, `{"type":"event","event":"device_removed","id":1}`. (These lines carry a duplicated `"type":"event"` key; JSON parsers keep the last, which is the same value.) On `layers_changed`, `device_added`/`device_removed` and after any write, refresh rows and devices.
 - `{"type":"subscribe"}` additionally pushes `config_error` (`{"type":"config_error","messages":[...]}`) and `theme_changed`, plus coalesced `state` snapshots the app can ignore.
+
+## App structure (`apps/rubixInput/`)
+
+GTK application id is `local.rubixInput` (GTK rejects dotless ids); the Wayland app id is the
+program name, `rubixInput`, which matches `rubixInput.desktop`. No IPC changes were needed.
+
+- `ipc.rs`: two sockets. `req` is request/reply and also receives the pushed `capture_result`;
+  `sub` carries `subscribe`, `subscribe_events` and `subscribe_input`. Reader threads forward
+  lines over one channel to the GTK main loop. Replies are matched to requests by an in-order tag
+  queue; lines whose `type` is a push are dispatched separately.
+- `app.rs`: window, connection retry ("Rubix not running" page), shared state, banner
+  (Revealer + Label, with an inline file-name entry for `needs_file`), all request helpers, input
+  subscription updates (selected device keys, selected analog key depth), theme reload. Every
+  write is followed by `get_key_bindings` now and again after 700 ms (hot reload is asynchronous).
+- `model.rs`: typed views of the replies. `trigger.rs`: depth-trigger parsing, marker drag
+  mapping, peak tracking. `theme.rs`: `get_theme` JSON to GTK CSS.
+- `devicePane.rs`: device list, Listen toggle, schematic as positioned buttons (live key flash).
+- `bindingPane.rs`: grouped rows, edit / clear / "+ Group" for unbound slots.
+- `actionEditor.rs`: action-chain editor (search, per-kind forms, reorder) and a plain value editor
+  for Remap / Role / Typing.
+- `analogPanel.rs`: depth bar, draggable slot markers (a drag is set-new then clear-old), add-slot,
+  `hold_ms` / `hysteresis` spin buttons (debounced) with reset to default.

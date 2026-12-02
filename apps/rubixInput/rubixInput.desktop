@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Rubix Input
+Comment=Configure Rubix key and button bindings
+Exec=rubixInput
+Icon=input-keyboard
+Terminal=false
+Categories=Settings;

@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "apps/rubixInput"]
+
 [package]
 name = "rubix"
 version = "0.1.0"
