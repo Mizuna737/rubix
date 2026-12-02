@@ -22,7 +22,6 @@ use smithay::{
 
 use crate::{
     focus::KeyboardFocusTarget,
-    model::{geometry::Rect, tiling::SplitDirection},
     RubixState,
 };
 
