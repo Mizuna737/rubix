@@ -94,20 +94,14 @@ pub(crate) fn picture_rects(profile: &DeviceProfile, area: LocalRect, max_unit: 
         .collect()
 }
 
-/// `text` cut with an ellipsis to fit `max_w`.
+/// `text` cut with an ellipsis to fit `max_w`; empty when not even the ellipsis fits.
 fn fit(text: &str, max_w: f32, font: &FontStyle, measure: Measure) -> String {
-    if measure(text, font).0 <= max_w {
-        return text.to_owned();
+    let width = |t: &str| measure(t, font).0;
+    let cut = crate::text::truncate_to(text, max_w, &width);
+    if cut == crate::text::ELLIPSIS && width(&cut) > max_w {
+        return String::new();
     }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let candidate: String = chars.iter().collect::<String>() + "\u{2026}";
-        if measure(&candidate, font).0 <= max_w {
-            return candidate;
-        }
-    }
-    String::new()
+    cut
 }
 
 struct Painter<'a, 'b> {

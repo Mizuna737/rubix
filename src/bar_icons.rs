@@ -35,8 +35,35 @@ const MAX_PX: u32 = 512;
 
 static REGISTRY: Mutex<Option<HashMap<u64, Arc<IconSource>>>> = Mutex::new(None);
 
+#[derive(Default)]
+struct Textures {
+    map: HashMap<(u64, u32), (u64, Option<MemoryRenderBuffer>)>,
+    clock: u64,
+}
+
+impl Textures {
+    fn get(&mut self, key: (u64, u32)) -> Option<Option<MemoryRenderBuffer>> {
+        self.clock += 1;
+        let entry = self.map.get_mut(&key)?;
+        entry.0 = self.clock;
+        Some(entry.1.clone())
+    }
+
+    /// Full, it drops the half used least recently rather than every icon on screen.
+    fn insert(&mut self, key: (u64, u32), buffer: Option<MemoryRenderBuffer>) {
+        if self.map.len() >= CACHE_LIMIT {
+            let mut stamps: Vec<u64> = self.map.values().map(|v| v.0).collect();
+            let (_, cutoff, _) = stamps.select_nth_unstable(CACHE_LIMIT / 2);
+            let cutoff = *cutoff;
+            self.map.retain(|_, v| v.0 >= cutoff);
+        }
+        self.clock += 1;
+        self.map.insert(key, (self.clock, buffer));
+    }
+}
+
 thread_local! {
-    static TEXTURES: RefCell<HashMap<(u64, u32), Option<MemoryRenderBuffer>>> = RefCell::new(HashMap::new());
+    static TEXTURES: RefCell<Textures> = RefCell::new(Textures::default());
 }
 
 /// Stores `source` and returns the key an `ItemKind::Icon` names it by. The
@@ -66,8 +93,8 @@ fn source(key: u64) -> Option<Arc<IconSource>> {
 pub(crate) fn texture(key: u64, px: u32) -> Option<MemoryRenderBuffer> {
     let px = px.clamp(1, MAX_PX);
     TEXTURES.with_borrow_mut(|cache| {
-        if let Some(hit) = cache.get(&(key, px)) {
-            return hit.clone();
+        if let Some(hit) = cache.get((key, px)) {
+            return hit;
         }
         let buffer = source(key).and_then(|s| rasterize(&s, px)).map(|bgra| {
             MemoryRenderBuffer::from_memory(
@@ -77,9 +104,6 @@ pub(crate) fn texture(key: u64, px: u32) -> Option<MemoryRenderBuffer> {
                 None,
             )
         });
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
-        }
         cache.insert((key, px), buffer.clone());
         buffer
     })

@@ -40,7 +40,9 @@ const MIN_TEXT_W: f32 = 24.0;
 const ROW_PAD_X: f32 = 6.0;
 /// Smallest icon drawn; below it the icon is dropped (the tooltip names the window).
 const MIN_ICON: f32 = 4.0;
-const ELLIPSIS: &str = "\u{2026}";
+use crate::text::truncate_to;
+#[cfg(test)]
+use crate::text::ELLIPSIS;
 
 const K_PANEL: u64 = 1 << 60;
 const K_WIN: u64 = 1 << 59;
@@ -915,30 +917,6 @@ fn layout_strip(p: &LayoutParams, rect: LocalRect, dir: Dir, sel: Option<Loc>) -
 }
 
 // ---- text ----
-
-/// `text` cut with an ellipsis so it measures no wider than `max_w`.
-pub(crate) fn truncate_to(text: &str, max_w: f32, measure: &dyn Fn(&str) -> f32) -> String {
-    if measure(text) <= max_w {
-        return text.to_owned();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let build = |n: usize| {
-        let mut s: String = chars[..n].iter().collect();
-        s.truncate(s.trim_end().len());
-        s.push_str(ELLIPSIS);
-        s
-    };
-    let (mut lo, mut hi) = (0usize, chars.len());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if measure(&build(mid)) <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    build(lo)
-}
 
 fn row_label(info: Option<&WindowInfo>) -> String {
     let non_empty = |s: &Option<String>| s.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);

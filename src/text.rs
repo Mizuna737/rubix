@@ -37,6 +37,7 @@ impl<V> RunCache<V> {
         Self { map: HashMap::new(), len: 0, clock: 0 }
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.len
     }
@@ -105,6 +106,32 @@ pub(crate) struct TextRun {
     /// centring a run means centring `line_height`, then placing at the
     /// resulting top edge -- never centring `ink_size`.
     pub ascent: f32,
+}
+
+pub(crate) const ELLIPSIS: &str = "\u{2026}";
+
+/// `text` cut with an ellipsis so it measures no wider than `max_w`.
+pub(crate) fn truncate_to(text: &str, max_w: f32, measure: &dyn Fn(&str) -> f32) -> String {
+    if measure(text) <= max_w {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let build = |n: usize| {
+        let mut s: String = chars[..n].iter().collect();
+        s.truncate(s.trim_end().len());
+        s.push_str(ELLIPSIS);
+        s
+    };
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if measure(&build(mid)) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    build(lo)
 }
 
 fn quantize_size(size_px: f32) -> i32 {
