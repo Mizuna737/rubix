@@ -30,14 +30,24 @@ enum Tag {
     Actions,
     Controls,
     Theme,
-    /// `then` is sent only after this write succeeds (a dragged marker is set-new then clear-old).
-    Write { req: Value, then: Option<Value> },
+    /// `rest` is sent step by step, each only after the one before succeeded (a dragged marker is
+    /// set-new then clear-old). When a step fails, the rollbacks of the finished steps are sent.
+    Write { step: Step, rest: VecDeque<Step>, undo: Vec<Value> },
     Capture,
     Plain,
     Profile(u32),
     /// A `set_device_profile` or `delete_device_profile` of the device being edited.
     ProfileWrite(u32),
 }
+
+pub struct Step {
+    pub req: Value,
+    /// Restores what this step changed, sent if a later step fails.
+    pub rollback: Option<Value>,
+}
+
+/// Called with the modifiers held for a recorded chord, or None when the recording ended without one.
+type ChordCapture = Rc<dyn Fn(Option<Vec<String>>)>;
 
 /// Devices whose keys stream, and the one analog key whose depth streams.
 type InputSub = (Vec<u32>, Option<(Option<u32>, String)>);
@@ -53,6 +63,7 @@ pub struct State {
     pub controls: Value,
     listening: bool,
     layout_capture: Option<LayoutCapture>,
+    chord_capture: Option<ChordCapture>,
     input_sub: Option<InputSub>,
 }
 
@@ -172,7 +183,7 @@ impl App {
                 if let (Some(mut req), false) = (req, name.trim().is_empty()) {
                     req["new_file"] = json!(name.trim());
                     app.banner.revealer.set_reveal_child(false);
-                    app.send_write(req, None);
+                    app.send_write(req);
                 }
             });
             let a = Rc::downgrade(&app);
@@ -311,7 +322,15 @@ impl App {
         let Some(tag) = self.pending.borrow_mut().pop_front() else { return };
         if line["type"] == "error" {
             self.show_message(false, line["message"].as_str().unwrap_or("request failed"));
+            if let Tag::Write { undo, .. } = tag {
+                self.roll_back(undo);
+                return;
+            }
             if matches!(tag, Tag::Capture) {
+                let recording = self.st.borrow_mut().chord_capture.take();
+                if let Some(done) = recording {
+                    done(None);
+                }
                 self.st.borrow_mut().listening = false;
                 self.st.borrow_mut().layout_capture = None;
                 self.devices.set_listening(false, "");
@@ -356,7 +375,7 @@ impl App {
             Tag::Actions => self.st.borrow_mut().actions = ActionInfo::list_from_json(line),
             Tag::Controls => self.st.borrow_mut().controls = line.clone(),
             Tag::Theme => self.apply_theme(Some(&line["theme"])),
-            Tag::Write { req, then } => self.on_write_result(line, req, then),
+            Tag::Write { step, rest, undo } => self.on_write_result(line, step, rest, undo),
             Tag::Profile(id) => self.on_profile(id, line),
             Tag::ProfileWrite(id) => self.on_profile_write(id, line),
             Tag::Capture | Tag::Plain => {}
@@ -451,7 +470,8 @@ impl App {
         }
     }
 
-    fn on_write_result(&self, line: &Value, req: Value, then: Option<Value>) {
+    fn on_write_result(&self, line: &Value, step: Step, mut rest: VecDeque<Step>, mut undo: Vec<Value>) {
+        let req = step.req;
         let ok = line["ok"].as_bool().unwrap_or(false);
         let message = line["message"].as_str().unwrap_or_default();
         let problems: Vec<&str> = line["problems"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -464,15 +484,17 @@ impl App {
             } else {
                 self.show_message(false, message);
             }
+            self.roll_back(undo);
             return;
         }
+        undo.extend(step.rollback);
         if problems.is_empty() {
             self.show_message(true, message);
         } else {
             self.show_message(false, &format!("{message}\n{}", problems.join("\n")));
         }
-        if let Some(next) = then {
-            self.send_write(next, None);
+        if let Some(next) = rest.pop_front() {
+            self.send(Tag::Write { step: Step { req: next.req.clone(), rollback: next.rollback }, rest, undo }, next.req);
         }
         self.request_bindings();
         let a = self.me.clone();
@@ -593,8 +615,36 @@ impl App {
         }
     }
 
+    /// Record the modifiers held while the next key is pressed (modifier keys pass through
+    /// so they can be held). `done` gets None when the recording timed out or was cancelled.
+    pub fn start_chord_capture(&self, done: ChordCapture) {
+        if self.st.borrow().listening || self.st.borrow().layout_capture.is_some() {
+            self.show_message(false, "Turn Listen off before recording a chord.");
+            done(None);
+            return;
+        }
+        if let Some(previous) = self.st.borrow_mut().chord_capture.replace(done) {
+            previous(None);
+        }
+        self.send(Tag::Capture, json!({"type": "capture_next_key", "chord": true}));
+    }
+
+    pub fn cancel_chord_capture(&self) {
+        if self.st.borrow_mut().chord_capture.take().is_some() {
+            self.send(Tag::Plain, json!({"type": "cancel_capture"}));
+        }
+    }
+
     fn on_capture(&self, line: &Value) {
         let status = line["status"].as_str();
+        let chord = self.st.borrow_mut().chord_capture.take();
+        if let Some(done) = chord {
+            let mods = (status == Some("captured")).then(|| {
+                line["modifiers"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+            });
+            done(mods);
+            return;
+        }
         let layout_mode = self.st.borrow_mut().layout_capture.take();
         if let Some(mode) = layout_mode {
             match (status, line["physical"].as_str()) {
@@ -638,40 +688,70 @@ impl App {
         }
     }
 
-    fn send_write(&self, req: Value, then: Option<Value>) {
-        self.send(Tag::Write { req: req.clone(), then }, req);
+    fn send_write(&self, req: Value) {
+        self.send_steps(vec![Step { req, rollback: None }]);
+    }
+
+    pub fn send_steps(&self, steps: Vec<Step>) {
+        let mut rest: VecDeque<Step> = steps.into();
+        if let Some(first) = rest.pop_front() {
+            self.send(Tag::Write { step: Step { req: first.req.clone(), rollback: first.rollback }, rest, undo: Vec::new() }, first.req);
+        }
+    }
+
+    /// Undo finished steps, newest first.
+    fn roll_back(&self, undo: Vec<Value>) {
+        if !undo.is_empty() {
+            self.show_message(false, "A step of the change failed; restoring the earlier steps.");
+        }
+        self.send_steps(undo.into_iter().rev().map(|req| Step { req, rollback: None }).collect());
     }
 
     pub fn set_binding(&self, device: Option<u32>, trigger: &str, actions: Vec<Value>, target: Option<Value>) {
         self.send_write(
             json!({"type": "set_binding", "device": device, "trigger": trigger, "actions": actions,
                 "target": target, "new_file": null}),
-            None,
         );
     }
 
     pub fn clear_binding(&self, trigger: &str, target: Value) {
-        self.send_write(json!({"type": "clear_binding", "trigger": trigger, "target": target}), None);
+        self.send_write(json!({"type": "clear_binding", "trigger": trigger, "target": target}));
     }
 
     pub fn set_entry(&self, device: Option<u32>, group: &str, trigger: &str, value: Value, target: Option<Value>) {
         self.send_write(
             json!({"type": "set_entry", "device": device, "group": group, "trigger": trigger, "value": value,
                 "target": target, "new_file": null}),
-            None,
         );
+    }
+
+    /// Set `trigger` after clearing each of `clears` (key, its old actions), all in one table; a
+    /// failed step restores the ones before it.
+    pub fn write_chord(&self, device: Option<u32>, trigger: &str, actions: Vec<Value>, target: Value, clears: Vec<(String, Vec<Value>)>) {
+        let set = |key: &str, actions: &[Value]| {
+            json!({"type": "set_binding", "device": device, "trigger": key, "actions": actions, "target": target, "new_file": null})
+        };
+        let mut steps: Vec<Step> = clears
+            .iter()
+            .map(|(key, old)| Step {
+                req: json!({"type": "clear_binding", "trigger": key, "target": target}),
+                rollback: (!old.is_empty()).then(|| set(key, old)),
+            })
+            .collect();
+        steps.push(Step { req: set(trigger, &actions), rollback: None });
+        self.send_steps(steps);
     }
 
     pub fn move_slot(&self, device: Option<u32>, old: &Source, new_trigger: &str, actions: Vec<Value>) {
         let set = json!({"type": "set_binding", "device": device, "trigger": new_trigger, "actions": actions,
             "target": old.target(), "new_file": null});
         let clear = json!({"type": "clear_binding", "trigger": old.key, "target": old.target()});
-        self.send_write(set, Some(clear));
+        self.send_steps(vec![Step { req: set, rollback: None }, Step { req: clear, rollback: None }]);
     }
 
     pub fn set_knob(&self, knob: &str, value: Option<i64>) {
         let key = self.st.borrow().kb.as_ref().map(|kb| kb.physical.clone());
         let Some(key) = key else { return };
-        self.send_write(json!({"type": "set_analog_knob", "key": key, "knob": knob, "value": value, "new_file": null}), None);
+        self.send_write(json!({"type": "set_analog_knob", "key": key, "knob": knob, "value": value, "new_file": null}));
     }
 }

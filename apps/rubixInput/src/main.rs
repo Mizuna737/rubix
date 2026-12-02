@@ -4,6 +4,8 @@ mod actionEditor;
 mod analogPanel;
 mod app;
 mod bindingPane;
+mod chordEditor;
+mod chordMath;
 mod clipboard;
 mod confirm;
 mod devicePane;

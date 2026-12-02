@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use crate::{
     actionEditor::{self, ChainSpec, EntrySpec},
     app::App,
+    chordEditor::{ChordEdit, ChordSpec},
+    chordMath::split_chord,
     clipboard::{compatible, is_entry_group, Clip},
     confirm::confirm,
     model::{value_to_actions, KeyBindings, Row},
@@ -101,6 +103,10 @@ impl BindingPane {
                 _ => groups.push((&row.group, vec![row])),
             }
         }
+        if !kb.button && !groups.iter().any(|(g, _)| *g == "Chord") {
+            let at = groups.iter().position(|(g, _)| *g == "Pointer").unwrap_or(groups.len());
+            groups.insert(at, ("Chord", Vec::new()));
+        }
         for (group, rows) in groups {
             let header = gtk::ListBoxRow::new();
             header.set_selectable(false);
@@ -116,7 +122,32 @@ impl BindingPane {
                 hint.add_css_class("muted");
                 head.append(&hint);
             }
-            header.set_child(Some(&head));
+            if group == "Chord" && !kb.button {
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                head.set_hexpand(true);
+                line.append(&head);
+                let add = gtk::Button::with_label("+ Chord");
+                add.set_valign(gtk::Align::Center);
+                let (a, scopes, device, key, name) = (app.clone(), kb.scopes.clone(), kb.device, chord_key(kb), kb.key.clone());
+                add.connect_clicked(move |_| {
+                    let Some(app) = a.upgrade() else { return };
+                    let sym = app.st.borrow().sel_key.as_ref().and_then(|k| k.sym.clone());
+                    let key = key.clone().or(sym).unwrap_or_else(|| name.clone());
+                    actionEditor::open_chain(&app, ChainSpec {
+                        title: "Add chord".to_owned(),
+                        trigger: String::new(),
+                        device,
+                        initial: Vec::new(),
+                        fixed_target: None,
+                        scopes: scopes.clone(),
+                        chord: Some(ChordSpec { key, mods: Vec::new(), device, edit: None }),
+                    });
+                });
+                line.append(&add);
+                header.set_child(Some(&line));
+            } else {
+                header.set_child(Some(&head));
+            }
             self.list.append(&header);
             let hidden: Vec<&Row> = rows.iter().copied().filter(|r| !r.reachable).collect();
             for row in rows.iter().filter(|r| r.reachable) {
@@ -153,6 +184,12 @@ impl BindingPane {
             });
         }
     }
+}
+
+/// The key as existing chords of this key spell it, else None (the caller falls back to the keysym, then the key name).
+fn chord_key(kb: &KeyBindings) -> Option<String> {
+    let row = kb.rows.iter().find(|r| r.group == "Chord" && r.source.is_some())?;
+    Some(split_chord(&row.source.as_ref()?.key).1)
 }
 
 fn toggle_text(count: usize, shown: bool) -> String {
@@ -212,6 +249,7 @@ fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row, pastes: &Pastes) -> g
                     initial: Vec::new(),
                     fixed_target: None,
                     scopes: scopes.clone(),
+                    chord: None,
                 });
             }
         });
@@ -255,7 +293,23 @@ fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row, pastes: &Pastes) -> g
     let (a, row2, src) = (app.clone(), row.clone(), source.clone());
     edit.connect_clicked(move |_| {
         let Some(app) = a.upgrade() else { return };
-        if is_entry_group(&row2.group) {
+        if row2.group == "Chord" {
+            let (mods, key) = split_chord(&src.key);
+            actionEditor::open_chain(&app, ChainSpec {
+                title: format!("Edit {}", src.key),
+                trigger: src.key.clone(),
+                device,
+                initial: value_to_actions(&row2.value),
+                fixed_target: Some(src.target()),
+                scopes: Vec::new(),
+                chord: Some(ChordSpec {
+                    key,
+                    mods,
+                    device,
+                    edit: Some(ChordEdit { scope: row2.scope.clone(), source: src.clone(), actions: value_to_actions(&row2.value) }),
+                }),
+            });
+        } else if is_entry_group(&row2.group) {
             actionEditor::open_entry(&app, EntrySpec {
                 title: format!("Edit {}", group_title(&row2.group)),
                 trigger: src.key.clone(),
@@ -272,6 +326,7 @@ fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row, pastes: &Pastes) -> g
                 initial: value_to_actions(&row2.value),
                 fixed_target: Some(src.target()),
                 scopes: Vec::new(),
+                chord: None,
             });
         }
     });

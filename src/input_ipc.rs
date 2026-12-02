@@ -179,6 +179,8 @@ pub(crate) struct KeyBindingsView {
     rows: Vec<RowView>,
     scopes: Vec<ScopeView>,
     analog: Option<AnalogView>,
+    /// Every declared virtual modifier name (lowercase), for building chord triggers.
+    modifiers: Vec<String>,
 }
 
 /// Why plain `Key` chords of a key cannot fire on this device, if they cannot: a key the
@@ -285,11 +287,13 @@ pub(crate) struct CaptureOutcome {
     /// The keysym name of the key unmodified, for chords written with keysyms.
     sym: Option<String>,
     button: bool,
+    /// Modifiers held at the press: real ones (`Super`, `Control`, `Alt`, `Shift`) then virtual names.
+    modifiers: Vec<String>,
 }
 
 impl CaptureOutcome {
     fn bare(status: CaptureStatus) -> Self {
-        CaptureOutcome { status, device: None, physical: None, key: None, sym: None, button: false }
+        CaptureOutcome { status, device: None, physical: None, key: None, sym: None, button: false, modifiers: Vec::new() }
     }
 }
 
@@ -360,6 +364,8 @@ struct Capture {
     deadline: Instant,
     /// Keeps capturing after each press, until cancelled; `deadline` is then an idle limit.
     persistent: bool,
+    /// Modifier keys (real, or with a `[modifiers]` role) pass through so they can be held for the press.
+    chord: bool,
 }
 
 /// The compositor-side state for all of the above.
@@ -387,6 +393,9 @@ impl InputIpc {
         }
     }
 }
+
+/// evdev codes of the left and right Control, Shift, Alt and Super keys.
+const REAL_MODIFIER_CODES: [u16; 8] = [29, 97, 42, 54, 56, 100, 125, 126];
 
 fn vt_chord(code: u16, mods: &smithay::input::keyboard::ModifiersState) -> bool {
     // F1..F10 and F11/F12: Control+Alt+Fn switches VT, which must stay reachable.
@@ -475,7 +484,7 @@ impl RubixState {
             hysteresis: timing.per_key.get(&code).copied().unwrap_or(timing.hysteresis),
             hysteresis_overridden: timing.per_key.contains_key(&code),
         });
-        Ok(KeyBindingsView { device, physical: physical.to_owned(), key: name, button, axis, rows, scopes, analog })
+        Ok(KeyBindingsView { device, physical: physical.to_owned(), key: name, button, axis, rows, scopes, analog, modifiers: self.config.bindings.mods.names().to_vec() })
     }
 
     // ---- writes ----
@@ -693,7 +702,7 @@ impl RubixState {
         self.capture_active() || self.input_ipc.held.contains(&(device, code))
     }
 
-    pub(crate) fn capture_arm(&mut self, client: u64, timeout_ms: Option<u64>, persistent: bool) -> Result<u64, String> {
+    pub(crate) fn capture_arm(&mut self, client: u64, timeout_ms: Option<u64>, persistent: bool, chord: bool) -> Result<u64, String> {
         if self.session_lock.is_locked() {
             return Err("session is locked".to_owned());
         }
@@ -701,7 +710,7 @@ impl RubixState {
             return Err("another client has a capture pending".to_owned());
         }
         let ms = if persistent { CAPTURE_PERSISTENT_IDLE_MS } else { timeout_ms.unwrap_or(CAPTURE_DEFAULT_MS).clamp(1000, CAPTURE_MAX_MS) };
-        self.input_ipc.capture = Some(Capture { client, deadline: Instant::now() + Duration::from_millis(ms), persistent });
+        self.input_ipc.capture = Some(Capture { client, deadline: Instant::now() + Duration::from_millis(ms), persistent, chord });
         Ok(ms)
     }
 
@@ -764,6 +773,19 @@ impl RubixState {
         if !self.capture_active() || vt_chord(code, &keyboard.modifier_state()) {
             return false;
         }
+        let facts = crate::input_bindings::device_facts(&self.devices, device);
+        if self.input_ipc.capture.as_ref().is_some_and(|c| c.chord)
+            && (REAL_MODIFIER_CODES.contains(&code) || self.config.bindings.modifier_role(facts.as_ref(), code).is_some())
+        {
+            return false;
+        }
+        let mods = keyboard.modifier_state();
+        let mut modifiers: Vec<String> = [(mods.logo, "Super"), (mods.ctrl, "Control"), (mods.alt, "Alt"), (mods.shift, "Shift")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then(|| name.to_owned()))
+            .collect();
+        let vmask = self.gestures.held_mask();
+        modifiers.extend(self.config.bindings.mods.names().iter().enumerate().filter(|(bit, _)| vmask >> bit & 1 == 1).map(|(_, n)| n.clone()));
         let sym = keyboard
             .input_intercept(self, remapped, state, |_, _, handle| handle.raw_syms().first().map(|s| xkb::keysym_get_name(*s)))
             .0;
@@ -776,6 +798,7 @@ impl RubixState {
             key: key_name(remapped_code).map(str::to_owned),
             sym,
             button: false,
+            modifiers,
         });
         true
     }
@@ -791,7 +814,7 @@ impl RubixState {
         }
         self.input_ipc.held.insert((device, code));
         let name = key_name(code).map(str::to_owned);
-        self.capture_done(CaptureOutcome { status: CaptureStatus::Captured, device, physical: name.clone(), key: name, sym: None, button: true });
+        self.capture_done(CaptureOutcome { status: CaptureStatus::Captured, device, physical: name.clone(), key: name, sym: None, button: true, modifiers: Vec::new() });
         true
     }
 

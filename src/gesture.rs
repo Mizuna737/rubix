@@ -138,6 +138,11 @@ impl GestureEngine {
             .fold(0, |mask, bit| mask | 1u64 << bit)
     }
 
+    /// `active_mask` plus keys still down with a modifier role that no other input has promoted yet.
+    pub fn held_mask(&self) -> u64 {
+        self.held.iter().filter_map(|h| h.cfg.modifier).fold(0, |mask, bit| mask | 1u64 << bit)
+    }
+
     /// Real modifiers to press now for held virtual modifiers with an `also`,
     /// other than `except`'s own. The caller presses them before the input that
     /// triggered this, and later gets them back from `take_also_releases`.

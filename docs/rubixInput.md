@@ -174,6 +174,7 @@ Reply (the learn overlay's list, as data):
 - `value` is the TOML value as JSON: an action name `"ToggleMap"`, `{"Spawn":"kitty"}`, `{"DeviceControl":{...}}`, an array for a chain `["A",{"Spawn":"x"}]`, or `{"action":...,"description":"..."}`. For Remap rows it is the target key name string; Role rows a name or `{"name","also"}`; Typing rows a table (`hold`, `long`, timings).
 - `analog` is present only for analog keys: the values in force and whether the key overrides the `[analog]` default.
 - `scopes[].file` is where the table is written now, null if no file has that table yet.
+- `modifiers` lists every declared virtual modifier name (lowercase, sorted), for building chord triggers (`Super+Control+Alt+Shift`, then virtual names, then the key; the parser accepts any order, aliases and case).
 - Rows reflect the layers on at the moment of the call. Re-request after a `layers_changed` event or a write.
 
 ### list_actions
@@ -229,7 +230,7 @@ For Remap, Role and Typing rows: `{"type":"set_entry","device":1,"group":"Remap"
 {"type":"capture_armed","timeout_ms":15000}
 ```
 
-`timeout_ms` is optional (default 15000, clamped to 1000..=60000; the deadline
+`chord` (optional, default false) makes the capture skip modifier keys (the real Control/Shift/Alt/Super keys and keys with a `[modifiers]` role): they pass through to the compositor as usual so they can be held, and the next other key is captured; the result lists the modifiers held. `timeout_ms` is optional (default 15000, clamped to 1000..=60000; the deadline
 is checked about once a second at worst, so a timeout can arrive up to ~1 s
 late). `persistent` (optional, default false) keeps the capture armed after each
 press: every press yields a `captured` line and the capture stays armed, with no
@@ -246,12 +247,12 @@ does not run while the learn overlay is open. The outcome arrives later as one
 pushed line, whichever way it ends:
 
 ```json
-{"type":"capture_result","status":"captured","device":1,"physical":"1","key":"1","sym":"1","button":false}
+{"type":"capture_result","status":"captured","device":1,"physical":"1","key":"1","sym":"1","button":false,"modifiers":["Super","m5"]}
 {"type":"capture_result","status":"timeout","device":null,"physical":null,"key":null,"sym":null,"button":false}
 {"type":"capture_result","status":"cancelled","device":null,"physical":null,"key":null,"sym":null,"button":false}
 ```
 
-`device` is the logical device id (null when the registry has none), `physical`
+`modifiers` is the set held at the press: real ones (`Super`, `Control`, `Alt`, `Shift`) then virtual names (lowercase; empty for a button and for non-captured results). `device` is the logical device id (null when the registry has none), `physical`
 the key as pressed, `key` after remapping, `sym` the unmodified keysym name
 (keyboard keys only), `button` true for a pointer button (then `physical` ==
 `key`). Feed `device`+`physical`+`key`+`sym`+`button` straight into
@@ -308,10 +309,15 @@ program name, `rubixInput`, which matches `rubixInput.desktop`. No IPC changes w
 - `model.rs`: typed views of the replies. `trigger.rs`: depth-trigger parsing, marker drag
   mapping, peak tracking. `theme.rs`: `get_theme` JSON to GTK CSS.
 - `devicePane.rs`: device list, Listen toggle, schematic as positioned buttons (live key flash).
-- `bindingPane.rs`: grouped rows, edit / clear / "+ Group" for unbound slots.
+- `bindingPane.rs`: grouped rows, edit / clear / "+ Group" for unbound slots; the Chord group has "+ Chord".
+- `chordEditor.rs` / `chordMath.rs`: chord editing inside the chain editor: toggles for Super / Control / Alt / Shift and
+  every virtual modifier, "Record" (a `capture_next_key` with `chord: true`), a scope chooser for new chords, and a
+  conflict prompt (same scope replaced; hides / hidden by other scopes) before saving. Changing an existing chord's
+  modifiers clears the old trigger then sets the new one in the same table; a failed step sends the earlier steps' inverses.
+  Pure logic: canonical trigger text, identity, conflicts, clear plan.
 - `actionEditor.rs`: action-chain editor (search, per-kind forms, reorder) and a plain value editor
   for Remap / Role / Typing.
-- `analogPanel.rs`: depth bar, draggable slot markers (a drag is set-new then clear-old), add-slot,
+- `analogPanel.rs`: depth bar spanning the panel's full height (0..100 over the height minus a small pad, resizes with the window), draggable slot markers (a drag is set-new then clear-old), labels beside the bar (markers within 3 px share a tick and stack; labels never overlap, ellipsize, full text in a tooltip), add-slot,
   `hold_ms` / `hysteresis` spin buttons (debounced) with reset to default.
 - `layoutEditor.rs` / `layoutMath.rs`: layout edit mode on the schematic (drag to move, corner handle to
   resize, 0.25 snap, inspector with key-name validation against `get_device_profile.key_names`, one-shot

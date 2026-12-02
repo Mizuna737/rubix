@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::{
     app::App,
+    chordEditor::{ChordSpec, ChordUi},
     model::{action_label, ActionInfo, Scope},
 };
 
@@ -19,6 +20,8 @@ pub struct ChainSpec {
     /// Set when editing an existing row in place; otherwise the user picks a scope.
     pub fixed_target: Option<Value>,
     pub scopes: Vec<Scope>,
+    /// A plain chord: modifiers, recording and conflict check replace the fixed trigger.
+    pub chord: Option<ChordSpec>,
 }
 
 pub struct EntrySpec {
@@ -52,18 +55,23 @@ fn string_list(items: &[String]) -> gtk::StringList {
     gtk::StringList::new(&refs)
 }
 
-pub fn open_chain(app: &Rc<App>, spec: ChainSpec) {
+pub fn open_chain(app: &Rc<App>, mut spec: ChainSpec) {
     let (win, body) = dialog(app, &spec.title, 760, 600);
-    let heading = gtk::Label::new(Some(&format!("Trigger  {}", spec.trigger)));
-    heading.set_xalign(0.0);
-    body.append(&heading);
+    let chord_ui = spec.chord.take().map(|c| Rc::new(ChordUi::new(app, c, &spec.scopes)));
+    if let Some(ui) = &chord_ui {
+        body.append(&ui.root);
+    } else {
+        let heading = gtk::Label::new(Some(&format!("Trigger  {}", spec.trigger)));
+        heading.set_xalign(0.0);
+        body.append(&heading);
+    }
 
     let scope_dd = gtk::DropDown::new(Some(string_list(
         &std::iter::once("Default (device table)".to_owned())
             .chain(spec.scopes.iter().map(|s| s.label.clone()))
             .collect::<Vec<_>>(),
     )), gtk::Expression::NONE);
-    if spec.fixed_target.is_none() {
+    if spec.fixed_target.is_none() && chord_ui.is_none() {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row.append(&gtk::Label::new(Some("Write to")));
         row.append(&scope_dd);
@@ -153,10 +161,24 @@ pub fn open_chain(app: &Rc<App>, spec: ChainSpec) {
         let win = win.clone();
         cancel.connect_clicked(move |_| win.close());
     }
+    if let Some(ui) = &chord_ui {
+        let (ui, app) = (ui.clone(), Rc::downgrade(app));
+        win.connect_close_request(move |_| {
+            if let Some(app) = app.upgrade() {
+                ui.cancel(&app);
+            }
+            gtk::glib::Propagation::Proceed
+        });
+    }
     {
         let (win, app) = (win.clone(), app.clone());
         let ChainSpec { trigger, device, fixed_target, scopes, .. } = spec;
-        save.connect_clicked(move |_| {
+        save.connect_clicked(move |save| {
+            if let Some(ui) = &chord_ui {
+                let win = win.clone();
+                ui.commit(&app, save, chain.borrow().clone(), move || win.close());
+                return;
+            }
             let target = match &fixed_target {
                 Some(t) => Some(t.clone()),
                 None => match scope_dd.selected() {

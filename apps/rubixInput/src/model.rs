@@ -147,6 +147,9 @@ pub struct KeyBindings {
     pub rows: Vec<Row>,
     pub scopes: Vec<Scope>,
     pub analog: Option<AnalogInfo>,
+    pub button: bool,
+    /// Declared virtual modifier names (lowercase).
+    pub modifiers: Vec<String>,
 }
 
 impl KeyBindings {
@@ -190,6 +193,8 @@ impl KeyBindings {
             rows,
             scopes,
             analog,
+            button: v["button"].as_bool().unwrap_or(false),
+            modifiers: v["modifiers"].as_array().map_or_else(Vec::new, |a| a.iter().map(text).collect()),
         }
     }
 }

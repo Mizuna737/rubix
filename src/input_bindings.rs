@@ -217,6 +217,11 @@ impl VirtualMods {
         self.by_key.get(&code).copied()
     }
 
+    /// Every declared (lowercased) modifier name, sorted.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
     /// The declared (lowercased) name of the modifier on bit `bit`.
     pub fn name(&self, bit: u8) -> Option<&str> {
         self.names.get(bit as usize).map(String::as_str)
