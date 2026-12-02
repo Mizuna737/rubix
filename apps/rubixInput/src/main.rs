@@ -4,6 +4,7 @@ mod actionEditor;
 mod analogPanel;
 mod app;
 mod bindingPane;
+mod clipboard;
 mod confirm;
 mod devicePane;
 mod ipc;

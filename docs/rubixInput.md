@@ -313,3 +313,12 @@ program name, `rubixInput`, which matches `rubixInput.desktop`. No IPC changes w
   for Remap / Role / Typing.
 - `analogPanel.rs`: depth bar, draggable slot markers (a drag is set-new then clear-old), add-slot,
   `hold_ms` / `hysteresis` spin buttons (debounced) with reset to default.
+- `layoutEditor.rs` / `layoutMath.rs`: layout edit mode on the schematic (drag to move, corner handle to
+  resize, 0.25 snap, inspector with key-name validation against `get_device_profile.key_names`, one-shot
+  capture to fill or add a key) and its pure geometry/draft logic. Save sends `set_device_profile` without
+  axes; "Reset to built-in" sends `delete_device_profile`. While editing, the device list, Listen and the
+  binding/analog panes are locked; Cancel with changes asks Save / Discard / Keep editing.
+- `clipboard.rs`: app-level binding clipboard (`Clip` = group + JSON value) and the compatibility rule
+  (chains between any chain groups; Remap/Role/Typing only within the same group). Rows have Copy / Paste
+  buttons, Ctrl+C / Ctrl+V, and drag-and-drop; pasting onto a bound row confirms first (`confirm.rs`).
+  The UI shows `Role` as "Modifier"; IPC and config keep `Role`.

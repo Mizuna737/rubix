@@ -2,14 +2,40 @@
 use std::{cell::RefCell, collections::HashSet, rc::{Rc, Weak}};
 
 use gtk4 as gtk;
-use gtk::prelude::*;
-use serde_json::Value;
+use gtk::{gdk, glib, prelude::*};
+use serde_json::{json, Value};
 
 use crate::{
     actionEditor::{self, ChainSpec, EntrySpec},
     app::App,
+    clipboard::{compatible, is_entry_group, Clip},
+    confirm::confirm,
     model::{value_to_actions, KeyBindings, Row},
 };
+
+/// Every Paste button of the current rows with its row's group, so the clipboard can show or hide them.
+type Pastes = Rc<RefCell<Vec<(gtk::Button, String)>>>;
+
+/// Role is called Modifier in the UI; IPC and config keep `Role`.
+fn group_title(group: &str) -> &str {
+    if group == "Role" { "Modifier" } else { group }
+}
+
+fn group_hint(group: &str) -> Option<&'static str> {
+    Some(match group {
+        "Remap" => "Make this key send a different key",
+        "Role" => "Hold this key to act as a modifier for other keys",
+        "Typing" => "Types normally; a hold or long press does something else",
+        "Tap" => "Short press",
+        "LongTap" => "Held past the long-tap time",
+        "DoubleTap" => "Two quick taps",
+        "Hold" => "Held at depth",
+        "Analog" => "Fires at a depth on analog keys",
+        "Chord" => "Fires with these modifiers held",
+        "Pointer" => "Mouse buttons and scroll",
+        _ => return None,
+    })
+}
 
 pub struct BindingPane {
     pub root: gtk::Box,
@@ -17,10 +43,7 @@ pub struct BindingPane {
     list: gtk::ListBox,
     // Groups whose unreachable rows the user chose to show; survives the refresh after a write.
     show_unreachable: Rc<RefCell<HashSet<String>>>,
-}
-
-fn is_entry_group(group: &str) -> bool {
-    matches!(group, "Remap" | "Role" | "Typing")
+    pastes: Pastes,
 }
 
 impl BindingPane {
@@ -38,10 +61,18 @@ impl BindingPane {
         let scroll = gtk::ScrolledWindow::builder().child(&list).vexpand(true).build();
         scroll.add_css_class("card");
         root.append(&scroll);
-        BindingPane { root, title, list, show_unreachable: Rc::new(RefCell::new(HashSet::new())) }
+        BindingPane { root, title, list, show_unreachable: Rc::new(RefCell::new(HashSet::new())), pastes: Rc::new(RefCell::new(Vec::new())) }
+    }
+
+    /// Show a Paste button only where the clipboard's contents could go.
+    pub fn refresh_paste(&self, clip: Option<&Clip>) {
+        for (button, group) in self.pastes.borrow().iter() {
+            button.set_visible(clip.is_some_and(|c| compatible(&c.group, group)));
+        }
     }
 
     fn empty(&self) {
+        self.pastes.borrow_mut().clear();
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
@@ -75,19 +106,27 @@ impl BindingPane {
             header.set_selectable(false);
             header.set_activatable(false);
             header.add_css_class("groupHeader");
-            let label = gtk::Label::new(Some(group));
+            let label = gtk::Label::new(Some(group_title(group)));
             label.set_xalign(0.0);
-            header.set_child(Some(&label));
+            let head = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            head.append(&label);
+            if let Some(hint) = group_hint(group) {
+                let hint = gtk::Label::new(Some(hint));
+                hint.set_xalign(0.0);
+                hint.add_css_class("muted");
+                head.append(&hint);
+            }
+            header.set_child(Some(&head));
             self.list.append(&header);
             let hidden: Vec<&Row> = rows.iter().copied().filter(|r| !r.reachable).collect();
             for row in rows.iter().filter(|r| r.reachable) {
-                self.list.append(&build_row(app, kb, row));
+                self.list.append(&build_row(app, kb, row, &self.pastes));
             }
             if hidden.is_empty() {
                 continue;
             }
             let shown = self.show_unreachable.borrow().contains(group);
-            let rows_widgets: Vec<gtk::ListBoxRow> = hidden.iter().map(|r| build_unreachable(app, kb, r, shown)).collect();
+            let rows_widgets: Vec<gtk::ListBoxRow> = hidden.iter().map(|r| build_unreachable(app, kb, r, shown, &self.pastes)).collect();
             let toggle_row = gtk::ListBoxRow::new();
             toggle_row.set_selectable(false);
             toggle_row.set_activatable(false);
@@ -121,8 +160,8 @@ fn toggle_text(count: usize, shown: bool) -> String {
 }
 
 /// A row that cannot fire from this key: dimmed, with the reason under it.
-fn build_unreachable(app: &Weak<App>, kb: &KeyBindings, row: &Row, visible: bool) -> gtk::ListBoxRow {
-    let out = build_row(app, kb, row);
+fn build_unreachable(app: &Weak<App>, kb: &KeyBindings, row: &Row, visible: bool, pastes: &Pastes) -> gtk::ListBoxRow {
+    let out = build_row(app, kb, row, pastes);
     out.add_css_class("unreachable");
     if let Some(line) = out.child() {
         out.set_child(gtk::Widget::NONE);
@@ -138,7 +177,7 @@ fn build_unreachable(app: &Weak<App>, kb: &KeyBindings, row: &Row, visible: bool
     out
 }
 
-fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row) -> gtk::ListBoxRow {
+fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row, pastes: &Pastes) -> gtk::ListBoxRow {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let out = gtk::ListBoxRow::new();
     out.set_selectable(false);
@@ -150,25 +189,25 @@ fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row) -> gtk::ListBoxRow {
     let device = kb.device;
 
     let Some(source) = row.source.clone() else {
-        let add = gtk::Button::with_label(&format!("+ {}", row.group));
+        let add = gtk::Button::with_label(&format!("+ {}", group_title(&row.group)));
         add.set_sensitive(row.editable);
         add.set_tooltip_text(Some(&row.trigger));
-        let (a, row, scopes) = (app.clone(), row.clone(), kb.scopes.clone());
+        let (a, slot, scopes) = (app.clone(), row.clone(), kb.scopes.clone());
         add.connect_clicked(move |_| {
             let Some(app) = a.upgrade() else { return };
-            if is_entry_group(&row.group) {
+            if is_entry_group(&slot.group) {
                 actionEditor::open_entry(&app, EntrySpec {
-                    title: format!("Add {}", row.group),
-                    trigger: row.trigger.clone(),
+                    title: format!("Add {}", group_title(&slot.group)),
+                    trigger: slot.trigger.clone(),
                     device,
-                    group: row.group.clone(),
+                    group: slot.group.clone(),
                     initial: Value::Null,
                     target: None,
                 });
             } else {
                 actionEditor::open_chain(&app, ChainSpec {
-                    title: format!("Add {}", row.trigger),
-                    trigger: row.trigger.clone(),
+                    title: format!("Add {}", slot.trigger),
+                    trigger: slot.trigger.clone(),
                     device,
                     initial: Vec::new(),
                     fixed_target: None,
@@ -177,6 +216,10 @@ fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row) -> gtk::ListBoxRow {
             }
         });
         line.append(&add);
+        if row.editable {
+            line.append(&paste_button(app, pastes, row, device));
+            wire_row(&out, app, row, device, None);
+        }
         return out;
     };
 
@@ -199,6 +242,14 @@ fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row) -> gtk::ListBoxRow {
         return out;
     }
 
+    let copy = gtk::Button::from_icon_name("edit-copy-symbolic");
+    copy.set_tooltip_text(Some("Copy this binding"));
+    let (a, row2) = (app.clone(), row.clone());
+    copy.connect_clicked(move |_| copy_row(&a, &row2));
+    line.append(&copy);
+    line.append(&paste_button(app, pastes, row, device));
+    wire_row(&out, app, row, device, Some(&source));
+
     let edit = gtk::Button::from_icon_name("document-edit-symbolic");
     edit.set_tooltip_text(Some("Edit"));
     let (a, row2, src) = (app.clone(), row.clone(), source.clone());
@@ -206,7 +257,7 @@ fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row) -> gtk::ListBoxRow {
         let Some(app) = a.upgrade() else { return };
         if is_entry_group(&row2.group) {
             actionEditor::open_entry(&app, EntrySpec {
-                title: format!("Edit {}", row2.group),
+                title: format!("Edit {}", group_title(&row2.group)),
                 trigger: src.key.clone(),
                 device,
                 group: row2.group.clone(),
@@ -236,4 +287,101 @@ fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row) -> gtk::ListBoxRow {
     });
     line.append(&clear);
     out
+}
+
+fn copy_row(app: &Weak<App>, row: &Row) {
+    if let Some(app) = app.upgrade() {
+        app.set_clip(Clip { group: row.group.clone(), value: row.value.clone() });
+    }
+}
+
+fn paste_button(app: &Weak<App>, pastes: &Pastes, row: &Row, device: Option<u32>) -> gtk::Button {
+    let paste = gtk::Button::from_icon_name("edit-paste-symbolic");
+    paste.set_tooltip_text(Some("Paste the copied binding here"));
+    let compat = app.upgrade().is_some_and(|a| a.clip.borrow().as_ref().is_some_and(|c| compatible(&c.group, &row.group)));
+    paste.set_visible(compat);
+    pastes.borrow_mut().push((paste.clone(), row.group.clone()));
+    let (a, row) = (app.clone(), row.clone());
+    paste.connect_clicked(move |b| {
+        let clip = a.upgrade().and_then(|app| app.clip.borrow().clone());
+        if let Some(clip) = clip {
+            paste_into(&a, b, &row, device, &clip);
+        }
+    });
+    paste
+}
+
+/// Write `clip` to the row's trigger: in place when the row is bound (after asking), else to the
+/// default table like a new binding.
+fn paste_into(app: &Weak<App>, anchor: &impl IsA<gtk::Widget>, row: &Row, device: Option<u32>, clip: &Clip) {
+    if !compatible(&clip.group, &row.group) || !row.editable {
+        return;
+    }
+    let (a, row2, clip) = (app.clone(), row.clone(), clip.clone());
+    let write = move || {
+        let Some(app) = a.upgrade() else { return };
+        let (trigger, target) = match &row2.source {
+            Some(src) => (src.key.clone(), Some(src.target())),
+            None => (row2.trigger.clone(), None),
+        };
+        if is_entry_group(&row2.group) {
+            app.set_entry(device, &row2.group, &trigger, clip.value.clone(), target);
+        } else {
+            app.set_binding(device, &trigger, value_to_actions(&clip.value), target);
+        }
+    };
+    if row.source.is_some() {
+        confirm(anchor, "Replace the existing binding?", "Replace", write);
+    } else {
+        write();
+    }
+}
+
+/// Ctrl+C / Ctrl+V on the focused row, drag from bound rows, drop onto any editable row.
+fn wire_row(out: &gtk::ListBoxRow, app: &Weak<App>, row: &Row, device: Option<u32>, source: Option<&crate::model::Source>) {
+    out.set_focusable(true);
+    let keys = gtk::EventControllerKey::new();
+    let (a, r, bound) = (app.clone(), row.clone(), source.is_some());
+    let widget = out.clone();
+    keys.connect_key_pressed(move |_, key, _, state| {
+        if !state.contains(gdk::ModifierType::CONTROL_MASK) {
+            return glib::Propagation::Proceed;
+        }
+        if key == gdk::Key::c && bound {
+            copy_row(&a, &r);
+            return glib::Propagation::Stop;
+        }
+        if key == gdk::Key::v {
+            let clip = a.upgrade().and_then(|app| app.clip.borrow().clone());
+            if let Some(clip) = clip {
+                paste_into(&a, &widget, &r, device, &clip);
+                return glib::Propagation::Stop;
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    out.add_controller(keys);
+
+    let from = source.map(|s| json!([s.table, s.key]));
+    if from.is_some() {
+        let drag = gtk::DragSource::new();
+        drag.set_actions(gdk::DragAction::COPY);
+        let payload = json!({"group": row.group, "value": row.value, "from": from}).to_string();
+        drag.connect_prepare(move |_, _, _| Some(gdk::ContentProvider::for_value(&payload.to_value())));
+        out.add_controller(drag);
+    }
+    let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::COPY);
+    let (a, r, widget) = (app.clone(), row.clone(), out.clone());
+    drop.connect_drop(move |_, value, _, _| {
+        let Some(payload) = value.get::<String>().ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return false };
+        let (Some(group), true) = (payload["group"].as_str(), payload.get("value").is_some()) else { return false };
+        let same = r.source.as_ref().is_some_and(|s| payload["from"] == json!([s.table, s.key]));
+        if same {
+            return false;
+        }
+        let clip = Clip { group: group.to_owned(), value: payload["value"].clone() };
+        paste_into(&a, &widget, &r, device, &clip);
+        true
+    });
+    out.add_controller(drop);
 }

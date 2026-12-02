@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::{
     analogPanel::AnalogPanel,
     bindingPane::BindingPane,
+    clipboard::Clip,
     devicePane::DevicePane,
     ipc::{self, Conn, Msg, Sock},
     layoutEditor::LayoutCapture,
@@ -70,6 +71,8 @@ pub struct App {
     pub devices: DevicePane,
     pub bindings: BindingPane,
     pub analog: AnalogPanel,
+    /// Survives key and device changes; only the app's own rows and drags use it.
+    pub clip: RefCell<Option<Clip>>,
     banner: Banner,
     stack: gtk::Stack,
     provider: gtk::CssProvider,
@@ -120,6 +123,7 @@ impl App {
                 devices: DevicePane::new(weak.clone()),
                 bindings: BindingPane::new(),
                 analog: AnalogPanel::new(weak.clone()),
+                clip: RefCell::new(None),
                 banner: Banner {
                     revealer: revealer.clone(),
                     label: banner_label.clone(),
@@ -357,6 +361,14 @@ impl App {
             Tag::ProfileWrite(id) => self.on_profile_write(id, line),
             Tag::Capture | Tag::Plain => {}
         }
+    }
+
+    pub fn set_clip(&self, clip: Clip) {
+        // The system clipboard gets a text form for pasting elsewhere; paste inside the app uses `clip`.
+        self.window.clipboard().set_text(&clip.value.to_string());
+        self.bindings.refresh_paste(Some(&clip));
+        *self.clip.borrow_mut() = Some(clip);
+        self.show_message(true, "Copied");
     }
 
     pub fn begin_layout_edit(&self) {
