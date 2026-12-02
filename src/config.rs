@@ -2494,6 +2494,24 @@ fn parse_transform(transform: &str) -> Option<Transform> {
     }
 }
 
+/// The keysym the standard evdev xkb keymap gives F13..F24 where it is not the
+/// F-key itself (symbols/inet): the F-key names then never match a key press.
+fn standard_keymap_f_key(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "F13" => "XF86Tools",
+        "F14" => "XF86Launch5",
+        "F15" => "XF86Launch6",
+        "F16" => "XF86Launch7",
+        "F17" => "XF86Launch8",
+        "F18" => "XF86Launch9",
+        "F20" => "XF86AudioMicMute",
+        "F21" => "XF86TouchpadToggle",
+        "F22" => "XF86TouchpadOn",
+        "F23" => "XF86TouchpadOff",
+        _ => return None,
+    })
+}
+
 /// Parse a chord like `"Alt+Return"` into a resolved [`Keybind`]. Modifier tokens
 /// are case-insensitive; the final token is an xkb keysym name. An unknown key
 /// name drops the bind (with a warning) rather than aborting startup.
@@ -2517,6 +2535,11 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bin
                 if sym == 0 {
                     note_config_problem(format!("unknown key '{token}' in chord '{chord}'; ignoring bind"));
                     return None;
+                }
+                if let Some(real) = standard_keymap_f_key(token) {
+                    note_config_problem(format!(
+                        "'{token}' in chord '{chord}' never fires with the standard keymap; it produces {real} - bind \"{real}\""
+                    ));
                 }
                 keysym = Some(sym);
             }
