@@ -179,6 +179,9 @@ pub struct PrefetchedWallpaper {
     /// the pixels are already in hand on this worker thread and extraction
     /// only costs a clustering pass over them, not a second decode.
     palette: Option<crate::palette::Palette>,
+    /// A startup decode (see `resolve_in_background`) rather than a slideshow
+    /// prefetch: it goes straight into `loaded` instead of waiting for a swap.
+    initial: bool,
 }
 
 /// File extensions scanned when a directory is given. Matches what
@@ -234,6 +237,10 @@ pub struct WallpaperManager {
     /// The path a worker thread is currently decoding, so the same image is not
     /// queued twice.
     inflight: Option<PathBuf>,
+    /// Startup decodes still on a worker thread; see `resolve_in_background`.
+    initial_inflight: Vec<PathBuf>,
+    /// Set only for the duration of `resolve_in_background`.
+    decode_in_background: bool,
     /// What luminance in the *source image* counts as white when tone-mapping
     /// onto an SDR output -- measured before `scale` is applied, so the two are
     /// independent. See `config::WallpaperConfig::sdr_reference_nits`.
@@ -293,6 +300,8 @@ impl Default for WallpaperManager {
             slideshow: None,
             prefetch: None,
             inflight: None,
+            initial_inflight: Vec::new(),
+            decode_in_background: false,
             decode_tx: None,
             palettes: HashMap::new(),
             theme_params: None,
@@ -406,6 +415,13 @@ impl WallpaperManager {
             if self.loaded.contains_key(path) {
                 continue;
             }
+            if self.decode_in_background && self.decode_tx.is_some() {
+                if !self.initial_inflight.contains(path) {
+                    self.initial_inflight.push(path.clone());
+                    self.spawn_decode(path.clone(), true);
+                }
+                continue;
+            }
             match load(path, self.scale, self.backdrop_blur_radius, palette_sdr_white_nits) {
                 Ok((wallpaper, palette)) => {
                     tracing::info!(
@@ -501,11 +517,38 @@ impl WallpaperManager {
         {
             return;
         }
+        if self.decode_tx.is_none() {
+            return;
+        }
+        self.inflight = Some(next.clone());
+        self.spawn_decode(next, false);
+    }
+
+    /// Like `resolve`, but images not already decoded are decoded on worker
+    /// threads and arrive through `receive_prefetch`. Used once at startup so
+    /// the decode overlaps backend bring-up; outputs show the background
+    /// colour until it lands. Needs the decode channel set first, else it
+    /// decodes inline like `resolve`.
+    pub(crate) fn resolve_in_background(
+        &mut self,
+        wallpaper: &crate::config::WallpaperConfig,
+        outputs: &[crate::config::OutputConfig],
+        decoration: &crate::config::DecorationConfig,
+    ) -> Vec<String> {
+        self.decode_in_background = true;
+        let problems = self.resolve(wallpaper, outputs, decoration);
+        self.decode_in_background = false;
+        problems
+    }
+
+    /// Decode `path` on a detached worker thread and send it back through the
+    /// decode channel. `initial` marks a startup decode, which the compositor
+    /// is waiting on and so runs at normal priority.
+    fn spawn_decode(&self, next: PathBuf, initial: bool) {
         let Some(tx) = self.decode_tx.clone() else { return };
         let scale = self.scale;
         let blur_radius = self.backdrop_blur_radius;
         let palette_sdr_white_nits = self.theme_params.as_ref().map(|p| p.sdr_white_nits);
-        self.inflight = Some(next.clone());
         // A detached thread per image rather than a pool: one decode every
         // `interval` seconds, and the thread exits as soon as it has sent.
         std::thread::spawn(move || {
@@ -513,7 +556,9 @@ impl WallpaperManager {
             // compositor's own threads for a core. Linux applies `who == 0`
             // to the calling thread only, and threads spawned from here
             // (the blur) inherit it.
-            unsafe { libc::setpriority(libc::PRIO_PROCESS as _, 0, 19) };
+            if !initial {
+                unsafe { libc::setpriority(libc::PRIO_PROCESS as _, 0, 19) };
+            }
             let decoded = decode_file(&next, scale, blur_radius);
             // Extracted here, alongside the decode this thread already paid
             // for, rather than back on the compositor thread -- the pixels
@@ -535,15 +580,19 @@ impl WallpaperManager {
             let result = decoded.map(Wallpaper::new);
             // A send failure means the compositor is gone; there is nothing
             // useful to do about it and nothing to clean up.
-            let _ = tx.send(PrefetchedWallpaper { path: next, scale, blur_radius, result, palette });
+            let _ = tx.send(PrefetchedWallpaper { path: next, scale, blur_radius, result, palette, initial });
             // The decode and blur scratch (hundreds of MB at 4K) is freed by
             // now, but glibc keeps it in this thread's arena; hand it back.
             unsafe { libc::malloc_trim(0) };
         });
     }
 
-    /// Take delivery of a prefetched image from the worker thread.
-    pub(crate) fn receive_prefetch(&mut self, message: PrefetchedWallpaper) {
+    /// Take delivery of a prefetched image from the worker thread. Returns a
+    /// problem worth surfacing when a startup decode failed.
+    pub(crate) fn receive_prefetch(&mut self, message: PrefetchedWallpaper) -> Option<String> {
+        if message.initial {
+            return self.receive_initial(message);
+        }
         if self.inflight.as_ref() == Some(&message.path) {
             self.inflight = None;
         }
@@ -554,7 +603,7 @@ impl WallpaperManager {
             || message.blur_radius != self.backdrop_blur_radius
         {
             self.prime_prefetch();
-            return;
+            return None;
         }
         match message.result {
             Ok(wallpaper) => {
@@ -570,6 +619,41 @@ impl WallpaperManager {
                 tracing::warn!("wallpaper {}: {e}", message.path.display());
                 self.skip_unreadable(&message.path);
             }
+        }
+        None
+    }
+
+    fn receive_initial(&mut self, message: PrefetchedWallpaper) -> Option<String> {
+        self.initial_inflight.retain(|p| p != &message.path);
+        // A config reload since the request either decoded this path inline
+        // already or no longer wants it at these settings.
+        let wanted = self.default_path.as_ref() == Some(&message.path)
+            || self.assignments.values().any(|p| p == &message.path);
+        if !wanted
+            || self.loaded.contains_key(&message.path)
+            || (message.scale - self.scale).abs() > 1e-4
+            || message.blur_radius != self.backdrop_blur_radius
+        {
+            return None;
+        }
+        match message.result {
+            Ok(wallpaper) => {
+                tracing::info!(
+                    "wallpaper {}: {}x{} {:?} at {:.3}s",
+                    message.path.display(),
+                    wallpaper.size.w,
+                    wallpaper.size.h,
+                    wallpaper.decode,
+                    crate::since_start(),
+                );
+                self.loaded.insert(message.path.clone(), wallpaper);
+                if let Some(palette) = message.palette {
+                    self.palettes.insert(message.path, palette);
+                }
+                self.recompute_theme();
+                None
+            }
+            Err(e) => Some(format!("wallpaper {}: {e}", message.path.display())),
         }
     }
 

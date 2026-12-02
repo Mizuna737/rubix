@@ -911,14 +911,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `[theme] enable = true` gets its palette extracted on the very first
     // decode, instead of only from the next wallpaper change.
     data.wallpaper.set_theme_params(data.theme_params());
-    // Decoded here, before the backend starts, so the first frame drawn already
-    // has a wallpaper rather than flashing black. Failures join the config
-    // problems above and ride the same deferred report.
-    data.wallpaper.set_cap_blur(data.config.bar.wants_blur());
-    startup_problems.extend(
-        data.wallpaper
-            .resolve(&data.config.wallpaper, &data.config.outputs, &data.config.decoration),
-    );
     // Slideshow plumbing: a channel for images decoded on worker threads, and
     // the timer that asks for the next swap. Both are inert when the wallpaper
     // is a single file.
@@ -929,7 +921,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .handle()
             .insert_source(rx, |event, _, data: &mut RubixState| {
                 if let channel::Event::Msg(message) = event {
-                    data.wallpaper.receive_prefetch(message);
+                    if let Some(problem) = data.wallpaper.receive_prefetch(message) {
+                        data.report_config_diagnostics(vec![problem]);
+                    }
                     data.nudge_paced_all();
                 }
             })
@@ -942,6 +936,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::warn!("wallpaper decode channel failed; slideshow will decode inline");
         }
     }
+    // Decoded on a worker so it overlaps backend bring-up instead of delaying
+    // it; outputs show the background colour until it lands. Path problems
+    // join the config problems above and ride the same deferred report.
+    data.wallpaper.set_cap_blur(data.config.bar.wants_blur());
+    startup_problems.extend(data.wallpaper.resolve_in_background(
+        &data.config.wallpaper,
+        &data.config.outputs,
+        &data.config.decoration,
+    ));
     {
         use smithay::reexports::calloop::channel;
         let (tx, rx) = channel::channel::<()>();
