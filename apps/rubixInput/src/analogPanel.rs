@@ -15,12 +15,39 @@ use crate::{
     app::App,
     model::{value_to_actions, KeyBindings, Source},
     theme::{rgb, Palette},
-    trigger::{build_depth_trigger, depth_from_y, parse_depth_trigger, y_from_depth, PeakTracker, DEPTH_KINDS},
+    trigger::{build_depth_trigger, depth_from_y, group_ticks, parse_depth_trigger, place_blocks, y_from_depth, PeakTracker, DEPTH_KINDS},
 };
 
-const BAR_X: f64 = 10.0;
+const BAR_X: f64 = 16.0;
 const BAR_W: f64 = 36.0;
 const GRAB_PX: f64 = 9.0;
+/// Room above and below the bar so a tick at depth 1 or 99 and its label stay inside the area.
+const PAD: f64 = 10.0;
+const LINE_H: f64 = 14.0;
+const LABEL_X: f64 = BAR_X + BAR_W + 12.0;
+const TICK_TOL: f64 = 3.0;
+
+fn bar_y(depth: u8, height: f64) -> f64 {
+    PAD + y_from_depth(depth, (height - 2.0 * PAD).max(1.0))
+}
+
+fn bar_depth(y: f64, height: f64) -> u8 {
+    depth_from_y(y - PAD, (height - 2.0 * PAD).max(1.0))
+}
+
+/// `text` cut to fit `max_w` px with a trailing ellipsis.
+fn fit_text(cr: &cairo::Context, text: &str, max_w: f64) -> String {
+    let width = |t: &str| cr.text_extents(t).map_or(0.0, |e| e.x_advance());
+    if width(text) <= max_w {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    (0..chars.len())
+        .rev()
+        .map(|n| chars[..n].iter().collect::<String>() + "\u{2026}")
+        .find(|t| width(t) <= max_w)
+        .unwrap_or_else(|| "\u{2026}".to_owned())
+}
 
 struct MarkerUi {
     chord: String,
@@ -36,6 +63,9 @@ struct PanelState {
     markers: Vec<MarkerUi>,
     drag: Option<(usize, f64)>,
     height: f64,
+    /// Label blocks as last drawn: (top, bottom, full text), for tooltips.
+    blocks: Vec<(f64, f64, String)>,
+    width: i32,
     device: Option<u32>,
     palette: Palette,
 }
@@ -76,32 +106,52 @@ fn draw(state: &mut PanelState, cr: &cairo::Context, h: i32) {
     let (ar, ag, ab) = rgb(&p.accent);
     let (fr, fg, fb) = rgb(&p.foreground);
     cr.set_source_rgb(sr, sg, sb);
-    cr.rectangle(BAR_X, 0.0, BAR_W, height);
+    cr.rectangle(BAR_X, PAD, BAR_W, height - 2.0 * PAD);
     let _ = cr.fill();
     cr.set_source_rgba(ar, ag, ab, 0.85);
-    cr.rectangle(BAR_X, 0.0, BAR_W, y_from_depth(state.tracker.depth, height));
+    cr.rectangle(BAR_X, PAD, BAR_W, bar_y(state.tracker.depth, height) - PAD);
     let _ = cr.fill();
-    if state.tracker.peak > 0 {
-        let y = y_from_depth(state.tracker.peak, height);
-        cr.set_source_rgb(fr, fg, fb);
-        cr.set_line_width(2.0);
-        cr.move_to(BAR_X - 4.0, y);
-        cr.line_to(BAR_X + BAR_W + 4.0, y);
-        let _ = cr.stroke();
-    }
     cr.set_font_size(11.0);
+    let ys: Vec<f64> = state.markers.iter().map(|m| bar_y(m.live_depth, height)).collect();
     for (i, m) in state.markers.iter().enumerate() {
         let (r, g, b) = marker_color(&m.kind);
-        let y = y_from_depth(m.live_depth, height);
         let dragging = state.drag.is_some_and(|(d, _)| d == i);
         cr.set_source_rgb(r, g, b);
         cr.set_line_width(if dragging { 4.0 } else { 3.0 });
-        cr.move_to(BAR_X - 6.0, y);
-        cr.line_to(BAR_X + BAR_W + 6.0, y);
+        cr.move_to(BAR_X - 6.0, ys[i]);
+        cr.line_to(BAR_X + BAR_W + 6.0, ys[i]);
         let _ = cr.stroke();
-        let mods = m.chord.rsplit_once('+').map_or(String::new(), |(m, _)| format!("{m}+"));
-        cr.move_to(BAR_X + BAR_W + 12.0, (y + 4.0).clamp(10.0, height - 2.0));
-        let _ = cr.show_text(&format!("{mods}{}@{}", m.kind, m.live_depth));
+    }
+    if state.tracker.peak > 0 {
+        let y = bar_y(state.tracker.peak, height);
+        cr.set_source_rgb(fr, fg, fb);
+        cr.set_line_width(2.0);
+        cr.move_to(BAR_X, y);
+        cr.line_to(BAR_X + BAR_W, y);
+        let _ = cr.stroke();
+        cr.move_to(0.0, y - 4.0);
+        cr.line_to(7.0, y);
+        cr.line_to(0.0, y + 4.0);
+        let _ = cr.fill();
+    }
+    let groups = group_ticks(&ys, TICK_TOL);
+    let ticks: Vec<(f64, usize)> = groups.iter().map(|g| (g.y, g.members.len())).collect();
+    let tops = place_blocks(&ticks, LINE_H, 2.0, height);
+    let max_w = (f64::from(state.width) - LABEL_X - 4.0).max(20.0);
+    state.blocks.clear();
+    for (g, top) in groups.iter().zip(tops) {
+        let mut full = Vec::new();
+        for (row, &i) in g.members.iter().enumerate() {
+            let m = &state.markers[i];
+            let mods = m.chord.rsplit_once('+').map_or(String::new(), |(m, _)| format!("{m}+"));
+            let text = format!("{mods}{}@{}", m.kind, m.live_depth);
+            let (r, g, b) = marker_color(&m.kind);
+            cr.set_source_rgb(r, g, b);
+            cr.move_to(LABEL_X, top + (row as f64 + 1.0) * LINE_H - 3.0);
+            let _ = cr.show_text(&fit_text(cr, &text, max_w));
+            full.push(text);
+        }
+        state.blocks.push((top, top + g.members.len() as f64 * LINE_H, full.join("\n")));
     }
 }
 
@@ -112,6 +162,7 @@ impl AnalogPanel {
         root.set_margin_end(8);
         root.set_margin_bottom(8);
         root.add_css_class("card");
+        root.set_vexpand(true);
         root.set_visible(false);
 
         let state = Rc::new(RefCell::new(PanelState {
@@ -119,18 +170,31 @@ impl AnalogPanel {
             markers: Vec::new(),
             drag: None,
             height: 1.0,
+            blocks: Vec::new(),
+            width: 1,
             device: None,
             palette: Palette::default(),
         }));
         let area = gtk::DrawingArea::new();
-        area.set_content_width(170);
+        area.set_content_width(230);
         area.set_content_height(260);
+        area.set_vexpand(true);
+        area.set_has_tooltip(true);
+        {
+            let state = state.clone();
+            area.connect_query_tooltip(move |_, x, y, _, tip| {
+                let s = state.borrow();
+                let y = f64::from(y);
+                let hit = s.blocks.iter().find(|(top, bottom, _)| y >= *top && y <= *bottom && f64::from(x) >= LABEL_X);
+                hit.map(|(_, _, text)| tip.set_text(Some(text))).is_some()
+            });
+        }
         area.set_margin_top(8);
         area.set_margin_bottom(8);
         area.set_margin_start(8);
         {
             let state = state.clone();
-            area.set_draw_func(move |_, cr, _, h| draw(&mut state.borrow_mut(), cr, h));
+            area.set_draw_func(move |_, cr, w, h| { state.borrow_mut().width = w; draw(&mut state.borrow_mut(), cr, h) });
         }
         let gesture = gtk::GestureDrag::new();
         {
@@ -142,7 +206,7 @@ impl AnalogPanel {
                     .markers
                     .iter()
                     .enumerate()
-                    .map(|(i, m)| (i, (y_from_depth(m.live_depth, height) - y).abs()))
+                    .map(|(i, m)| (i, (bar_y(m.live_depth, height) - y).abs()))
                     .filter(|(_, d)| *d <= GRAB_PX)
                     .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
                     .map(|(i, _)| (i, y));
@@ -155,7 +219,7 @@ impl AnalogPanel {
                 let mut s = state.borrow_mut();
                 let height = s.height;
                 if let Some((i, start)) = s.drag {
-                    s.markers[i].live_depth = depth_from_y(start + dy, height);
+                    s.markers[i].live_depth = bar_depth(start + dy, height);
                 }
                 area.queue_draw();
             });
@@ -167,7 +231,7 @@ impl AnalogPanel {
                     let mut s = state.borrow_mut();
                     let height = s.height;
                     let Some((i, start)) = s.drag.take() else { return };
-                    let new_depth = depth_from_y(start + dy, height);
+                    let new_depth = bar_depth(start + dy, height);
                     let clash = s.markers.iter().enumerate().any(|(j, o)| {
                         j != i && o.chord == s.markers[i].chord && o.kind == s.markers[i].kind && o.depth == new_depth
                     });
@@ -255,6 +319,7 @@ impl AnalogPanel {
                     initial: Vec::new(),
                     fixed_target: None,
                     scopes: panel.scopes.borrow().clone(),
+                    chord: None,
                 });
             });
         }

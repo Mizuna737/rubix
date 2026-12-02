@@ -41,6 +41,53 @@ pub fn y_from_depth(depth: u8, height: f64) -> f64 {
     f64::from(depth) / 100.0 * height
 }
 
+/// Markers whose ticks are within `tol` px share one label block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TickGroup {
+    pub y: f64,
+    /// Indices into the input, in input order.
+    pub members: Vec<usize>,
+}
+
+/// Group marker positions (px) that sit within `tol` of the group's first tick, top to bottom.
+pub fn group_ticks(ys: &[f64], tol: f64) -> Vec<TickGroup> {
+    let mut order: Vec<usize> = (0..ys.len()).collect();
+    order.sort_by(|a, b| ys[*a].total_cmp(&ys[*b]).then(a.cmp(b)));
+    let mut groups: Vec<TickGroup> = Vec::new();
+    for i in order {
+        match groups.last_mut() {
+            Some(g) if ys[i] - g.y <= tol => g.members.push(i),
+            _ => groups.push(TickGroup { y: ys[i], members: vec![i] }),
+        }
+    }
+    for g in &mut groups {
+        g.members.sort_unstable();
+    }
+    groups
+}
+
+/// Top edge of each label block (`lines` rows of `line_h`, centred on its tick) so no two blocks
+/// overlap and all stay inside `0..height`. Blocks are in tick order; a block that does not fit is
+/// squeezed to the top edge.
+pub fn place_blocks(ticks: &[(f64, usize)], line_h: f64, gap: f64, height: f64) -> Vec<f64> {
+    let heights: Vec<f64> = ticks.iter().map(|(_, n)| *n as f64 * line_h).collect();
+    let mut tops: Vec<f64> = Vec::with_capacity(ticks.len());
+    let mut floor = 0.0_f64;
+    for ((y, _), h) in ticks.iter().zip(&heights) {
+        let top = (y - h / 2.0).max(floor);
+        tops.push(top);
+        floor = top + h + gap;
+    }
+    let mut ceiling = height;
+    for (top, h) in tops.iter_mut().zip(&heights).rev() {
+        if *top + h > ceiling {
+            *top = (ceiling - h).max(0.0);
+        }
+        ceiling = *top - gap;
+    }
+    tops
+}
+
 /// Live depth plus the peak of the most recent press, which stays visible after release.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PeakTracker {
@@ -93,6 +140,25 @@ mod tests {
         assert_eq!(depth_from_y(500.0, 200.0), 99);
         assert_eq!(depth_from_y(10.0, 0.0), 1);
         assert_eq!(depth_from_y(y_from_depth(37, 300.0), 300.0), 37);
+    }
+
+    #[test]
+    fn equal_depths_share_a_tick() {
+        let groups = group_ticks(&[100.0, 40.0, 101.5, 300.0], 3.0);
+        assert_eq!(groups.iter().map(|g| g.members.clone()).collect::<Vec<_>>(), vec![vec![1], vec![0, 2], vec![3]]);
+        assert!(group_ticks(&[], 3.0).is_empty());
+    }
+
+    #[test]
+    fn blocks_never_overlap_and_stay_inside() {
+        let tops = place_blocks(&[(5.0, 2), (14.0, 1), (16.0, 3), (195.0, 2)], 12.0, 2.0, 200.0);
+        let sizes = [2.0, 1.0, 3.0, 2.0];
+        for i in 0..tops.len() {
+            assert!(tops[i] >= 0.0 && tops[i] + sizes[i] * 12.0 <= 200.0 + 1e-9);
+            if i > 0 {
+                assert!(tops[i] >= tops[i - 1] + sizes[i - 1] * 12.0 - 1e-9);
+            }
+        }
     }
 
     #[test]
