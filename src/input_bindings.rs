@@ -286,6 +286,25 @@ pub struct Trigger {
     pub depth: u8,
 }
 
+/// The gesture a `Tap` / `LongTap` / `DoubleTap` suffix names.
+pub fn gesture_from_name(name: &str) -> Option<Gesture> {
+    match name {
+        "Tap" => Some(Gesture::Tap),
+        "LongTap" => Some(Gesture::LongTap),
+        "DoubleTap" => Some(Gesture::DoubleTap),
+        _ => None,
+    }
+}
+
+/// An `@N` depth, a whole number in 1..=[`MAX_DEPTH`].
+pub fn parse_depth(text: &str) -> Option<u8> {
+    text.parse().ok().filter(|d| (1..=MAX_DEPTH).contains(d))
+}
+
+fn depth_error(text: &str) -> String {
+    format!("'{text}': depth must be a whole number from 1 to {MAX_DEPTH}")
+}
+
 /// Parse `"[mods+]key:Gesture[@N]"` where gesture is `Tap`, `LongTap` or `DoubleTap`
 /// (`@N`, N in 1..=100, qualifies it by analog depth),
 /// mods are real (`Super`, `Alt`, `Ctrl`, `Shift`) or declared virtual
@@ -294,21 +313,13 @@ pub fn parse_gesture_trigger(text: &str, vmods: &VirtualMods) -> Result<Trigger,
     let (chord, gesture) = text.rsplit_once(':').ok_or_else(|| format!("'{text}' has no ':Gesture' suffix"))?;
     let (gesture, depth) = match gesture.trim().split_once('@') {
         Some((g, n)) => {
-            let depth: u8 = n
-                .trim()
-                .parse()
-                .ok()
-                .filter(|d| (1..=MAX_DEPTH).contains(d))
-                .ok_or_else(|| format!("'{text}': depth must be a whole number from 1 to {MAX_DEPTH}"))?;
+            let depth = parse_depth(n.trim()).ok_or_else(|| depth_error(text))?;
             (g.trim(), depth)
         }
         None => (gesture.trim(), 0),
     };
-    let gesture = match gesture {
-        "Tap" => Gesture::Tap,
-        "LongTap" => Gesture::LongTap,
-        "DoubleTap" => Gesture::DoubleTap,
-        other => return Err(format!("unknown gesture '{other}' in '{text}' (expected Tap, LongTap or DoubleTap, optionally with @depth)")),
+    let Some(gesture) = gesture_from_name(gesture) else {
+        return Err(format!("unknown gesture '{gesture}' in '{text}' (expected Tap, LongTap or DoubleTap, optionally with @depth)"));
     };
     let (mods, code) = parse_key_chord(chord, text, vmods)?;
     Ok(Trigger { mods, code, gesture, depth })
@@ -377,12 +388,7 @@ pub fn parse_analog_trigger(text: &str, vmods: &VirtualMods) -> Result<AnalogBin
         Some(("Release", n)) => (Edge::Release, n),
         _ => return Err(format!("'{text}': expected Press@<depth> or Release@<depth>")),
     };
-    let depth: u8 = rest
-        .trim()
-        .parse()
-        .ok()
-        .filter(|d| (1..=MAX_DEPTH).contains(d))
-        .ok_or_else(|| format!("'{text}': depth must be a whole number from 1 to {MAX_DEPTH}"))?;
+    let depth = parse_depth(rest.trim()).ok_or_else(|| depth_error(text))?;
     let (mods, code) = parse_key_chord(chord, text, vmods)?;
     Ok(AnalogBinding {
         mods,
@@ -758,6 +764,32 @@ impl InputBindings {
         self.devices.iter().filter(|s| s.selector.applies_to(facts)).find_map(pick).or_else(global)
     }
 
+    /// Every table of one kind that applies to `facts`, highest precedence first, with its
+    /// packed scope id: layers, then device tables, then global. A passthrough layer ends
+    /// the walk.
+    fn gather_scopes<'a, T>(
+        &'a self,
+        facts: Option<&DeviceFacts>,
+        pick: impl Fn(&'a DeviceScope) -> &'a Vec<T>,
+        global: &'a [T],
+    ) -> Vec<(u32, &'a [T])> {
+        let mut scopes: Vec<(u32, &[T])> = Vec::new();
+        for &li in &self.active {
+            let layer = &self.layers[li];
+            for (si, scope) in layer.scopes.iter().enumerate().filter(|(_, s)| s.selector.applies_to(facts)) {
+                scopes.push((layer_scope_id(li, si), pick(scope).as_slice()));
+            }
+            if layer.passthrough {
+                return scopes;
+            }
+        }
+        for (i, d) in self.devices.iter().enumerate().filter(|(_, d)| d.selector.applies_to(facts)) {
+            scopes.push((i as u32, pick(d).as_slice()));
+        }
+        scopes.push((GLOBAL_SCOPE, global));
+        scopes
+    }
+
     /// The evdev code a key becomes: active layers' remaps first (highest
     /// precedence first), then `base`.
     pub fn resolve_remap(&self, base: &crate::remap::RemapConfig, device: Option<&DeviceIdent>, code: u16) -> u16 {
@@ -902,24 +934,7 @@ impl InputBindings {
         if !self.gesture_keys.contains(&code) {
             return None;
         }
-        let mut scopes: Vec<(u32, &[GestureBinding])> = Vec::new();
-        let mut barrier = false;
-        for &li in &self.active {
-            let layer = &self.layers[li];
-            for (si, scope) in layer.scopes.iter().enumerate().filter(|(_, s)| s.selector.applies_to(facts)) {
-                scopes.push((layer_scope_id(li, si), scope.gestures.as_slice()));
-            }
-            if layer.passthrough {
-                barrier = true;
-                break;
-            }
-        }
-        if !barrier {
-            for (i, d) in self.devices.iter().enumerate().filter(|(_, d)| d.selector.applies_to(facts)) {
-                scopes.push((i as u32, d.gestures.as_slice()));
-            }
-            scopes.push((GLOBAL_SCOPE, self.global_gestures.as_slice()));
-        }
+        let scopes = self.gather_scopes(facts, |s| &s.gestures, &self.global_gestures);
         let usable = |b: &GestureBinding| b.code == code && (axis || b.depth == 0);
         let declared_here = scopes.iter().any(|(_, g)| g.iter().any(usable));
         let (modifier, also) = self.modifier_role(facts, code).map_or((None, None), |(m, a)| (Some(m), a));
@@ -966,24 +981,7 @@ impl InputBindings {
             return Vec::new();
         }
         let views = Self::mod_views(mods, vmask, also);
-        let mut scopes: Vec<(u32, &[AnalogBinding])> = Vec::new();
-        let mut barrier = false;
-        for &li in &self.active {
-            let layer = &self.layers[li];
-            for (si, scope) in layer.scopes.iter().enumerate().filter(|(_, s)| s.selector.applies_to(facts)) {
-                scopes.push((layer_scope_id(li, si), scope.analog.as_slice()));
-            }
-            if layer.passthrough {
-                barrier = true;
-                break;
-            }
-        }
-        if !barrier {
-            for (i, d) in self.devices.iter().enumerate().filter(|(_, d)| d.selector.applies_to(facts)) {
-                scopes.push((i as u32, d.analog.as_slice()));
-            }
-            scopes.push((GLOBAL_SCOPE, self.global_analog.as_slice()));
-        }
+        let scopes = self.gather_scopes(facts, |s| &s.analog, &self.global_analog);
         let hysteresis = self.analog_timing.for_key(code);
         let mut points: Vec<Point> = Vec::new();
         for (scope, list) in &scopes {

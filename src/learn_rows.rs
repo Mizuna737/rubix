@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::input_bindings::BindingSelector;
+use crate::input_bindings::{gesture_from_name, parse_depth, BindingSelector};
 
 /// Which file supplied each dotted key path; see `config_loader::Provenance`.
 pub(crate) type Provenance = HashMap<String, PathBuf>;
@@ -229,20 +229,17 @@ fn canonical_mod(token: &str) -> Option<&'static str> {
     crate::emit_key::RealMod::parse(token).map(crate::emit_key::RealMod::canonical)
 }
 
-const GESTURE_SUFFIXES: &[&str] = &["Tap", "LongTap", "DoubleTap"];
-
 /// `Tap`, `LongTap`, `DoubleTap`, each optionally `@N`, or `Press@N` / `Release@N`.
 fn is_gesture_suffix(s: &str) -> bool {
-    let depth_ok = |n: &str| n.parse::<u8>().is_ok_and(|d| (1..=100).contains(&d));
     match s.split_once('@') {
-        Some((kind, n)) => (GESTURE_SUFFIXES.contains(&kind) || matches!(kind, "Press" | "Release")) && depth_ok(n),
-        None => GESTURE_SUFFIXES.contains(&s),
+        Some((kind, n)) => (gesture_from_name(kind).is_some() || matches!(kind, "Press" | "Release")) && parse_depth(n).is_some(),
+        None => gesture_from_name(s).is_some(),
     }
 }
 
 /// A trigger suffix that qualifies a gesture by depth: `Tap@40`, not `Press@30`.
 fn is_depth_gesture(suffix: &str) -> bool {
-    suffix.split_once('@').is_some_and(|(kind, _)| GESTURE_SUFFIXES.contains(&kind))
+    suffix.split_once('@').is_some_and(|(kind, _)| gesture_from_name(kind).is_some())
 }
 
 /// The trigger text and group for a depth slot typed as `Tap@40`, `LongTap@60`,
