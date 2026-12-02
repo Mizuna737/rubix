@@ -302,9 +302,10 @@ impl RubixState {
         let key = crate::gesture::KeyId { device: device.unwrap_or(0), code };
         self.gestures.note_depth(key, depth);
         self.learn_note_depth(key, depth);
+        self.note_input_depth(device, code, depth);
         let mut fires = Vec::new();
         let mut held_points: Rc<[crate::analog::Point]> = Rc::from([]);
-        if self.config.bindings.is_analog_key(code) && !self.learn_open() {
+        if self.config.bindings.is_analog_key(code) && !self.learn_open() && !self.capture_suppresses(device, code) {
             let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
             let vmask = self.gestures.active_mask();
             let also = self.gestures.also_active();
@@ -960,7 +961,11 @@ impl RubixState {
                 let node = smithay::backend::input::Device::id(&Event::device(&event));
                 let physical = event.key_code();
                 let key_code = self.remap_key(node, physical, key_state == KeyState::Pressed);
+                self.note_input_key(physical.raw().saturating_sub(8) as u16, key_state == KeyState::Pressed);
                 if self.learn_open() && self.learn_takes_key(physical, key_code, key_state) {
+                    return;
+                }
+                if self.capture_takes_key(physical, key_code, key_state) {
                     return;
                 }
                 self.key_in_flight = Some(ReplayKey { code: key_code, state: key_state, time, device: self.input_device.clone() });
@@ -1153,6 +1158,10 @@ impl RubixState {
                 let button_state = event.state();
                 let node = smithay::backend::input::Device::id(&Event::device(&event));
                 self.tag_button_device(node, button as u16, button_state == ButtonState::Pressed);
+                self.note_input_key(button as u16, button_state == ButtonState::Pressed);
+                if self.capture_takes_button(button as u16, button_state == ButtonState::Pressed) {
+                    return;
+                }
 
                 // Pointer bindings: a bound press (and its release) is the binding's,
                 // never the client's. A drag's own release goes on to its grab below.

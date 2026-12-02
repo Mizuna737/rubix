@@ -1,0 +1,58 @@
+use super::*;
+
+fn depth(device: u32, code: u16, depth: u8) -> InputEvt {
+    InputEvt::Depth { device: Some(device), key: String::new(), code, depth }
+}
+
+fn watching(device: u32, code: u16) -> InputSub {
+    InputSub::new(HashSet::new(), Some((device, code)))
+}
+
+fn depth_of(evt: Option<InputEvt>) -> Option<u8> {
+    match evt {
+        Some(InputEvt::Depth { depth, .. }) => Some(depth),
+        _ => None,
+    }
+}
+
+#[test]
+fn depth_is_limited_but_ends_and_the_latest_sample_survive() {
+    let mut sub = watching(1, 30);
+    let t0 = Instant::now();
+    assert_eq!(depth_of(sub.route(&depth(1, 30, 10), t0)), Some(10));
+    assert_eq!(depth_of(sub.route(&depth(1, 30, 20), t0 + Duration::from_millis(5))), None);
+    assert_eq!(depth_of(sub.route(&depth(1, 30, 30), t0 + Duration::from_millis(9))), None);
+    assert_eq!(depth_of(sub.flush(t0 + Duration::from_millis(10))), None);
+    assert_eq!(depth_of(sub.flush(t0 + Duration::from_millis(20))), Some(30));
+    assert_eq!(depth_of(sub.flush(t0 + Duration::from_millis(40))), None);
+    assert_eq!(depth_of(sub.route(&depth(1, 30, 50), t0 + Duration::from_millis(21))), None);
+    assert_eq!(depth_of(sub.route(&depth(1, 30, 0), t0 + Duration::from_millis(22))), Some(0));
+    assert_eq!(depth_of(sub.flush(t0 + Duration::from_millis(100))), None);
+}
+
+#[test]
+fn only_the_watched_key_and_listed_devices_are_routed() {
+    let mut sub = InputSub::new(HashSet::from([2]), Some((1, 30)));
+    let now = Instant::now();
+    assert!(sub.route(&depth(1, 31, 10), now).is_none());
+    assert!(sub.route(&depth(2, 30, 10), now).is_none());
+    let key = |device| InputEvt::Key { device, key: String::new(), code: 1, pressed: true };
+    assert!(sub.route(&key(Some(2)), now).is_some());
+    assert!(sub.route(&key(Some(1)), now).is_none());
+    assert!(sub.route(&key(None), now).is_none());
+}
+
+#[test]
+fn config_paths_stay_inside_the_config_directory() {
+    let dir = Path::new("/cfg");
+    assert_eq!(config_path(dir, "keys/a.toml").unwrap(), PathBuf::from("/cfg/keys/a.toml"));
+    assert!(config_path(dir, "../a.toml").is_err());
+    assert!(config_path(dir, "/etc/a.toml").is_err());
+    assert!(config_path(dir, "a.txt").is_err());
+}
+
+#[test]
+fn capture_outcome_serializes_snake_case_status() {
+    let cap = serde_json::to_string(&CaptureOutcome::bare(CaptureStatus::Timeout)).unwrap();
+    assert!(cap.contains(r#""status":"timeout""#), "{cap}");
+}

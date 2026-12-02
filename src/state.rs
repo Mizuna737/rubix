@@ -727,6 +727,8 @@ pub struct RubixState {
     pub(crate) pending_ipc_events: Vec<crate::ipc::IpcEvent>,
     // Whether any client is subscribed to `pending_ipc_events`; refreshed every loop cycle.
     pub(crate) ipc_events_wanted: bool,
+    // rubixInput's capture, key/depth stream and their queues (input_ipc.rs).
+    pub(crate) input_ipc: crate::input_ipc::InputIpc,
     // The last solved theme as published over IPC, for `get_theme`.
     pub(crate) last_theme_json: Option<serde_json::Value>,
     /// Peripheral addons' controls and values, kept current by `device_control`'s threads.
@@ -949,6 +951,7 @@ impl RubixState {
             analog_retry_pending: false,
             pending_ipc_events: Vec::new(),
             ipc_events_wanted: false,
+            input_ipc: Default::default(),
             last_theme_json: None,
             device_controls: Default::default(),
             key_in_flight: None,

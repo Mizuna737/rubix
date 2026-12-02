@@ -185,7 +185,7 @@ pub(crate) fn global_table(prov: &Provenance) -> Option<(Vec<String>, PathBuf)> 
 
 // ---- trigger text ----
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Group {
     Remap,
     Role,
