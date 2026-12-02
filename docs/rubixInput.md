@@ -240,7 +240,13 @@ press (ends as `timeout`; `timeout_ms` is ignored and the armed reply reports
 `300000`). While armed, the next key or button press from any device is
 swallowed: its binding does not run and no client sees it (its release is
 swallowed too). Everything else is unchanged, except that analog depth bindings
-do not fire while armed. Control+Alt+F1..F12 is never captured (VT switch). It
+do not fire while armed. Control+Alt+F1..F12 is never captured (VT switch).
+Escape is never captured: pressing it during any capture (one-shot or persistent,
+chord or not) ends it as `cancelled` and swallows the Escape press and release.
+Pointer buttons pressed while the pointer is over a window of the client that armed
+the capture (matched by the IPC socket's peer pid against the Wayland client's pid)
+are not captured and reach that window normally, so the app can click its own
+Cancel/Listen toggle; if the pid cannot be matched, BTN_LEFT is never captured. It
 is refused (`error`) while the session is locked or when another client has a
 capture pending; re-arming from the same client restarts the timeout. A capture
 does not run while the learn overlay is open. The outcome arrives later as one

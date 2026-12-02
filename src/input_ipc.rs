@@ -361,6 +361,8 @@ impl InputSub {
 
 struct Capture {
     client: u64,
+    /// Peer pid of the arming client's IPC socket, to recognize clicks on its own window.
+    pid: Option<u32>,
     deadline: Instant,
     /// Keeps capturing after each press, until cancelled; `deadline` is then an idle limit.
     persistent: bool,
@@ -432,6 +434,9 @@ fn press_step(pending: Option<(Option<u32>, Duration)>, device: Option<u32>, is_
         (Some(_), false) => PressStep::ResolveFirst,
     }
 }
+
+const KEY_ESC: u16 = 1;
+const BTN_LEFT: u16 = 0x110;
 
 /// evdev codes of the left and right Control, Shift, Alt and Super keys.
 const REAL_MODIFIER_CODES: [u16; 8] = [29, 97, 42, 54, 56, 100, 125, 126];
@@ -741,7 +746,7 @@ impl RubixState {
         self.capture_active() || self.input_ipc.held.contains(&(device, code))
     }
 
-    pub(crate) fn capture_arm(&mut self, client: u64, timeout_ms: Option<u64>, persistent: bool, chord: bool) -> Result<u64, String> {
+    pub(crate) fn capture_arm(&mut self, client: u64, pid: Option<u32>, timeout_ms: Option<u64>, persistent: bool, chord: bool) -> Result<u64, String> {
         if self.session_lock.is_locked() {
             return Err("session is locked".to_owned());
         }
@@ -749,7 +754,7 @@ impl RubixState {
             return Err("another client has a capture pending".to_owned());
         }
         let ms = if persistent { CAPTURE_PERSISTENT_IDLE_MS } else { timeout_ms.unwrap_or(CAPTURE_DEFAULT_MS).clamp(1000, CAPTURE_MAX_MS) };
-        self.input_ipc.capture = Some(Capture { client, deadline: Instant::now() + Duration::from_millis(ms), persistent, chord });
+        self.input_ipc.capture = Some(Capture { client, pid, deadline: Instant::now() + Duration::from_millis(ms), persistent, chord });
         Ok(ms)
     }
 
@@ -818,6 +823,12 @@ impl RubixState {
         if !self.capture_active() || vt_chord(code, &keyboard.modifier_state()) {
             return false;
         }
+        // Escape always ends a capture, so a persistent one is never a trap.
+        if code == KEY_ESC {
+            self.input_ipc.finish(CaptureStatus::Cancelled);
+            self.input_ipc.held.insert((device, code));
+            return true;
+        }
         let facts = crate::input_bindings::device_facts(&self.devices, device);
         let chord = self.input_ipc.capture.as_ref().is_some_and(|c| c.chord);
         let real_modifier = REAL_MODIFIER_CODES.contains(&code);
@@ -874,6 +885,20 @@ impl RubixState {
         true
     }
 
+    /// True when the pointer is over a window of the client that armed the capture, so it can
+    /// still click its own Cancel/Listen toggle. Without a pid match, the left button is exempt.
+    fn pointer_on_capturer(&self, code: u16) -> bool {
+        let Some(pid) = self.input_ipc.capture.as_ref().and_then(|c| c.pid) else { return code == BTN_LEFT };
+        let focused_pid = self
+            .seat
+            .get_pointer()
+            .and_then(|p| p.current_focus())
+            .and_then(|s| smithay::reexports::wayland_server::Resource::client(&s))
+            .and_then(|c| c.get_credentials(&self.display_handle).ok())
+            .map(|cred| cred.pid as u32);
+        focused_pid == Some(pid)
+    }
+
     /// A pointer button edge, its device already tagged. Same contract as `capture_takes_key`.
     pub(crate) fn capture_takes_button(&mut self, code: u16, pressed: bool) -> bool {
         let device = self.input_device.as_ref().and_then(|d| d.device);
@@ -881,6 +906,9 @@ impl RubixState {
             return self.input_ipc.held.remove(&(device, code));
         }
         if !self.capture_active() {
+            return false;
+        }
+        if self.pointer_on_capturer(code) {
             return false;
         }
         self.input_ipc.held.insert((device, code));

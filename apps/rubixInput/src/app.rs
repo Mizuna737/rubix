@@ -607,7 +607,7 @@ impl App {
         }
         self.st.borrow_mut().listening = on;
         if on {
-            self.devices.set_listening(true, "Listening: press any key");
+            self.devices.set_listening(true, "Listening — press Esc or click here to stop");
             self.send(Tag::Capture, json!({"type": "capture_next_key", "persistent": true}));
         } else {
             self.devices.set_listening(false, "");

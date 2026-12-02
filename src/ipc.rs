@@ -11,6 +11,7 @@
 //! or kills the event loop. All serde/protocol code lives in this module --
 //! `model/grid.rs` only exposes plain-data accessors.
 
+use std::os::fd::AsRawFd;
 use std::{
     cell::{Cell, RefCell},
     io::{ErrorKind, Read, Write},
@@ -54,6 +55,8 @@ pub(crate) type ClientRegistry = Rc<RefCell<Vec<ClientEntry>>>;
 /// mirroring the `Display` source in `state.rs::init_wayland_listener`).
 struct ClientIo {
     id: u64,
+    /// Peer pid from SO_PEERCRED; None when the kernel would not say.
+    pid: Option<u32>,
     stream: UnixStream,
     buf: Vec<u8>,
     subscribed: Rc<Cell<bool>>,
@@ -454,6 +457,14 @@ fn error_reply(message: String) -> Reply {
     Reply::Error { message }
 }
 
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // Safety: `cred` and `len` are valid for the call and `len` matches the buffer size.
+    let rc = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
+    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
 fn write_reply(stream: &mut UnixStream, reply: &Reply) -> std::io::Result<()> {
     let Ok(mut line) = serde_json::to_string(reply) else {
         return Ok(());
@@ -586,7 +597,7 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
             Ok(Request::SetAnalogKnob { key, knob, value, new_file }) => {
                 data.ipc_set_analog_knob(&key, &knob, value, new_file.as_deref()).map_or_else(error_reply, Reply::WriteResult)
             }
-            Ok(Request::CaptureNextKey { timeout_ms, persistent, chord }) => data.capture_arm(client.id, timeout_ms, persistent, chord).map_or_else(error_reply, |timeout_ms| Reply::CaptureArmed { timeout_ms }),
+            Ok(Request::CaptureNextKey { timeout_ms, persistent, chord }) => data.capture_arm(client.id, client.pid, timeout_ms, persistent, chord).map_or_else(error_reply, |timeout_ms| Reply::CaptureArmed { timeout_ms }),
             Ok(Request::CancelCapture) => {
                 data.capture_cancel(client.id);
                 Reply::Ok
@@ -846,6 +857,7 @@ pub fn init_ipc(
                         });
                         let client_io = ClientIo {
                             id,
+                            pid: peer_pid(&stream),
                             stream,
                             buf: Vec::new(),
                             subscribed,
