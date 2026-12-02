@@ -2,6 +2,9 @@
 //! BTN_* lowercased with the prefix kept). Sorted by code; where several names share a
 //! code the first is canonical for `key_name` and every name parses in `key_code`.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 pub(crate) const EVDEV_KEYS: &[(&str, u16)] = &[
     ("reserved", 0),
     ("esc", 1),
@@ -632,15 +635,49 @@ pub(crate) const EVDEV_KEYS: &[(&str, u16)] = &[
     ("btn_trigger_happy40", 743),
 ];
 
+/// Longest name in the table, with room to spare; longer input cannot match.
+const MAX_NAME_LEN: usize = 32;
+
+fn by_name() -> &'static HashMap<&'static str, u16> {
+    static MAP: OnceLock<HashMap<&'static str, u16>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = HashMap::with_capacity(EVDEV_KEYS.len());
+        for &(name, code) in EVDEV_KEYS {
+            map.entry(name).or_insert(code);
+        }
+        map
+    })
+}
+
+fn by_code() -> &'static HashMap<u16, &'static str> {
+    static MAP: OnceLock<HashMap<u16, &'static str>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = HashMap::with_capacity(EVDEV_KEYS.len());
+        for &(name, code) in EVDEV_KEYS {
+            map.entry(code).or_insert(name);
+        }
+        map
+    })
+}
+
 /// Evdev code for a config key name: case-insensitive, with an optional
 /// `KEY_` prefix (`capslock`, `KEY_CAPSLOCK`, `btn_left`).
 pub(crate) fn key_code(name: &str) -> Option<u16> {
-    let lower = name.trim().to_ascii_lowercase();
-    let bare = lower.strip_prefix("key_").unwrap_or(&lower);
-    EVDEV_KEYS.iter().find(|(n, _)| *n == bare).map(|(_, c)| *c)
+    let name = name.trim();
+    let mut buf = [0u8; MAX_NAME_LEN];
+    let bytes = name.as_bytes();
+    if bytes.len() > MAX_NAME_LEN {
+        return None;
+    }
+    let lower = &mut buf[..bytes.len()];
+    lower.copy_from_slice(bytes);
+    lower.make_ascii_lowercase();
+    let lower = std::str::from_utf8(lower).ok()?;
+    let bare = lower.strip_prefix("key_").unwrap_or(lower);
+    by_name().get(bare).copied()
 }
 
 /// Canonical config name for an evdev code, if it has one.
 pub(crate) fn key_name(code: u16) -> Option<&'static str> {
-    EVDEV_KEYS.iter().find(|(_, c)| *c == code).map(|(n, _)| *n)
+    by_code().get(&code).copied()
 }
