@@ -1,0 +1,15 @@
+[package]
+name = "rubixInput"
+version = "0.1.0"
+edition = "2021"
+description = "Input configuration app for the Rubix compositor"
+license = "MIT"
+
+[[bin]]
+name = "rubixInput"
+path = "src/main.rs"
+
+[dependencies]
+async-channel = "2"
+gtk4 = { version = "0.11", features = ["v4_12"] }
+serde_json = "1"

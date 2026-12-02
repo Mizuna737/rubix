@@ -50,7 +50,7 @@ fn learn_key(facts: &KeyFacts) -> Option<LearnKey> {
 }
 
 /// The top-level table a remap, role or typing key lives under.
-fn entry_kind(group: Group) -> &'static str {
+pub(crate) fn entry_kind(group: Group) -> &'static str {
     match group {
         Group::Remap => "remap",
         Group::Role => "modifiers",
@@ -59,14 +59,14 @@ fn entry_kind(group: Group) -> &'static str {
 }
 
 /// The table for such an entry that is not tied to a device.
-fn global_entry_table(group: Group) -> Vec<String> {
+pub(crate) fn global_entry_table(group: Group) -> Vec<String> {
     match group {
         Group::Role => vec!["modifiers".to_owned()],
         _ => vec![entry_kind(group).to_owned(), "global".to_owned()],
     }
 }
 
-fn lookup<'a>(raw: &'a toml::Table, table: &[String], key: &str) -> Option<&'a toml::Value> {
+pub(crate) fn lookup<'a>(raw: &'a toml::Table, table: &[String], key: &str) -> Option<&'a toml::Value> {
     let mut cur = raw;
     for part in table {
         cur = cur.get(part)?.as_table()?;
@@ -75,6 +75,17 @@ fn lookup<'a>(raw: &'a toml::Table, table: &[String], key: &str) -> Option<&'a t
 }
 
 impl RubixState {
+    /// The active binding layers, highest precedence first, as the rows module reads them.
+    pub(crate) fn active_layer_refs(&self) -> Vec<LayerRef> {
+        let bindings = &self.config.bindings;
+        bindings
+            .active_layers()
+            .iter()
+            .filter_map(|&i| bindings.layers().get(i))
+            .map(|l| LayerRef { name: l.name.clone(), passthrough: l.passthrough })
+            .collect()
+    }
+
     pub(crate) fn learn_open(&self) -> bool {
         self.bar_runtime.popup.learn.is_some()
     }
@@ -265,15 +276,9 @@ impl RubixState {
         let Some((_, raw, prov)) = crate::config::load_raw_sources() else {
             return (Vec::new(), Some("There is no config directory to read bindings from".to_owned()));
         };
-        let bindings = &self.config.bindings;
         let facts = device_facts(&self.devices, selected.device);
         let applies = |text: &str| BindingSelector::parse(text).is_some_and(|s| facts.as_ref().is_some_and(|f| s.matches(f)));
-        let layers: Vec<LayerRef> = bindings
-            .active_layers()
-            .iter()
-            .filter_map(|&i| bindings.layers().get(i))
-            .map(|l| LayerRef { name: l.name.clone(), passthrough: l.passthrough })
-            .collect();
+        let layers = self.active_layer_refs();
         let sel = KeySel { physical: selected.physical, code: selected.code, key_name: &selected.key_name, sym_name: selected.sym_name.as_deref(), button: selected.button, axis: selected.axis };
         (learn_rows::build_rows(&raw, &prov, &layers, &applies, &sel), None)
     }

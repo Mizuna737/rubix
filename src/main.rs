@@ -45,6 +45,7 @@ mod device_control;
 mod gesture;
 mod typing;
 mod input_bindings;
+mod input_ipc;
 mod layers;
 mod layer_runtime;
 mod pointer_bindings;
@@ -1170,6 +1171,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.run(Some(std::time::Duration::from_secs(1)), &mut data, move |data| {
         watchdog::pet();
         data.ipc_events_wanted = ipc_clients.as_ref().is_some_and(crate::ipc::events_wanted);
+        if let Some(clients) = &ipc_clients {
+            let (devices, depth) = crate::ipc::input_watch(clients);
+            data.input_ipc.set_watch(devices, depth);
+        }
+        data.capture_expire();
         data.space.refresh();
         data.popups.cleanup();
         let _ = data.display_handle.flush_clients();
@@ -1219,6 +1225,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(clients) = &ipc_clients {
                 crate::ipc::broadcast_events(clients, events);
             }
+        }
+        if !data.input_ipc.results.is_empty() {
+            let results = std::mem::take(&mut data.input_ipc.results);
+            if let Some(clients) = &ipc_clients {
+                crate::ipc::send_capture_results(clients, results);
+            }
+        }
+        if let Some(clients) = &ipc_clients {
+            let events = std::mem::take(&mut data.input_ipc.events);
+            crate::ipc::broadcast_input(clients, events);
         }
         // Chord echo: drained every cycle like the other discrete IPC events
         // above, not coalesced -- a listen-mode editor needs one message per

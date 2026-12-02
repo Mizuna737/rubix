@@ -21,7 +21,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("razerTartarus.toml", include_str!("../config/default/devices/razerTartarus.toml")),
 ];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub enum DeviceKind {
     Keyboard,
     Keypad,
@@ -30,7 +30,7 @@ pub enum DeviceKind {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub enum KeyShape {
     #[default]
     Rect,
