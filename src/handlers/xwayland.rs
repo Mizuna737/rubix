@@ -86,17 +86,13 @@ fn remove_x11_window(state: &mut RubixState, window: &X11Surface) {
         let unmanaged = state.windows.get(&id).is_some_and(crate::state::is_unmanaged);
         // No-op if this id was never added to the tiling model (OR windows) --
         // `remove_window_by_id` is id-based throughout.
-        state.remove_window_by_id(id);
         // A menu closing changes nothing about the grid, and `apply_layout` is
         // not free of side effects: it re-maps every tiled window, which used to
         // hoist them all to the top of the stack. Menu-bar navigation destroys
         // the old menu as it opens the next one, so that pass ran *between* the
         // new menu's map and its first frame and buried it behind the window it
         // belongs to -- the "blinks and disappears" report.
-        if !unmanaged {
-            state.apply_layout();
-        }
-        state.ipc_dirty = true;
+        state.finish_window_removed(id, !unmanaged);
         // Mirrors the `new X11 toplevel` log at `map_window_request` below --
         // this is the other half of that accounting, and previously logged
         // nothing at all.
@@ -175,14 +171,7 @@ impl XwmHandler for RubixState {
         // A window that mapped already fullscreen lives outside the grid, so it
         // must not be given a tile slot here.
         if !starts_fullscreen {
-            let focused_id = self.focused_window_id();
-            let direction = focused_id
-                .and_then(|fid| self.window_rect(fid))
-                .map(Rect::longer_axis)
-                .unwrap_or(SplitDirection::Horizontal);
-            if let Some(monitor) = self.workspace.active_monitor_mut() {
-                monitor.add_window(direction, id, focused_id.unwrap_or(0));
-            }
+            self.insert_into_grid(id);
         }
         // Focus BEFORE laying out. A fullscreen window is hidden when another
         // window on its output holds focus, so laying out first can hand a window

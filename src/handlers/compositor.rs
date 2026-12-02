@@ -142,14 +142,7 @@ impl CompositorHandler for RubixState {
                                 }
                             }
                         } else {
-                            let focused_id = self.focused_window_id();
-                            let direction = focused_id
-                                .and_then(|fid| self.window_rect(fid))
-                                .map(Rect::longer_axis)
-                                .unwrap_or(SplitDirection::Horizontal);
-                            if let Some(monitor) = self.workspace.active_monitor_mut() {
-                                monitor.add_window(direction, id, focused_id.unwrap_or(0));
-                            }
+                            self.insert_into_grid(id);
                         }
                     }
                     self.apply_layout();

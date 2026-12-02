@@ -2528,7 +2528,7 @@ impl RubixState {
     /// Insert `id` into the active monitor's grid by splitting the focused
     /// window -- the same rule new windows follow in `xdg_shell::new_toplevel`
     /// and `xwayland::map_window_request`.
-    fn insert_into_grid(&mut self, id: u32) {
+    pub(crate) fn insert_into_grid(&mut self, id: u32) {
         let focused_id = self.focused_window_id();
         let direction = focused_id
             .and_then(|fid| self.window_rect(fid))
@@ -3206,6 +3206,16 @@ impl RubixState {
     // Deliberately does NOT call `apply_layout`/set `ipc_dirty` -- callers that
     // evict a batch (the Xwayland-crash sweep) need exactly one re-tile for the
     // whole batch, not one per window.
+    /// Evicts `id` and does the bookkeeping every destroy path repeats. A caller
+    /// skips the re-tile (`relayout = false`) when the window never owned a slot.
+    pub(crate) fn finish_window_removed(&mut self, id: u32, relayout: bool) {
+        self.remove_window_by_id(id);
+        if relayout {
+            self.apply_layout();
+        }
+        self.ipc_dirty = true;
+    }
+
     pub(crate) fn remove_window_by_id(&mut self, id: u32) {
         self.focus_history.remove(id);
         // A window may be on any monitor, not just the active one --
