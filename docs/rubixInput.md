@@ -110,7 +110,9 @@ nodes. The app lists relevant devices and puts the rest under a collapsed
 
 `profile` is the matched profile's display name or null. `seen_keys` is what
 has been pressed so far (the key list to fall back on when there is no
-profile). No schematic here: use `get_device_schematic`.
+profile). `wheel` / `hwheel` say whether any of the device's nodes reports a vertical /
+horizontal scroll wheel (sysfs `capabilities/rel`: REL_WHEEL, REL_HWHEEL or their high-resolution
+twins). No schematic here: use `get_device_schematic`.
 
 ### get_device_schematic
 
@@ -144,6 +146,13 @@ Request `{"type":"get_device_profile","device":1}`. Reply:
 `{"type":"set_device_profile","device":1,"profile":{...},"file":null}` writes `<config>/devices/<file>.toml` and reloads profiles like a config reload. `profile` has the shape above; `axes` omitted or null keeps the device's current axes, an array replaces them. `file` is a stem (`.toml` optional); when omitted the file already in force for the device is rewritten, else the camelCase name is used. An existing file that is not this device's current profile is never overwritten, and built-ins are never touched. The file is written atomically. Validation (every problem returned, nothing written): non-empty name, ids `vendor:product` hex of at most 4 digits each, at least one id or `name_contains`, known and unique keys (aliases count as the same key), `w`/`h` above 0 and at most 20, finite positions, unique axis codes. Reply is a `write_result` (`file` is `devices/<stem>.toml`; `problems` hold either the validation failures with `ok` false, or config problems found on reload). `{"type":"delete_device_profile","device":1}` removes the user file in force (`ok` false with no user profile) and reloads; the built-in, if any, takes over again. Unknown device: error.
 
 ### get_key_bindings
+
+The wheel is not an evdev key and is not in `get_device_schematic`; the app adds a synthetic key
+named `Scroll` to the schematic of every device with `wheel` true. `get_key_bindings` with
+`physical` `"Scroll"` (and a `device`) returns `button` true and only Pointer rows: slots
+`ScrollUp`, `ScrollDown` (plus `ScrollLeft`, `ScrollRight` when the device has `hwheel`), every
+bound scroll trigger with modifiers (`M5+ScrollDown`) in the device's scope chain, and global
+`[keybinds]` ones with scope `global`. Writes use the ordinary `set_binding` / `clear_binding`.
 
 Request (a physical key; omit `key` when there is no remap, `sym` when unknown, `button` true for a pointer button):
 
@@ -247,7 +256,10 @@ Pointer buttons pressed while the pointer is over a window of the client that ar
 the capture (matched by the IPC socket's peer pid against the Wayland client's pid)
 are not captured and reach that window normally, so the app can click its own
 Cancel/Listen toggle; if the pid cannot be matched, BTN_LEFT is never captured. It
-is refused (`error`) while the session is locked or when another client has a
+A wheel notch during a plain (non-chord) capture is captured as `physical` and `key` `"Scroll"`
+with `button` true, from the device it came from (a burst within 250 ms reports once and is
+swallowed); notches over the capturing app's window, or any when its pid cannot be matched, pass
+through. It is refused (`error`) while the session is locked or when another client has a
 capture pending; re-arming from the same client restarts the timeout. A capture
 does not run while the learn overlay is open. The outcome arrives later as one
 pushed line, whichever way it ends:
@@ -315,7 +327,7 @@ program name, `rubixInput`, which matches `rubixInput.desktop`. No IPC changes w
 - `model.rs`: typed views of the replies. `trigger.rs`: depth-trigger parsing, marker drag
   mapping, peak tracking. `theme.rs`: `get_theme` JSON to GTK CSS.
 - `devicePane.rs`: device list, Listen toggle, schematic as positioned buttons (live key flash).
-- `bindingPane.rs`: grouped rows, edit / clear / "+ Group" for unbound slots; the Chord group has "+ Chord". A button's Pointer group has "+ Click with modifier" and "+ Drag with modifier" (modifier picker shared with the chord editor). The action catalog is filtered in the app: drag triggers (`...Drag`) offer only SwapWindow and MoveWindow and need one in the chain; every other trigger hides them. No IPC change; the wheel is not a schematic key, so scroll triggers are not covered.
+- `bindingPane.rs`: grouped rows, edit / clear / "+ Group" for unbound slots; the Chord group has "+ Chord". A button's Pointer group has "+ Click with modifier" and "+ Drag with modifier" (modifier picker shared with the chord editor). The synthetic Scroll key's Pointer group has "+ Scroll with modifier" (the same dialog plus a direction dropdown). The action catalog is filtered in the app: drag triggers (`...Drag`) offer only SwapWindow and MoveWindow and need one in the chain; every other trigger hides them. Scroll slots hide them like any non-drag trigger.
 - `chordEditor.rs` / `chordMath.rs`: chord editing inside the chain editor: toggles for Super / Control / Alt / Shift and
   every virtual modifier, "Record" (a `capture_next_key` with `chord: true`), a scope chooser for new chords, and a
   conflict prompt (same scope replaced; hides / hidden by other scopes) before saving. Changing an existing chord's

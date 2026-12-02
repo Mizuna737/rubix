@@ -63,6 +63,21 @@ pub fn has_typing_keys(mut has_key: impl FnMut(u16) -> bool) -> bool {
     (1..=111u16).any(&mut has_key)
 }
 
+/// Whether the sysfs `capabilities/rel` bitmap (space-separated hex words, most significant
+/// first, 64 bits each on this platform) has a bit set.
+pub fn rel_bit(caps: &str, bit: usize) -> bool {
+    let words: Vec<&str> = caps.split_whitespace().collect();
+    let Some(word) = words.len().checked_sub(1 + bit / 64).and_then(|i| words.get(i)) else { return false };
+    u64::from_str_radix(word, 16).is_ok_and(|w| w >> (bit % 64) & 1 == 1)
+}
+
+/// Whether an evdev node reports a vertical and a horizontal wheel (REL_WHEEL / REL_HWHEEL,
+/// or their high-resolution twins).
+pub fn wheel_axes(sysname: &str) -> (bool, bool) {
+    let Ok(caps) = std::fs::read_to_string(format!("/sys/class/input/{sysname}/device/capabilities/rel")) else { return (false, false) };
+    (rel_bit(&caps, 8) || rel_bit(&caps, 11), rel_bit(&caps, 6) || rel_bit(&caps, 12))
+}
+
 /// Whether a device belongs in the app's main list: virtual devices that did not join a
 /// physical one never do; otherwise a matched profile, typing keys or a pointer qualify.
 pub fn is_relevant(physical: bool, has_profile: bool, typing_keys: bool, pointer: bool) -> bool {
@@ -81,6 +96,9 @@ pub struct LogicalDevice {
     pub nodes: Vec<String>,
     pub keyboard: bool,
     pub pointer: bool,
+    /// A node reports a vertical / horizontal scroll wheel.
+    pub wheel: bool,
+    pub hwheel: bool,
     pub typing_keys: bool,
     /// At least one node is a real bus device; false for a purely virtual device.
     pub physical: bool,
@@ -155,6 +173,9 @@ impl DeviceRegistry {
                     device.physical = true;
                     device.group = info.group;
                 }
+                let (wheel, hwheel) = wheel_axes(&info.node);
+                device.wheel |= wheel;
+                device.hwheel |= hwheel;
                 device.nodes.push(info.node.clone());
                 device.node_names.push((info.node, info.name));
                 device.keyboard |= info.keyboard;
@@ -165,6 +186,7 @@ impl DeviceRegistry {
             }
             None => {
                 self.next_id += 1;
+                let (wheel, hwheel) = wheel_axes(&info.node);
                 self.devices.push(LogicalDevice {
                     id: self.next_id,
                     vendor: info.vendor,
@@ -174,6 +196,8 @@ impl DeviceRegistry {
                     nodes: vec![info.node.clone()],
                     keyboard: info.keyboard,
                     pointer: info.pointer,
+                    wheel,
+                    hwheel,
                     typing_keys: info.typing_keys,
                     physical: !info.virtual_node,
                     profile: None,
@@ -236,6 +260,8 @@ pub struct DeviceView {
     pub nodes: Vec<String>,
     pub keyboard: bool,
     pub pointer: bool,
+    pub wheel: bool,
+    pub hwheel: bool,
     /// Keys and buttons seen so far, by config name (code number when unnamed).
     pub seen_keys: Vec<String>,
     /// Shown in the app's main list: see `is_relevant`.
@@ -252,6 +278,8 @@ impl From<&LogicalDevice> for DeviceView {
             nodes: d.nodes.clone(),
             keyboard: d.keyboard,
             pointer: d.pointer,
+            wheel: d.wheel,
+            hwheel: d.hwheel,
             relevant: is_relevant(d.physical, d.profile.is_some(), d.typing_keys, d.pointer),
             seen_keys: d
                 .seen_keys

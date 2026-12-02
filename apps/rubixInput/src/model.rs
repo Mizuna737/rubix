@@ -16,6 +16,9 @@ pub struct Device {
     pub profile: Option<String>,
     pub seen_keys: Vec<String>,
     pub relevant: bool,
+    /// Has a vertical / horizontal scroll wheel.
+    pub wheel: bool,
+    pub hwheel: bool,
 }
 
 impl Device {
@@ -26,9 +29,16 @@ impl Device {
             profile: opt_text(&v["profile"]),
             seen_keys: v["seen_keys"].as_array().map_or_else(Vec::new, |a| a.iter().map(text).collect()),
             relevant: v["relevant"].as_bool().unwrap_or(true),
+            wheel: v["wheel"].as_bool().unwrap_or(false),
+            hwheel: v["hwheel"].as_bool().unwrap_or(false),
         })
     }
 }
+
+/// The schematic key the app adds for a wheel; the compositor reads it back as the device's scroll slots.
+pub const SCROLL_KEY: &str = "Scroll";
+
+pub const SCROLL_DIRECTIONS: [&str; 4] = ["ScrollUp", "ScrollDown", "ScrollLeft", "ScrollRight"];
 
 #[derive(Debug, Clone)]
 pub struct SchemKey {
@@ -68,6 +78,26 @@ impl Schematic {
             has_profile: !v["profile"].is_null(),
             keys,
         })
+    }
+
+    /// A device with a wheel gets a Scroll key just right of the existing keys, top-aligned.
+    pub fn with_scroll(mut self, device: &Device) -> Schematic {
+        if !device.wheel || self.keys.iter().any(|k| k.key == SCROLL_KEY) {
+            return self;
+        }
+        let x = self.keys.iter().map(|k| k.x + k.w).fold(0.0, f64::max) + 0.5;
+        let y = self.keys.iter().map(|k| k.y).fold(f64::INFINITY, f64::min);
+        self.keys.push(SchemKey {
+            key: SCROLL_KEY.into(),
+            x,
+            y: if y.is_finite() { y } else { 0.0 },
+            w: 1.5,
+            h: 1.1,
+            shape: "Round".into(),
+            label: Some("Scroll".into()),
+            analog: false,
+        });
+        self
     }
 
     /// No profile: lay the keys seen so far out in a plain grid so they can still be picked.
@@ -216,6 +246,11 @@ impl ActionInfo {
     }
 }
 
+/// The scroll directions a wheel's Pointer rows already name, then the rest it can have.
+pub fn scroll_directions(horizontal: bool) -> Vec<&'static str> {
+    SCROLL_DIRECTIONS.iter().copied().filter(|d| horizontal || !d.ends_with("Left") && !d.ends_with("Right")).collect()
+}
+
 /// Window drags are the only actions a drag trigger accepts, and they do nothing on any other trigger.
 const DRAG_ACTIONS: [&str; 2] = ["SwapWindow", "MoveWindow"];
 
@@ -301,6 +336,19 @@ mod tests {
         assert!(!chain_fits(&[json!("ToggleMap")], true));
         assert!(chain_fits(&[json!("ToggleMap")], false));
         assert!(!chain_fits(&[], false));
+    }
+
+    #[test]
+    fn a_wheel_adds_one_scroll_key_beside_the_layout() {
+        let dev = |wheel| Device { id: 1, name: "m".into(), profile: None, seen_keys: Vec::new(), relevant: true, wheel, hwheel: false };
+        let base = Schematic::fallback(&Device { seen_keys: vec!["a".into(), "b".into()], ..dev(false) });
+        assert_eq!(base.clone().with_scroll(&dev(false)).keys.len(), 2);
+        let with = base.with_scroll(&dev(true));
+        let scroll = with.keys.last().unwrap();
+        assert_eq!((with.keys.len(), scroll.key.as_str(), scroll.x, scroll.y), (3, SCROLL_KEY, 3.6, 0.0));
+        assert_eq!(with.clone().with_scroll(&dev(true)).keys.len(), 3);
+        assert_eq!(scroll_directions(false), ["ScrollUp", "ScrollDown"]);
+        assert_eq!(scroll_directions(true).len(), 4);
     }
 
     #[test]

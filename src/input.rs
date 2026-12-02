@@ -1259,6 +1259,9 @@ impl RubixState {
                 let source = event.source();
                 let node = smithay::backend::input::Device::id(&Event::device(&event));
                 self.tag_axis_device(node);
+                if source == AxisSource::Wheel && self.capture_takes_scroll() {
+                    return;
+                }
 
                 let mut horizontal_amount = event
                     .amount(Axis::Horizontal)

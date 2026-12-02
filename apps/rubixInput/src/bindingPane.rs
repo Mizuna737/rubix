@@ -12,7 +12,7 @@ use crate::{
     chordMath::{canonical_mod, split_chord},
     clipboard::{compatible, is_entry_group, Clip},
     confirm::confirm,
-    model::{value_to_actions, KeyBindings, Row},
+    model::{scroll_directions, value_to_actions, KeyBindings, Row, SCROLL_KEY},
 };
 
 /// Every Paste button of the current rows with its row's group, so the clipboard can show or hide them.
@@ -143,7 +143,7 @@ impl BindingPane {
                         initial: Vec::new(),
                         fixed_target: None,
                         scopes: scopes.clone(),
-                        chord: Some(ChordSpec { key, mods: mods.clone(), device, edit: None, pointer: false }),
+                        chord: Some(ChordSpec { key, mods: mods.clone(), device, edit: None, pointer: false, choices: Vec::new() }),
                     });
                 });
                 line.append(&add);
@@ -152,20 +152,27 @@ impl BindingPane {
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                 head.set_hexpand(true);
                 line.append(&head);
-                for (label, key) in pointer_kinds(&rows) {
+                let kinds = if kb.physical == SCROLL_KEY {
+                    let horizontal = app.upgrade().is_some_and(|a| a.st.borrow().devices.iter().any(|d| Some(d.id) == kb.device && d.hwheel));
+                    let choices: Vec<String> = scroll_directions(horizontal).into_iter().map(str::to_owned).collect();
+                    vec![("Scroll", choices[0].clone(), choices)]
+                } else {
+                    pointer_kinds(&rows).into_iter().map(|(label, key)| (label, key, Vec::new())).collect()
+                };
+                for (label, key, choices) in kinds {
                     let add = gtk::Button::with_label(&format!("+ {label} with modifier"));
                     add.set_valign(gtk::Align::Center);
                     let (a, scopes, device) = (app.clone(), kb.scopes.clone(), kb.device);
                     add.connect_clicked(move |_| {
                         let Some(app) = a.upgrade() else { return };
                         actionEditor::open_chain(&app, ChainSpec {
-                            title: format!("Add {key} with modifier"),
+                            title: format!("Add {} with modifier", if choices.is_empty() { &key } else { label }),
                             trigger: key.clone(),
                             device,
                             initial: Vec::new(),
                             fixed_target: None,
                             scopes: scopes.clone(),
-                            chord: Some(ChordSpec { key: key.clone(), mods: Vec::new(), device, edit: None, pointer: true }),
+                            chord: Some(ChordSpec { key: key.clone(), mods: Vec::new(), device, edit: None, pointer: true, choices: choices.clone() }),
                         });
                     });
                     line.append(&add);
@@ -359,6 +366,7 @@ fn build_row(app: &Weak<App>, kb: &KeyBindings, row: &Row, pastes: &Pastes) -> g
                     mods,
                     device,
                     pointer: false,
+                    choices: Vec::new(),
                     edit: Some(ChordEdit { scope: row2.scope.clone(), source: src.clone(), actions: value_to_actions(&row2.value) }),
                 }),
             });

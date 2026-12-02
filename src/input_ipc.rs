@@ -31,6 +31,8 @@ const CAPTURE_MAX_MS: u64 = 60_000;
 /// A persistent capture ends after this long without a press.
 const CAPTURE_PERSISTENT_IDLE_MS: u64 = 300_000;
 const DEPTH_MIN_GAP: Duration = Duration::from_millis(16);
+/// Wheel events closer together than this belong to one capture.
+const SCROLL_BURST: Duration = Duration::from_millis(250);
 
 // ---- action catalog ----
 
@@ -378,6 +380,7 @@ pub(crate) struct InputIpc {
     held: HashSet<(Option<u32>, u16)>,
     /// A real modifier press a non-chord capture swallowed but has not yet resolved.
     pending_mod: Option<PendingMod>,
+    last_scroll: Option<Instant>,
     pub(crate) results: Vec<(u64, CaptureOutcome)>,
     pub(crate) events: Vec<InputEvt>,
     /// Union of what subscribers want, refreshed every loop cycle (see main.rs).
@@ -483,6 +486,9 @@ impl RubixState {
         if device.is_some_and(|id| self.devices.get(id).is_none()) {
             return Err(format!("no device {}", device.unwrap_or(0)));
         }
+        if physical == learn_rows::SCROLL_KEY {
+            return self.ipc_scroll_bindings(device);
+        }
         let physical_code = key_code(physical).ok_or_else(|| format!("unknown key '{physical}'"))?;
         let code = match key {
             Some(k) => key_code(k).ok_or_else(|| format!("unknown key '{k}'"))?,
@@ -506,8 +512,34 @@ impl RubixState {
             && self.config.bindings.key_setup(facts.as_ref(), code, &smithay::input::keyboard::ModifiersState::default(), 0, &[], axis).is_some();
         let note = chord_note(&name, gesture_owned, remapped_to.as_deref());
         let rows = learn_rows::build_rows(&raw, &prov, &layers, &applies, &sel).into_iter().map(|r| row_view(r, &raw, note.as_deref())).collect();
-        let chain = learn_rows::scope_chain_full(&raw, &layers, &applies);
-        let scopes = chain
+        let scopes = self.scope_views(&raw, &prov, &layers, &applies);
+        let timing = &self.config.bindings.analog_timing;
+        let analog = axis.then(|| AnalogView {
+            hold_ms: timing.hold_ms_per_key.get(&code).copied().unwrap_or(timing.hold_ms),
+            hold_ms_overridden: timing.hold_ms_per_key.contains_key(&code),
+            hysteresis: timing.per_key.get(&code).copied().unwrap_or(timing.hysteresis),
+            hysteresis_overridden: timing.per_key.contains_key(&code),
+        });
+        Ok(KeyBindingsView { device, physical: physical.to_owned(), key: name, button, axis, rows, scopes, analog, modifiers: self.config.bindings.mods.names().to_vec() })
+    }
+
+    /// The wheel's rows: a button-like key with only pointer rows.
+    fn ipc_scroll_bindings(&self, device: Option<u32>) -> Result<KeyBindingsView, String> {
+        let id = device.ok_or("the scroll wheel belongs to a device")?;
+        let horizontal = self.devices.get(id).ok_or_else(|| format!("no device {id}"))?.hwheel;
+        let (_, raw, prov) = crate::config::load_raw_sources().ok_or("there is no config directory to read bindings from")?;
+        let facts = device_facts(&self.devices, device);
+        let applies = |text: &str| BindingSelector::parse(text).is_some_and(|s| facts.as_ref().is_some_and(|f| s.matches(f)));
+        let layers = self.active_layer_refs();
+        let rows = learn_rows::build_scroll_rows(&raw, &prov, &layers, &applies, horizontal).into_iter().map(|r| row_view(r, &raw, None)).collect();
+        let scopes = self.scope_views(&raw, &prov, &layers, &applies);
+        let name = learn_rows::SCROLL_KEY.to_owned();
+        Ok(KeyBindingsView { device, physical: name.clone(), key: name, button: true, axis: false, rows, scopes, analog: None, modifiers: self.config.bindings.mods.names().to_vec() })
+    }
+
+    fn scope_views(&self, raw: &toml::Table, prov: &learn_rows::Provenance, layers: &[learn_rows::LayerRef], applies: &dyn Fn(&str) -> bool) -> Vec<ScopeView> {
+        let chain = learn_rows::scope_chain_full(raw, layers, applies);
+        chain
             .scopes
             .iter()
             .enumerate()
@@ -520,15 +552,7 @@ impl RubixState {
                 visible: i < chain.visible,
                 file: prov.get(&s.table.join(".")).map(|f| f.display().to_string()),
             })
-            .collect();
-        let timing = &self.config.bindings.analog_timing;
-        let analog = axis.then(|| AnalogView {
-            hold_ms: timing.hold_ms_per_key.get(&code).copied().unwrap_or(timing.hold_ms),
-            hold_ms_overridden: timing.hold_ms_per_key.contains_key(&code),
-            hysteresis: timing.per_key.get(&code).copied().unwrap_or(timing.hysteresis),
-            hysteresis_overridden: timing.per_key.contains_key(&code),
-        });
-        Ok(KeyBindingsView { device, physical: physical.to_owned(), key: name, button, axis, rows, scopes, analog, modifiers: self.config.bindings.mods.names().to_vec() })
+            .collect()
     }
 
     // ---- writes ----
@@ -913,6 +937,26 @@ impl RubixState {
         }
         self.input_ipc.held.insert((device, code));
         let name = key_name(code).map(str::to_owned);
+        self.capture_done(CaptureOutcome { status: CaptureStatus::Captured, device, physical: name.clone(), key: name, sym: None, button: true, modifiers: Vec::new() });
+        true
+    }
+
+    /// A wheel notch while a plain capture listens: it names the wheel of the device it came from.
+    /// True when the capture ate it. Notches over the capturing app's own window pass through
+    /// (as do all of them when it has no pid to recognize), and a burst reports once.
+    pub(crate) fn capture_takes_scroll(&mut self) -> bool {
+        let device = self.input_device.as_ref().and_then(|d| d.device);
+        let plain = self.input_ipc.capture.as_ref().is_some_and(|c| !c.chord);
+        if device.is_none() || !plain || !self.capture_active() || self.input_ipc.pending_mod.is_some() || self.pointer_on_capturer(BTN_LEFT) {
+            return false;
+        }
+        let now = Instant::now();
+        if self.input_ipc.last_scroll.is_some_and(|t| now.duration_since(t) < SCROLL_BURST) {
+            self.input_ipc.last_scroll = Some(now);
+            return true;
+        }
+        self.input_ipc.last_scroll = Some(now);
+        let name = Some(learn_rows::SCROLL_KEY.to_owned());
         self.capture_done(CaptureOutcome { status: CaptureStatus::Captured, device, physical: name.clone(), key: name, sym: None, button: true, modifiers: Vec::new() });
         true
     }

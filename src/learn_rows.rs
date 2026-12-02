@@ -447,6 +447,23 @@ pub(crate) fn standard_triggers(button: Option<u16>, key_name: &str) -> Vec<(Str
     }
 }
 
+/// The schematic key standing for a device's scroll wheel; the app adds it, the wheel is not an evdev key.
+pub(crate) const SCROLL_KEY: &str = "Scroll";
+
+/// The scroll slots a wheel offers: up and down, plus left and right on a horizontal wheel.
+pub(crate) fn scroll_triggers(horizontal: bool) -> Vec<(String, Group)> {
+    let names: &[&str] = if horizontal { &["ScrollUp", "ScrollDown", "ScrollLeft", "ScrollRight"] } else { &["ScrollUp", "ScrollDown"] };
+    names.iter().map(|n| ((*n).to_owned(), Group::Pointer)).collect()
+}
+
+/// Every scroll binding in force for the device, bound or not, with its modifiers and scope.
+pub(crate) fn build_scroll_rows(raw: &toml::Table, prov: &Provenance, layers: &[LayerRef], applies: &dyn Fn(&str) -> bool, horizontal: bool) -> Vec<Row> {
+    let chain = scope_chain_full(raw, layers, applies);
+    let names = ["scrollup", "scrolldown", "scrollleft", "scrollright"].map(str::to_owned).to_vec();
+    let rows = collect_rows(raw, prov, chain.visible(), &KeyQuery { names, vmod: None });
+    with_standard_slots(rows, scroll_triggers(horizontal))
+}
+
 fn named_button(code: u16) -> Option<&'static str> {
     use crate::pointer_bindings::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
     match code {

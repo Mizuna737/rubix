@@ -29,6 +29,8 @@ pub struct ChordSpec {
     pub edit: Option<ChordEdit>,
     /// A pointer trigger: the key is a button's click or drag, not something to record.
     pub pointer: bool,
+    /// Pointer keys to choose between (the scroll directions); empty when `key` is fixed.
+    pub choices: Vec<String>,
 }
 
 pub struct ChordUi {
@@ -37,6 +39,7 @@ pub struct ChordUi {
     scope_dd: Option<gtk::DropDown>,
     scopes: Vec<Scope>,
     spec: ChordSpec,
+    key_of: Rc<dyn Fn() -> String>,
     recording: Rc<Cell<bool>>,
 }
 
@@ -57,6 +60,19 @@ impl ChordUi {
         let heading = gtk::Label::new(None);
         heading.set_xalign(0.0);
         root.append(&heading);
+        let choice_dd = (!spec.choices.is_empty()).then(|| {
+            let labels: Vec<&str> = spec.choices.iter().map(String::as_str).collect();
+            let dd = gtk::DropDown::from_strings(&labels);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row.append(&gtk::Label::new(Some("Direction")));
+            row.append(&dd);
+            root.append(&row);
+            dd
+        });
+        let key_of: Rc<dyn Fn() -> String> = {
+            let (choices, fixed, choice_dd) = (spec.choices.clone(), spec.key.clone(), choice_dd.clone());
+            Rc::new(move || choice_dd.as_ref().and_then(|d| choices.get(d.selected() as usize).cloned()).unwrap_or_else(|| fixed.clone()))
+        };
 
         let toggle_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         toggle_row.append(&gtk::Label::new(Some("Modifiers")));
@@ -96,15 +112,19 @@ impl ChordUi {
             dd
         });
 
-        let ui = ChordUi { root, toggles, scope_dd, scopes: scopes.to_vec(), spec, recording: Rc::new(Cell::new(false)) };
+        let ui = ChordUi { root, toggles, scope_dd, scopes: scopes.to_vec(), spec, key_of, recording: Rc::new(Cell::new(false)) };
         let refresh = {
-            let (heading, toggles, key) = (heading, ui.toggles.clone(), ui.spec.key.clone());
-            Rc::new(move || heading.set_text(&format!("Trigger  {}", build_chord(&active(&toggles), &key))))
+            let (heading, toggles, key_of) = (heading, ui.toggles.clone(), ui.key_of.clone());
+            Rc::new(move || heading.set_text(&format!("Trigger  {}", build_chord(&active(&toggles), &key_of()))))
         };
         refresh();
         for (_, t) in &ui.toggles {
             let r = refresh.clone();
             t.connect_toggled(move |_| r());
+        }
+        if let Some(dd) = &choice_dd {
+            let r = refresh.clone();
+            dd.connect_selected_notify(move |_| r());
         }
         {
             let (app, toggles, status, recording, key) = (Rc::downgrade(app), ui.toggles.clone(), status, ui.recording.clone(), ui.spec.key.clone());
@@ -142,7 +162,7 @@ impl ChordUi {
     }
 
     pub fn trigger(&self) -> String {
-        build_chord(&active(&self.toggles), &self.spec.key)
+        build_chord(&active(&self.toggles), &(self.key_of)())
     }
 
     /// Stop an unfinished recording (the dialog is closing).

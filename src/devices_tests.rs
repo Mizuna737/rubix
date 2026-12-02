@@ -108,3 +108,10 @@ fn every_interface_of_one_usb_device_shares_a_directory() {
     assert!(usb_device_dir(a).is_some());
     assert!(usb_device_dir(Path::new("/sys/devices/virtual/input/input49/event266")).is_none());
 }
+
+#[test]
+fn rel_bitmap_words_read_most_significant_first() {
+    assert!(rel_bit("143", 8) && rel_bit("143", 6) && !rel_bit("143", 11));
+    assert!(rel_bit("1 0000000000000000", 64) && !rel_bit("1 0000000000000000", 0));
+    assert!(!rel_bit("", 0) && !rel_bit("143", 64));
+}

@@ -68,6 +68,7 @@ button:hover { border-color: @accent@; }
 button:checked, button.suggested-action { background: @accent@; color: @bg@; border-color: @accent@; }
 button.keyCap { min-width: 0; min-height: 0; padding: 0 2px; font-size: 90%; }
 button.keyCap.round, button.keyCap.wheel { border-radius: 999px; }
+button.keyCap.scroll { border-radius: 999px; border-style: dashed; }
 button.keyCap.analog { border-bottom: 3px solid @accent@; }
 button.keyCap.pressed { background: @accent@; color: @bg@; }
 button.keyCap.selected { border: 2px solid @accent@; }

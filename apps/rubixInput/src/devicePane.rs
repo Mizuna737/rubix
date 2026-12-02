@@ -11,7 +11,7 @@ use gtk::prelude::*;
 use crate::{
     app::App,
     layoutEditor::{LayoutEditor, UNIT},
-    model::{Device, Schematic},
+    model::{Device, Schematic, SCROLL_KEY},
 };
 
 fn fill(list: &gtk::ListBox, devices: &[&Device]) -> Vec<u32> {
@@ -202,6 +202,9 @@ impl DevicePane {
                 "Round" => button.add_css_class("round"),
                 "Wheel" => button.add_css_class("wheel"),
                 _ => {}
+            }
+            if k.key == SCROLL_KEY {
+                button.add_css_class("scroll");
             }
             if k.analog {
                 button.add_css_class("analog");

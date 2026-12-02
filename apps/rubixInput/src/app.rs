@@ -346,11 +346,16 @@ impl App {
                     return;
                 }
                 let parsed = Schematic::from_json(line);
-                let schematic = match (parsed, st.devices.iter().find(|d| d.id == id)) {
+                let device = st.devices.iter().find(|d| d.id == id).cloned();
+                let schematic = match (parsed, &device) {
                     (Some(s), _) if s.has_profile => s,
                     (_, Some(d)) => Schematic::fallback(d),
                     (Some(s), None) => s,
                     (None, None) => return,
+                };
+                let schematic = match &device {
+                    Some(d) => schematic.with_scroll(d),
+                    None => schematic,
                 };
                 self.devices.set_schematic(&self.me, &schematic);
                 st.schematic = Some(schematic);

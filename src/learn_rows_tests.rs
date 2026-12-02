@@ -296,3 +296,35 @@ fn depth_suffixes_group_with_their_plain_gesture_and_axis_keys_offer_a_new_slot(
     let rows = build_rows(&raw(), &prov(), &[], &tartarus, &sel(KEY_1, KEY_1, "1"));
     assert!(!rows.iter().any(|r| r.trigger.is_empty()));
 }
+
+#[test]
+fn scroll_rows_gather_device_and_global_bindings_and_offer_the_missing_slots() {
+    let raw: toml::Table = toml::from_str(
+        r#"
+        [keybinds]
+        "Super+ScrollUp" = "ToggleMap"
+        [keybinds.device."1b1c:2b00"]
+        "M5+ScrollDown" = "StackNextWrapping"
+        "M5+ScrollUp" = "StackPrevWrapping"
+        "#,
+    )
+    .unwrap();
+    let mut prov = Provenance::new();
+    for key in ["keybinds.Super+ScrollUp", "keybinds.device.1b1c:2b00.M5+ScrollDown", "keybinds.device.1b1c:2b00.M5+ScrollUp"] {
+        prov.insert(key.into(), PathBuf::from("input.toml"));
+    }
+    let mouse = |sel: &str| sel == "1b1c:2b00";
+    let bound = |rows: &[Row]| rows.iter().filter(|r| r.source.is_some()).map(|r| r.trigger.clone()).collect::<Vec<_>>();
+
+    let rows = build_scroll_rows(&raw, &prov, &[], &mouse, false);
+    assert_eq!(bound(&rows).len(), 3);
+    assert!(rows.iter().all(|r| r.group == Group::Pointer));
+    let slots: Vec<&str> = rows.iter().filter(|r| r.source.is_none()).map(|r| r.trigger.as_str()).collect();
+    assert_eq!(slots, ["ScrollUp", "ScrollDown"]);
+    assert!(rows.iter().any(|r| r.scope == "global" && r.trigger == "Super+ScrollUp"));
+
+    let wide = build_scroll_rows(&raw, &prov, &[], &mouse, true);
+    assert_eq!(wide.iter().filter(|r| r.source.is_none()).count(), 4);
+    let other = build_scroll_rows(&raw, &prov, &[], &|_| false, false);
+    assert_eq!(bound(&other), ["Super+ScrollUp"]);
+}
