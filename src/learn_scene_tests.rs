@@ -6,7 +6,7 @@ fn key(x: f32, y: f32, w: f32, h: f32) -> ProfileKey {
 }
 
 fn profile(keys: Vec<ProfileKey>) -> DeviceProfile {
-    DeviceProfile { name: "t".into(), kind: DeviceKind::Keypad, ids: vec![], name_contains: None, keys, axes: vec![], user: false }
+    DeviceProfile { name: "t".into(), kind: DeviceKind::Keypad, ids: vec![], name_contains: None, keys, axes: vec![], user: false, path: None }
 }
 
 #[test]

@@ -1871,6 +1871,18 @@ impl RubixState {
         }
     }
 
+    /// Reload device profiles from disk and re-point devices and analog state at them.
+    pub(crate) fn reload_device_profiles(&mut self) -> Vec<String> {
+        let (profiles, problems) = crate::device_profile::DeviceProfiles::load(crate::config::config_dir().as_deref());
+        self.device_profiles = profiles;
+        self.rematch_device_profiles();
+        // New profiles may declare axes for devices already plugged in, and the
+        // points in force came from the old bindings.
+        self.reset_analog_points();
+        self.analog_rescan();
+        problems
+    }
+
     /// Hot-reload keybinds from the user config file. Only the keybind set is
     /// swapped; `visible_columns` is structural (it seeds the monitor's fixed
     /// column slots at startup), so a live change is logged and ignored until a
@@ -1919,14 +1931,7 @@ impl RubixState {
         // Held keys keep the target recorded at press time, so swapping the
         // table mid-press cannot strand a key.
         self.config.remap = new.remap;
-        let (profiles, profile_problems) = crate::device_profile::DeviceProfiles::load(crate::config::config_dir().as_deref());
-        problems.extend(profile_problems);
-        self.device_profiles = profiles;
-        self.rematch_device_profiles();
-        // New profiles may declare axes for devices already plugged in, and the
-        // points in force came from the old bindings.
-        self.reset_analog_points();
-        self.analog_rescan();
+        problems.extend(self.reload_device_profiles());
         self.config.animation_duration = new.animation_duration;
         if new.stack_animation.stack_switch == crate::config::StackSwitch::None {
             self.stack_anims.clear();

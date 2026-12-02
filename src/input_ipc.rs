@@ -17,7 +17,7 @@ use smithay::input::keyboard::xkb;
 use smithay::input::keyboard::Keycode;
 
 use crate::config_writeback::{apply_to_file, apply_to_new_file, camel_case, file_stem, Edit, WritebackError};
-use crate::device_profile::{DeviceKind, DeviceProfile, KeyShape};
+use crate::device_profile::{suggest_profile, AxisData, DeviceKind, DeviceProfile, KeyShape, ProfileData};
 use crate::evdev_keys::{key_code, key_name};
 use crate::input::NavAction;
 use crate::input_bindings::{device_facts, BindingSelector};
@@ -94,6 +94,28 @@ fn schematic_keys(profile: &DeviceProfile) -> Vec<SchematicKey> {
             analog: profile.axes.iter().any(|a| a.key_code == k.code),
         })
         .collect()
+}
+
+#[derive(Serialize)]
+pub(crate) struct DeviceProfileView {
+    device: u32,
+    /// The profile in force; null when the device has none.
+    profile: Option<ProfileData>,
+    /// `builtin`, the user file's path, or null with no profile.
+    source: Option<String>,
+    /// A built-in profile exists for this device (what "reset" falls back to).
+    builtin: bool,
+    /// A starting point when there is no profile: the keys seen so far.
+    suggested: Option<ProfileData>,
+}
+
+/// File stem for a saved profile: the request's `file`, else the file already in force, else the camelCase name.
+fn profile_stem(file: Option<&str>, current: Option<&Path>, name: &str) -> Result<String, String> {
+    if let Some(f) = file {
+        return file_stem(f).ok_or_else(|| format!("'{f}' is not a usable file name"));
+    }
+    let existing = current.and_then(|p| p.file_stem()).and_then(|s| s.to_str());
+    Ok(existing.map_or_else(|| camel_case(name), str::to_owned))
 }
 
 // ---- key rows ----
@@ -384,6 +406,23 @@ impl RubixState {
         })
     }
 
+    pub(crate) fn ipc_device_profile(&self, device: u32) -> Result<DeviceProfileView, String> {
+        let d = self.devices.get(device).ok_or_else(|| format!("no device {device}"))?;
+        let profile = self.device_profiles.find(d.vendor, d.product, &d.name);
+        let builtin = self.device_profiles.builtin_for(d.vendor, d.product, &d.name).is_some();
+        let suggested = profile.is_none().then(|| {
+            let keys: Vec<String> = d.seen_keys.iter().filter_map(|c| key_name(*c)).map(str::to_owned).collect();
+            suggest_profile(&d.name, d.vendor, d.product, &keys, d.keyboard, d.pointer)
+        });
+        Ok(DeviceProfileView {
+            device,
+            profile: profile.map(ProfileData::from_profile),
+            source: profile.map(|p| p.path.as_ref().map_or_else(|| "builtin".to_owned(), |p| p.display().to_string())),
+            builtin,
+            suggested,
+        })
+    }
+
     pub(crate) fn ipc_key_bindings(&self, device: Option<u32>, physical: &str, key: Option<&str>, sym: Option<&str>, button: bool) -> Result<KeyBindingsView, String> {
         if device.is_some_and(|id| self.devices.get(id).is_none()) {
             return Err(format!("no device {}", device.unwrap_or(0)));
@@ -546,6 +585,60 @@ impl RubixState {
         };
         let res = apply_to_new_file(&dir, &stem, &header, &table, &Edit::Set { key: trigger, value: &value });
         Ok(Self::settled_new(res, &dir, trigger))
+    }
+
+    /// Write `<config>/devices/<stem>.toml` for a device and reload profiles. Built-ins are compiled in and never touched.
+    pub(crate) fn ipc_set_device_profile(&mut self, device: u32, profile: ProfileData, file: Option<&str>) -> Result<WriteReport, String> {
+        let d = self.devices.get(device).ok_or_else(|| format!("no device {device}"))?;
+        let (vendor, product, dev_name) = (d.vendor, d.product, d.name.clone());
+        let problems = profile.problems();
+        if !problems.is_empty() {
+            return Ok(WriteReport { ok: false, message: "the profile is not valid".to_owned(), file: None, problems, needs_file: None });
+        }
+        let current = self.device_profiles.find(vendor, product, &dev_name);
+        let axes: Vec<AxisData> = profile
+            .axes
+            .clone()
+            .unwrap_or_else(|| current.map(|p| ProfileData::from_profile(p).axes.unwrap_or_default()).unwrap_or_default());
+        let current_path = current.and_then(|p| p.path.clone());
+        let dir = crate::config::config_dir().ok_or("there is no config directory to write to")?;
+        let devices_dir = dir.join("devices");
+        let stem = profile_stem(file, current_path.as_deref(), &profile.name)?;
+        let path = devices_dir.join(format!("{stem}.toml"));
+        let shown = format!("devices/{stem}.toml");
+        if path.exists() && current_path.as_deref() != Some(path.as_path()) {
+            return Ok(WriteReport::failed(format!("{shown} already exists and is not this device's profile")));
+        }
+        let text = profile.to_toml(&axes)?;
+        let tmp = devices_dir.join(format!(".{stem}.toml.tmp"));
+        let written = std::fs::create_dir_all(&devices_dir)
+            .and_then(|()| std::fs::write(&tmp, text))
+            .and_then(|()| std::fs::rename(&tmp, &path));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(WriteReport::failed(format!("could not write {shown}: {e}")));
+        }
+        let problems = self.reload_device_profiles();
+        Ok(WriteReport { ok: true, message: format!("Saved {shown}"), file: Some(shown), problems, needs_file: None })
+    }
+
+    /// Remove the user profile in force for a device, falling back to the built-in one.
+    pub(crate) fn ipc_delete_device_profile(&mut self, device: u32) -> Result<WriteReport, String> {
+        let d = self.devices.get(device).ok_or_else(|| format!("no device {device}"))?;
+        let path = self.device_profiles.find(d.vendor, d.product, &d.name).and_then(|p| p.path.clone());
+        let Some(path) = path else {
+            return Ok(WriteReport::failed("this device has no user profile".to_owned()));
+        };
+        let in_devices_dir = crate::config::config_dir().is_some_and(|dir| path.parent() == Some(dir.join("devices").as_path()));
+        if !in_devices_dir {
+            return Ok(WriteReport::failed("the profile is not in the config devices directory".to_owned()));
+        }
+        let shown = path.file_name().map_or_else(String::new, |n| format!("devices/{}", n.to_string_lossy()));
+        if let Err(e) = std::fs::remove_file(&path) {
+            return Ok(WriteReport::failed(format!("could not remove {shown}: {e}")));
+        }
+        let problems = self.reload_device_profiles();
+        Ok(WriteReport { ok: true, message: format!("Removed {shown}"), file: Some(shown), problems, needs_file: None })
     }
 
     /// Set (or, with `value` null, remove) one per-key analog knob in `[analog.key.<key>]`.

@@ -128,6 +128,21 @@ axis to the key (it can have `Press@N`/`Release@N`/`Hold@N`/`Tap@N` depth
 slots and the two analog knobs). With no profile: `profile` and `kind` null,
 `keys` empty, `name` is the device name. Unknown device: error.
 
+### get_device_profile, set_device_profile, delete_device_profile
+
+Request `{"type":"get_device_profile","device":1}`. Reply:
+
+```json
+{"type":"device_profile","device":1,"source":"builtin","builtin":true,"suggested":null,
+ "profile":{"ids":["1532:0244"],"name":"Razer Tartarus Pro","kind":"Keypad","name_contains":null,
+  "keys":[{"key":"1","x":0.0,"y":0.0,"w":1.0,"h":1.0,"shape":"Rect","label":null}],
+  "axes":[{"code":27,"key":"1"}]}}
+```
+
+`source` is `builtin`, the user file's absolute path, or null when the device has no profile; then `profile` is null and `suggested` is a starting profile (the device's `seen_keys` in rows of 8, `ids` = its vendor:product, `name` = the device name, `kind` Keyboard / Mouse / Other from its capabilities). `builtin` is true when a built-in profile exists for the device (what deleting the user file falls back to). `ids` are `vvvv:pppp` hex; `kind` and `shape` as in `get_device_schematic`; `axes` are the profile's `[[axis]]` entries exactly.
+
+`{"type":"set_device_profile","device":1,"profile":{...},"file":null}` writes `<config>/devices/<file>.toml` and reloads profiles like a config reload. `profile` has the shape above; `axes` omitted or null keeps the device's current axes, an array replaces them. `file` is a stem (`.toml` optional); when omitted the file already in force for the device is rewritten, else the camelCase name is used. An existing file that is not this device's current profile is never overwritten, and built-ins are never touched. The file is written atomically. Validation (every problem returned, nothing written): non-empty name, ids `vendor:product` hex of at most 4 digits each, at least one id or `name_contains`, known and unique keys (aliases count as the same key), `w`/`h` above 0 and at most 20, finite positions, unique axis codes. Reply is a `write_result` (`file` is `devices/<stem>.toml`; `problems` hold either the validation failures with `ok` false, or config problems found on reload). `{"type":"delete_device_profile","device":1}` removes the user file in force (`ok` false with no user profile) and reloads; the built-in, if any, takes over again. Unknown device: error.
+
 ### get_key_bindings
 
 Request (a physical key; omit `key` when there is no remap, `sym` when unknown, `button` true for a pointer button):

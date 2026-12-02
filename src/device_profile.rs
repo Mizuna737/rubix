@@ -8,7 +8,7 @@
 //! The config loader skips that directory (see `config_loader::walk`), so a
 //! profile is never mistaken for config.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -73,6 +73,8 @@ pub struct DeviceProfile {
     /// Axis -> key mapping for devices that report depth as ABS axes.
     pub axes: Vec<ProfileAxis>,
     pub user: bool,
+    /// The file a user profile was loaded from.
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +169,7 @@ impl DeviceProfile {
             keys,
             axes,
             user,
+            path: None,
         })
     }
 
@@ -204,7 +207,8 @@ impl DeviceProfiles {
                 let source = path.display().to_string();
                 match std::fs::read_to_string(&path) {
                     Ok(text) => {
-                        if let Some(p) = DeviceProfile::parse(&text, true, &mut problems, &source) {
+                        if let Some(mut p) = DeviceProfile::parse(&text, true, &mut problems, &source) {
+                            p.path = Some(path.clone());
                             profiles.push(p);
                         }
                     }
@@ -233,6 +237,172 @@ impl DeviceProfiles {
 
     pub fn all(&self) -> &[DeviceProfile] {
         &self.profiles
+    }
+
+    /// The built-in profile that would describe the device without any user file.
+    pub fn builtin_for(&self, vendor: u16, product: u16, name: &str) -> Option<&DeviceProfile> {
+        self.profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.user && p.matches(vendor, product, name))
+            .max_by_key(|(i, p)| (p.name_contains.is_some(), *i))
+            .map(|(_, p)| p)
+    }
+}
+
+/// Largest key width or height a profile may declare, in key units.
+const MAX_KEY_SIZE: f32 = 20.0;
+
+#[derive(Clone, Debug, PartialEq, Deserialize, serde::Serialize)]
+pub struct KeyData {
+    pub key: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "one")]
+    pub w: f32,
+    #[serde(default = "one")]
+    pub h: f32,
+    #[serde(default)]
+    pub shape: KeyShape,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, serde::Serialize)]
+pub struct AxisData {
+    pub code: u16,
+    pub key: String,
+}
+
+/// A profile as exchanged over IPC and written to a user file. `axes: None`
+/// on a request means "keep the device's current axes".
+#[derive(Clone, Debug, PartialEq, Deserialize, serde::Serialize)]
+pub struct ProfileData {
+    #[serde(default)]
+    pub ids: Vec<String>,
+    pub name: String,
+    #[serde(default)]
+    pub kind: DeviceKind,
+    #[serde(default)]
+    pub name_contains: Option<String>,
+    #[serde(default)]
+    pub keys: Vec<KeyData>,
+    #[serde(default)]
+    pub axes: Option<Vec<AxisData>>,
+}
+
+impl ProfileData {
+    pub fn from_profile(p: &DeviceProfile) -> ProfileData {
+        ProfileData {
+            ids: p.ids.iter().map(|(v, d)| format!("{v:04x}:{d:04x}")).collect(),
+            name: p.name.clone(),
+            kind: p.kind,
+            name_contains: p.name_contains.clone(),
+            keys: p
+                .keys
+                .iter()
+                .map(|k| KeyData { key: k.key.clone(), x: k.x, y: k.y, w: k.w, h: k.h, shape: k.shape, label: k.label.clone() })
+                .collect(),
+            axes: Some(p.axes.iter().map(|a| AxisData { code: a.abs_code, key: a.key.clone() }).collect()),
+        }
+    }
+
+    /// Every reason this profile cannot be saved; empty when it can.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.name.trim().is_empty() {
+            out.push("name is empty".to_owned());
+        }
+        for id in &self.ids {
+            let well_formed = id.split_once(':').is_some_and(|(v, p)| {
+                (1..=4).contains(&v.trim().len()) && (1..=4).contains(&p.trim().len()) && parse_usb_id(id).is_some()
+            });
+            if !well_formed {
+                out.push(format!("id '{id}' is not 'vendor:product' in hex"));
+            }
+        }
+        if self.ids.is_empty() && self.name_contains.as_deref().is_none_or(|n| n.trim().is_empty()) {
+            out.push("needs at least one id or name_contains".to_owned());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for k in &self.keys {
+            match key_code(&k.key) {
+                None => out.push(format!("unknown key '{}'", k.key)),
+                Some(code) if !seen.insert(code) => out.push(format!("key '{}' appears twice", k.key)),
+                Some(_) => {}
+            }
+            if !k.x.is_finite() || !k.y.is_finite() {
+                out.push(format!("key '{}' has a position that is not a number", k.key));
+            }
+            if !(k.w > 0.0 && k.w <= MAX_KEY_SIZE && k.h > 0.0 && k.h <= MAX_KEY_SIZE) {
+                out.push(format!("key '{}' size must be above 0 and at most {MAX_KEY_SIZE}", k.key));
+            }
+        }
+        if let Some(axes) = &self.axes {
+            let mut codes = std::collections::HashSet::new();
+            for a in axes {
+                if key_code(&a.key).is_none() {
+                    out.push(format!("axis {} names unknown key '{}'", a.code, a.key));
+                }
+                if !codes.insert(a.code) {
+                    out.push(format!("axis {} is mapped twice", a.code));
+                }
+            }
+        }
+        out
+    }
+
+    /// The `devices/*.toml` text for this profile; `axes` are the ones to write.
+    pub fn to_toml(&self, axes: &[AxisData]) -> Result<String, String> {
+        #[derive(serde::Serialize)]
+        struct File<'a> {
+            ids: &'a [String],
+            name: &'a str,
+            kind: DeviceKind,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name_contains: Option<&'a str>,
+            key: &'a [KeyData],
+            axis: &'a [AxisData],
+        }
+        let file = File {
+            ids: &self.ids,
+            name: self.name.trim(),
+            kind: self.kind,
+            name_contains: self.name_contains.as_deref().filter(|n| !n.trim().is_empty()),
+            key: &self.keys,
+            axis: axes,
+        };
+        toml::to_string(&file).map_err(|e| e.to_string())
+    }
+}
+
+/// A starting profile for a device with none: its seen keys in rows of 8.
+pub fn suggest_profile(name: &str, vendor: u16, product: u16, keys: &[String], keyboard: bool, pointer: bool) -> ProfileData {
+    ProfileData {
+        ids: vec![format!("{vendor:04x}:{product:04x}")],
+        name: name.to_owned(),
+        kind: if keyboard {
+            DeviceKind::Keyboard
+        } else if pointer {
+            DeviceKind::Mouse
+        } else {
+            DeviceKind::Other
+        },
+        name_contains: None,
+        keys: keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| KeyData {
+                key: key.clone(),
+                x: (i % 8) as f32,
+                y: (i / 8) as f32,
+                w: 1.0,
+                h: 1.0,
+                shape: KeyShape::Rect,
+                label: None,
+            })
+            .collect(),
+        axes: Some(Vec::new()),
     }
 }
 

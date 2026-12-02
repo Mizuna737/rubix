@@ -63,3 +63,12 @@ fn chords_are_unreachable_when_the_key_is_remapped_away_or_owned_by_gestures() {
     assert_eq!(chord_note("tab", true, None).as_deref(), Some("tab on this device is handled by its gestures"));
     assert_eq!(chord_note("tab", true, Some("x")).as_deref(), Some("tab is remapped to x on this device"));
 }
+
+#[test]
+fn profile_file_stem_prefers_request_then_current_file_then_name() {
+    let cur = Path::new("/cfg/devices/myPad.toml");
+    assert_eq!(profile_stem(Some("other.toml"), Some(cur), "X").unwrap(), "other");
+    assert_eq!(profile_stem(None, Some(cur), "X").unwrap(), "myPad");
+    assert_eq!(profile_stem(None, None, "Razer Tartarus Pro").unwrap(), "razerTartarusPro");
+    assert!(profile_stem(Some("../x"), None, "X").is_err());
+}

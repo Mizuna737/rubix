@@ -163,6 +163,12 @@ enum Request {
     ListActions,
     // A device's profile layout; replies `Reply::DeviceSchematic`, or an error for an unknown id.
     GetDeviceSchematic { device: u32 },
+    // A device's profile as editable data plus where it came from; replies `Reply::DeviceProfile`.
+    GetDeviceProfile { device: u32 },
+    // Write the device's user profile file and reload profiles; replies `Reply::WriteResult`.
+    SetDeviceProfile { device: u32, profile: crate::device_profile::ProfileData, file: Option<String> },
+    // Remove the device's user profile file (built-in takes over); replies `Reply::WriteResult`.
+    DeleteDeviceProfile { device: u32 },
     // Everything bound to one key, with where each binding lives; replies `Reply::KeyBindings`.
     // `physical` is the key as pressed, `key` after remapping (default: `physical`), `sym` the
     // unmodified keysym name when chords for it may be written that way, `button` a pointer button.
@@ -201,6 +207,7 @@ enum Reply {
     Event(EventLine),
     Actions { actions: Vec<crate::input_ipc::ActionView> },
     DeviceSchematic(crate::input_ipc::SchematicView),
+    DeviceProfile(crate::input_ipc::DeviceProfileView),
     KeyBindings(crate::input_ipc::KeyBindingsView),
     WriteResult(crate::input_ipc::WriteReport),
     CaptureArmed { timeout_ms: u64 },
@@ -561,6 +568,11 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
             }
             Ok(Request::ListActions) => Reply::Actions { actions: crate::input_ipc::action_catalog() },
             Ok(Request::GetDeviceSchematic { device }) => data.ipc_schematic(device).map_or_else(error_reply, Reply::DeviceSchematic),
+            Ok(Request::GetDeviceProfile { device }) => data.ipc_device_profile(device).map_or_else(error_reply, Reply::DeviceProfile),
+            Ok(Request::SetDeviceProfile { device, profile, file }) => {
+                data.ipc_set_device_profile(device, profile, file.as_deref()).map_or_else(error_reply, Reply::WriteResult)
+            }
+            Ok(Request::DeleteDeviceProfile { device }) => data.ipc_delete_device_profile(device).map_or_else(error_reply, Reply::WriteResult),
             Ok(Request::GetKeyBindings { device, physical, key, sym, button }) => data
                 .ipc_key_bindings(device, &physical, key.as_deref(), sym.as_deref(), button)
                 .map_or_else(error_reply, Reply::KeyBindings),
