@@ -21,9 +21,19 @@ install -d -o "$userName" -g greeter -m 2750 "$greeterDir" "$greeterDir/config" 
 install -d -o greeter -g greeter -m 0755 /var/log/regreet
 install -d -o greeter -g greeter -m 0700 /var/cache/rubixGreeter
 
-install -m 0644 "$srcDir/config.toml" /etc/greetd/config.toml
+sed "s/@USER@/$userName/" "$srcDir/config.toml" >/etc/greetd/config.toml
+chmod 0644 /etc/greetd/config.toml
 install -m 0644 "$srcDir/pam.greetd" /etc/pam.d/greetd
 install -m 0755 "$srcDir/rubixSession" /usr/local/bin/rubixSession
+# The boot lock screen (separate repo); its PAM service checks the password and
+# unlocks the login keyring.
+loginDir=/home/$userName/Projects/rubixLogin
+if [[ -x $loginDir/target/release/rubixLogin ]]; then
+    install -m 0755 "$loginDir/target/release/rubixLogin" /usr/local/bin/rubixLogin
+    install -m 0644 "$loginDir/dist/pam.rubixLogin" /etc/pam.d/rubixlogin
+else
+    echo "warning: build $loginDir first (cargo build --release); the boot lock needs it" >&2
+fi
 install -d /usr/share/wayland-sessions
 install -m 0644 "$srcDir/rubix.desktop" /usr/share/wayland-sessions/rubix.desktop
 

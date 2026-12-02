@@ -1,12 +1,15 @@
 #!/bin/bash
-# Rubix login session launched by greetd. Not exec'd into rubix, so the
-# rubix-session.target stop below still runs when the compositor exits.
-# Re-enters a zsh login shell so the environment matches a tty1 login, with
-# RUBIX_SESSION=1 telling ~/.zprofile not to start its own launcher.
+# Rubix login session launched by greetd:
+#   rubixSession                  after a password login at the greeter
+#   rubixSession --start-locked   greetd's boot autologin; rubixLogin is the lock
+# Not exec'd into rubix, so the rubix-session.target stop below still runs when
+# the compositor exits. Re-enters a zsh login shell so the environment matches a
+# tty1 login, with RUBIX_SESSION=1 telling ~/.zprofile not to start its own
+# launcher.
 
 if [[ -z ${RUBIX_SESSION_INNER:-} ]]; then
     export RUBIX_SESSION=1 RUBIX_SESSION_INNER=1
-    exec zsh -l -c '/usr/local/bin/rubixSession'
+    exec zsh -l -c '/usr/local/bin/rubixSession "$@"' rubixSession "$@"
 fi
 
 logDir=$HOME/.cache/rubix
@@ -16,8 +19,31 @@ for n in {9..1}; do
 done
 [[ -f $logDir/session.log ]] && mv "$logDir/session.log" "$logDir/session.log.1"
 
-"$HOME/Projects/rubix/target/release/rubix" 2>&1 | tee "$logDir/session.log"
+switchFile=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rubix/switchSession
+rm -f "$switchFile"
+
+"$HOME/Projects/rubix/target/release/rubix" "$@" 2>&1 | tee "$logDir/session.log"
 status=${PIPESTATUS[0]}
 (( status != 0 )) && cp "$logDir/session.log" "$logDir/crashes/session-$(date +%Y%m%d-%H%M%S).log"
 systemctl --user stop rubix-session.target 2>/dev/null
-exit "$status"
+
+# rubixLogin asked for another session (already authenticated) or another user.
+[[ -f $switchFile ]] || exit "$status"
+switchValue() { sed -n "s/^$1 *= *\"\(.*\)\"$/\1/p" "$switchFile" | head -1; }
+kind=$(switchValue kind)
+cmd=$(switchValue exec)
+rm -f "$switchFile"
+# A different user (or anything unreadable) ends the session; greetd then shows
+# the ReGreet greeter.
+[[ -n $cmd ]] || exit 0
+unset RUBIX_SESSION RUBIX_SESSION_INNER
+case $kind in
+    wayland) exec zsh -c "$cmd" ;;
+    x11)
+        read -r client clientArgs <<<"$cmd"
+        client=$(command -v "$client") || exit 1
+        # shellcheck disable=SC2086 # Exec arguments are word-split on purpose
+        exec startx "$client" $clientArgs -- "vt${XDG_VTNR:-1}" -keeptty
+        ;;
+esac
+exit 1
