@@ -6,8 +6,9 @@
 # Rubix default configuration.
 # Copy to $XDG_CONFIG_HOME/rubix/config.toml (or ~/.config/rubix/config.toml) to override.
 
-# Commands run once, via `sh -c`, after the compositor is up (Wayland socket
-# published + XWayland ready). The Rubix equivalent of AwesomeWM's autorun.
+# Commands run once, via `sh -c`, as soon as the Wayland socket is published.
+# DISPLAY is already set: X11 apps started here wait for XWayland to finish
+# starting rather than failing. The Rubix equivalent of AwesomeWM's autorun.
 # Here: import the compositor env into the systemd --user environment and start
 # the Rubix session target, which pulls in the notification daemon (mako),
 # clipboard (copyq), polkit agent, and teams-for-notif. The wallpaper is drawn

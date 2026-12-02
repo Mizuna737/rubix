@@ -529,11 +529,6 @@ pub struct RubixState {
     pub xwm: Option<X11Wm>,
     // Display number (e.g. `1` for `:1`), stored for logging/env once XWayland is ready.
     pub xdisplay: Option<u32>,
-    // Gates `data.config.startup` in the `Ready` handler to a single run.
-    // XWayland can now respawn after crashing (see XwmHandler::disconnected in
-    // xwayland.rs), so `Ready` firing a second time must NOT relaunch Max's
-    // entire startup set on top of his already-running session.
-    pub(crate) xwayland_started_once: bool,
     // Crash-loop guard for XWayland respawn: an immediate, repeated exit (bad
     // config, missing binary) must not spin the event loop respawning it
     // forever. Reset to 0 on the next successful `Ready`.
@@ -990,7 +985,6 @@ impl RubixState {
             xwayland_shell_state,
             xwm: None,
             xdisplay: None,
-            xwayland_started_once: false,
             xwayland_respawn_attempts: 0,
             xwayland_last_exit: None,
             shm_state,

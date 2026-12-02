@@ -205,7 +205,9 @@ fn init_config_watch(event_loop: &EventLoop<RubixState>) {
 /// evicting the dead server's windows, so it takes a bare `LoopHandle`
 /// rather than the `EventLoop` itself -- that's all a respawn from deep in
 /// an event callback has access to.
-pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, display_handle: &DisplayHandle) {
+/// Returns the X display number reserved at spawn: its listening sockets
+/// exist from this point, so X clients may connect (and block) before Ready.
+pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, display_handle: &DisplayHandle) -> Option<u32> {
     // Append, not truncate -- tracing already holds the same path open for
     // its own writer (see `open_log_file`), and a respawn must not stomp on
     // what it already wrote.
@@ -225,9 +227,10 @@ pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, displ
         Ok(pair) => pair,
         Err(e) => {
             tracing::warn!("failed to spawn XWayland ({e}); X11 app support disabled");
-            return;
+            return None;
         }
     };
+    let reserved_display = xwayland.display_number();
 
     let loop_handle = loop_handle.clone();
     let display_handle = display_handle.clone();
@@ -244,52 +247,18 @@ pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, displ
                     data.xdisplay = Some(display_number);
                     tracing::info!("startup: XWayland ready on :{display_number} at {:.3}s", since_start());
 
-                    // Push the live display number into the systemd --user
-                    // manager on EVERY Ready, respawns included. The startup
+                    // Pushed on EVERY Ready, respawns included: the startup
                     // command's `import-environment` only ever runs once, so a
                     // respawn onto a new display number (Xwayland is spawned
                     // with -terminate, so this is routine) left every session
                     // unit pointing at a dead server: teams-for-notif restarted
-                    // 1320 times overnight against a stale DISPLAY=:0. A
-                    // subprocess, not set_var -- Ready fires mid-event-loop
-                    // with other threads alive, where a global set_var is UB.
-                    let display = format!("DISPLAY=:{display_number}");
-                    let mut cmd = std::process::Command::new("systemctl");
-                    cmd.args(["--user", "set-environment", &display]);
-                    spawn_reaped(cmd);
-                    // Same value for D-Bus-activated services (portals, and
-                    // anything else launched by activation rather than by unit).
-                    let mut cmd = std::process::Command::new("dbus-update-activation-environment");
-                    cmd.args(["--systemd", &display]);
-                    spawn_reaped(cmd);
+                    // 1320 times overnight against a stale DISPLAY=:0.
+                    push_display_env(display_number);
                     // A clean Ready means the new server is up and stable enough
                     // to have started the WM -- forgive whatever rapid-exit count
                     // a prior crash burst left behind, so it doesn't count against
                     // a later, unrelated crash burst hours from now.
                     data.xwayland_respawn_attempts = 0;
-
-                    // Fire configured startup commands once ever, now that the
-                    // compositor is fully up: the Wayland socket is published
-                    // (children inherit WAYLAND_DISPLAY) and XWayland is ready
-                    // (DISPLAY set explicitly, as in NavAction::Spawn). Gated on
-                    // `xwayland_started_once` rather than relying on `Ready`
-                    // being one-shot: a crash-respawn (see XwmHandler::disconnected
-                    // in xwayland.rs) fires `Ready` again, and replaying the
-                    // startup set on top of Max's running session would relaunch
-                    // his whole session over itself.
-                    if !data.xwayland_started_once {
-                        data.xwayland_started_once = true;
-                        for command in &data.config.startup {
-                            let mut cmd = std::process::Command::new("sh");
-                            cmd.arg("-c").arg(command);
-                            cmd.env("DISPLAY", format!(":{display_number}"));
-                            // Newly launched apps pick up the current wallpaper
-                            // theme this way; see `RubixState::theme_env`.
-                            cmd.envs(data.theme_env.iter().cloned());
-                            spawn_reaped(cmd);
-                            tracing::info!("startup: ran startup command at {:.3}s: {command}", since_start());
-                        }
-                    }
                 }
                 Err(e) => {
                     tracing::warn!("failed to start X11 WM on XWayland :{display_number} ({e})");
@@ -302,8 +271,47 @@ pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, displ
     });
 
     match registered {
-        Ok(_) => tracing::info!("XWayland spawn requested"),
-        Err(e) => tracing::warn!("failed to register XWayland source ({e}); X11 app support disabled"),
+        Ok(_) => {
+            tracing::info!("XWayland spawn requested on :{reserved_display}");
+            Some(reserved_display)
+        }
+        Err(e) => {
+            tracing::warn!("failed to register XWayland source ({e}); X11 app support disabled");
+            None
+        }
+    }
+}
+
+/// Point the systemd --user manager and D-Bus activation at X display `n`.
+/// A subprocess, not set_var: this runs mid-event-loop with other threads
+/// alive, where a global set_var is UB.
+fn push_display_env(n: u32) {
+    let display = format!("DISPLAY=:{n}");
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["--user", "set-environment", &display]);
+    spawn_reaped(cmd);
+    // Same value for D-Bus-activated services (portals, and anything else
+    // launched by activation rather than by unit).
+    let mut cmd = std::process::Command::new("dbus-update-activation-environment");
+    cmd.args(["--systemd", &display]);
+    spawn_reaped(cmd);
+}
+
+/// Run the configured `startup` commands, once, right after the Wayland socket
+/// is published. Not tied to XWayland Ready: DISPLAY is known at spawn, and a
+/// respawn must never relaunch the whole session over itself. The startup
+/// wallpaper's theme is usually still decoding, so `theme_env` is often empty
+/// here; the theme file and `on_change` hook still follow when it lands.
+fn run_startup_commands(data: &RubixState, display: Option<u32>) {
+    for command in &data.config.startup {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(command);
+        if let Some(n) = display {
+            cmd.env("DISPLAY", format!(":{n}"));
+        }
+        cmd.envs(data.theme_env.iter().cloned());
+        spawn_reaped(cmd);
+        tracing::info!("startup: ran startup command at {:.3}s: {command}", since_start());
     }
 }
 
@@ -902,7 +910,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Problems noticed while parsing the config above. Deliberately deferred
     // rather than reported inline: at this point neither sink can receive
     // anything. The notification daemon is usually itself in the `startup` list
-    // (fired from the XWayland-ready hook below), and no IPC client has had a
+    // (fired once the socket is published, below), and no IPC client has had a
     // chance to connect, let alone subscribe. Reporting now would mean the one
     // diagnostic a user most needs -- "your config did not parse" -- is the one
     // guaranteed to be dropped. A few seconds is enough for both sinks to exist.
@@ -990,7 +998,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         since_start()
     );
 
-    init_xwayland(&event_loop.handle(), &data.display_handle);
+    let reserved_display = init_xwayland(&event_loop.handle(), &data.display_handle);
+    if let Some(n) = reserved_display {
+        push_display_env(n);
+    }
+    // Before the first dispatch, which renders the first frame and can block
+    // for seconds on a cold GL shader cache.
+    run_startup_commands(&data, reserved_display);
 
     init_config_watch(&event_loop);
 

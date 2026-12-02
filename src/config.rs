@@ -169,8 +169,10 @@ pub struct Config {
     pub remap: crate::remap::RemapConfig,
     pub animation_duration: Duration,
     /// Commands run once (via `sh -c`) after the compositor is up -- the Rubix
-    /// equivalent of AwesomeWM's autorun. Fired from the XWayland-ready hook so
-    /// children inherit WAYLAND_DISPLAY and get DISPLAY set (see main.rs).
+    /// equivalent of AwesomeWM's autorun. Fired once the Wayland socket is
+    /// published, so children inherit WAYLAND_DISPLAY and get DISPLAY set to
+    /// XWayland's display, which X clients can connect to before it is ready
+    /// (see main.rs).
     pub startup: Vec<String>,
     /// Per-connector output placement, resolved from `[[output]]` entries.
     /// Empty when the user config omits the section (or has no entries) --
