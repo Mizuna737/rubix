@@ -4180,6 +4180,35 @@ fn resolve_color(text: &str, fallback: Color32F) -> Color32F {
     }
 }
 
+/// A `StyleOverride` from raw values: `nits` is [border, effect] luminance, `flags` is
+/// [backdrop_tonemap, backdrop_blur, refract], `effect_knobs` is (speed, depth, fps).
+fn resolved_style(
+    color: Option<Color32F>,
+    nits: [Option<f32>; 2],
+    glow_margin: Option<u32>,
+    glow_falloff: Option<f32>,
+    opacity: Option<f32>,
+    flags: [Option<bool>; 3],
+    effect: Option<BorderEffect>,
+    effect_knobs: (Option<f32>, Option<f32>, Option<u32>),
+) -> StyleOverride {
+    StyleOverride {
+        color,
+        luminance_nits: nits[0].map(|n| resolve_luminance(Some(n))),
+        glow_margin,
+        glow_falloff,
+        opacity: opacity.map(resolve_opacity),
+        backdrop_tonemap: flags[0],
+        backdrop_blur: flags[1],
+        refract: flags[2],
+        effect,
+        effect_speed: effect_knobs.0.map(resolve_effect_speed),
+        effect_luminance_nits: nits[1].map(|n| resolve_luminance(Some(n))),
+        effect_depth: effect_knobs.1.map(resolve_effect_depth),
+        effect_fps: effect_knobs.2.map(resolve_effect_fps),
+    }
+}
+
 fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConfig {
     let active_fallback = parse_color(&default_active_color()).expect("built-in color parses");
     let inactive_fallback = parse_color(&default_inactive_color()).expect("built-in color parses");
@@ -4192,40 +4221,26 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
                 text.map(|c| resolve_color(&c, fallback))
             };
             BorderRule {
-                active: StyleOverride {
-                    color: color(r.active_color, active_fallback),
-                    luminance_nits: r.active_luminance_nits.map(|n| resolve_luminance(Some(n))),
-                    glow_margin: r.active_glow_margin,
-                    glow_falloff: r.glow_falloff,
-                    opacity: r.active_opacity.map(resolve_opacity),
-                    backdrop_tonemap: r.active_backdrop_tonemap,
-                    backdrop_blur: r.active_backdrop_blur,
-                    refract: r.active_refract,
-                    effect: r.active_effect,
-                    effect_speed: r.effect_speed.map(resolve_effect_speed),
-                    effect_luminance_nits: r
-                        .active_effect_luminance_nits
-                        .map(|n| resolve_luminance(Some(n))),
-                    effect_depth: r.effect_depth.map(resolve_effect_depth),
-                    effect_fps: r.effect_fps.map(resolve_effect_fps),
-                },
-                inactive: StyleOverride {
-                    color: color(r.inactive_color, inactive_fallback),
-                    luminance_nits: r.inactive_luminance_nits.map(|n| resolve_luminance(Some(n))),
-                    glow_margin: r.inactive_glow_margin,
-                    glow_falloff: r.glow_falloff,
-                    opacity: r.inactive_opacity.map(resolve_opacity),
-                    backdrop_tonemap: r.inactive_backdrop_tonemap,
-                    backdrop_blur: r.inactive_backdrop_blur,
-                    refract: r.inactive_refract,
-                    effect: r.inactive_effect,
-                    effect_speed: r.effect_speed.map(resolve_effect_speed),
-                    effect_luminance_nits: r
-                        .inactive_effect_luminance_nits
-                        .map(|n| resolve_luminance(Some(n))),
-                    effect_depth: r.effect_depth.map(resolve_effect_depth),
-                    effect_fps: r.effect_fps.map(resolve_effect_fps),
-                },
+                active: resolved_style(
+                    color(r.active_color, active_fallback),
+                    [r.active_luminance_nits, r.active_effect_luminance_nits],
+                    r.active_glow_margin,
+                    r.glow_falloff,
+                    r.active_opacity,
+                    [r.active_backdrop_tonemap, r.active_backdrop_blur, r.active_refract],
+                    r.active_effect,
+                    (r.effect_speed, r.effect_depth, r.effect_fps),
+                ),
+                inactive: resolved_style(
+                    color(r.inactive_color, inactive_fallback),
+                    [r.inactive_luminance_nits, r.inactive_effect_luminance_nits],
+                    r.inactive_glow_margin,
+                    r.glow_falloff,
+                    r.inactive_opacity,
+                    [r.inactive_backdrop_tonemap, r.inactive_backdrop_blur, r.inactive_refract],
+                    r.inactive_effect,
+                    (r.effect_speed, r.effect_depth, r.effect_fps),
+                ),
                 app_id: r.app_id,
                 title: r.title,
                 effects_locked: r.effects_locked,
@@ -4233,36 +4248,26 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
         })
         .collect::<Vec<BorderRule>>();
 
-    let stacked_active = StyleOverride {
-        color: raw.stacked_active_color.as_deref().map(|c| resolve_color(c, active_fallback)),
-        luminance_nits: raw.stacked_active_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        glow_margin: raw.stacked_active_glow_margin,
-        glow_falloff: raw.stacked_glow_falloff,
-        opacity: raw.stacked_active_opacity.map(resolve_opacity),
-        backdrop_tonemap: raw.stacked_active_backdrop_tonemap,
-        backdrop_blur: raw.stacked_active_backdrop_blur,
-        refract: raw.stacked_active_refract,
-        effect: raw.stacked_active_effect,
-        effect_speed: raw.stacked_effect_speed.map(resolve_effect_speed),
-        effect_luminance_nits: raw.stacked_active_effect_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        effect_depth: raw.stacked_effect_depth.map(resolve_effect_depth),
-        effect_fps: raw.stacked_effect_fps.map(resolve_effect_fps),
-    };
-    let stacked_inactive = StyleOverride {
-        color: raw.stacked_inactive_color.as_deref().map(|c| resolve_color(c, inactive_fallback)),
-        luminance_nits: raw.stacked_inactive_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        glow_margin: raw.stacked_inactive_glow_margin,
-        glow_falloff: raw.stacked_glow_falloff,
-        opacity: raw.stacked_inactive_opacity.map(resolve_opacity),
-        backdrop_tonemap: raw.stacked_inactive_backdrop_tonemap,
-        backdrop_blur: raw.stacked_inactive_backdrop_blur,
-        refract: raw.stacked_inactive_refract,
-        effect: raw.stacked_inactive_effect,
-        effect_speed: raw.stacked_effect_speed.map(resolve_effect_speed),
-        effect_luminance_nits: raw.stacked_inactive_effect_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        effect_depth: raw.stacked_effect_depth.map(resolve_effect_depth),
-        effect_fps: raw.stacked_effect_fps.map(resolve_effect_fps),
-    };
+    let stacked_active = resolved_style(
+        raw.stacked_active_color.as_deref().map(|c| resolve_color(c, active_fallback)),
+        [raw.stacked_active_luminance_nits, raw.stacked_active_effect_luminance_nits],
+        raw.stacked_active_glow_margin,
+        raw.stacked_glow_falloff,
+        raw.stacked_active_opacity,
+        [raw.stacked_active_backdrop_tonemap, raw.stacked_active_backdrop_blur, raw.stacked_active_refract],
+        raw.stacked_active_effect,
+        (raw.stacked_effect_speed, raw.stacked_effect_depth, raw.stacked_effect_fps),
+    );
+    let stacked_inactive = resolved_style(
+        raw.stacked_inactive_color.as_deref().map(|c| resolve_color(c, inactive_fallback)),
+        [raw.stacked_inactive_luminance_nits, raw.stacked_inactive_effect_luminance_nits],
+        raw.stacked_inactive_glow_margin,
+        raw.stacked_glow_falloff,
+        raw.stacked_inactive_opacity,
+        [raw.stacked_inactive_backdrop_tonemap, raw.stacked_inactive_backdrop_blur, raw.stacked_inactive_refract],
+        raw.stacked_inactive_effect,
+        (raw.stacked_effect_speed, raw.stacked_effect_depth, raw.stacked_effect_fps),
+    );
 
     let any_effect = raw.active_effect != BorderEffect::None
         || stacked_active.effect.is_some_and(|e| e != BorderEffect::None)
