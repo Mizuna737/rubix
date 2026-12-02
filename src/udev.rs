@@ -1706,12 +1706,6 @@ fn render_surface(
     // this properly through the decode/encode passes instead.
     let sdr_tonemap =
         sdr_tonemap_needed(surface.hdr, output_has_hdr_content(state, &surface.output));
-    // Swap in the frame due now. A still wallpaper -- every wallpaper today --
-    // returns false without touching anything; the call is here so that landing
-    // an animated decoder is a change to wallpaper.rs alone. When it does
-    // change, `MemoryRenderBuffer`'s damage bag carries the new frame's damage
-    // into the tracker without anything else needing to know.
-    state.wallpaper.advance_all(std::time::Instant::now());
 
     // Rounding needs to know which texture program each window element would
     // otherwise be drawn with, because there is only one program slot per draw.
