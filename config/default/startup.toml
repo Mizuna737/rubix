@@ -49,6 +49,16 @@ config_errors = "Osd"
 # the display and returns you to the TTY instead of a frozen machine. 0 turns it off.
 watchdog_secs = 10
 
+[fullscreen]
+# While a window fills its output, the bar, tooltips and layer-shell surfaces
+# are hidden so the window can be shown directly. These stay visible on top of
+# it; a visible one keeps the output from showing the window directly until it
+# goes away, which costs a little GPU work for as long as it is on screen.
+# Surfaces on the overlay layer (lock-screen-style prompts, volume OSDs).
+overlay_above = true
+# Top-layer surfaces whose namespace is listed here (mako's is "notifications").
+above_namespaces = ["notifications"]
+
 [idle]
 # Master switch. Optional section: omitting [idle] entirely takes these
 # defaults (a fresh install blanks its screen out of the box).

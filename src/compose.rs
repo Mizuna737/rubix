@@ -149,9 +149,21 @@ pub(crate) struct ComposeOptions<'a> {
     /// False only for portal capture, which appends no wallpaper today.
     pub include_wallpaper: bool,
     pub cursor: CursorMode,
-    /// Exclusive fullscreen: drop layer-shell top/overlay and animation tweens.
+    /// Exclusive fullscreen: drop layer-shell top/overlay (bar the `[fullscreen]`
+    /// exceptions) and animation tweens.
     /// Anything above the candidate element is fatal to primary-plane promotion.
     pub suppress_chrome: bool,
+}
+
+/// Whether a layer surface still draws over an exclusive fullscreen window.
+fn above_fullscreen(state: &RubixState, layer: &smithay::desktop::LayerSurface) -> bool {
+    use smithay::wayland::shell::wlr_layer::Layer;
+    let cfg = &state.config.fullscreen;
+    match layer.layer() {
+        Layer::Overlay if cfg.overlay_above => true,
+        Layer::Top | Layer::Overlay => cfg.above_namespaces.iter().any(|n| n == layer.namespace()),
+        Layer::Background | Layer::Bottom => true,
+    }
 }
 
 pub(crate) fn compose_output_elements<R>(
@@ -198,6 +210,9 @@ where
         let map = layer_map_for_output(output);
         for layer in map.layers() {
             let Some(geo) = crate::bar::layer_geometry(state, output, &map, layer) else { continue };
+            if opts.suppress_chrome && !above_fullscreen(state, layer) {
+                continue;
+            }
             let loc = geo.loc.to_physical_precise_round(opts.scale);
             let elems = layer.render_elements::<WaylandSurfaceRenderElement<R>>(
                 renderer,
@@ -293,10 +308,10 @@ where
     // and because anything above the candidate element in the final list is
     // fatal to primary-plane promotion. `bottom`/`background` are left as
     // built -- they're culled by `DrmCompositor`'s opaque short-circuit and
-    // are the fallback if promotion fails for some other reason.
+    // are the fallback if promotion fails for some other reason. The layer
+    // surfaces `[fullscreen]` names were kept above and do block promotion
+    // while they have content, which is the point: they must stay visible.
     if opts.suppress_chrome {
-        top.clear();
-        overlay.clear();
         tweens.clear();
         tween_backdrops.clear();
         bar.clear();

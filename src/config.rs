@@ -215,6 +215,9 @@ pub struct Config {
     /// timer against the new `screen_off_seconds` immediately.
     pub idle: IdleConfig,
 
+    /// Which layer-shell surfaces stay visible above an exclusive fullscreen window.
+    pub fullscreen: FullscreenConfig,
+
     /// Live theme extraction: a contrast-solved palette derived from the
     /// active wallpaper and re-derived whenever it changes. Off by default --
     /// see `ThemeConfig::enable`.
@@ -1016,6 +1019,15 @@ pub struct IdleConfig {
     pub inhibit_when_fullscreen: bool,
 }
 
+/// `[fullscreen]`: layer-shell surfaces drawn over a window that fills its output.
+/// Everything else (bar, other layer surfaces, tooltips) is hidden so the window
+/// can be scanned out directly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FullscreenConfig {
+    pub overlay_above: bool,
+    pub above_namespaces: Vec<String>,
+}
+
 /// Resolved wallpaper settings. An absent `path` means no wallpaper: outputs
 /// clear to black, which is what every config predating this section did.
 #[derive(Debug, Clone, PartialEq)]
@@ -1513,6 +1525,8 @@ struct RawConfig {
     // box with no separate setup.
     #[serde(default)]
     idle: RawIdle,
+    #[serde(default)]
+    fullscreen: RawFullscreen,
     // Optional section: a config omitting [theme] leaves the feature off --
     // no solve, no file write, no spawn. See `ThemeConfig::enable`.
     #[serde(default)]
@@ -1779,6 +1793,28 @@ struct RawInput {
     // to the reverse direction.
     #[serde(default)]
     mouse_follows_focus: bool,
+}
+
+#[derive(Deserialize)]
+struct RawFullscreen {
+    #[serde(default = "default_overlay_above")]
+    overlay_above: bool,
+    #[serde(default = "default_above_namespaces")]
+    above_namespaces: Vec<String>,
+}
+
+impl Default for RawFullscreen {
+    fn default() -> Self {
+        RawFullscreen { overlay_above: default_overlay_above(), above_namespaces: default_above_namespaces() }
+    }
+}
+
+fn default_overlay_above() -> bool {
+    true
+}
+
+fn default_above_namespaces() -> Vec<String> {
+    vec!["notifications".to_string()]
 }
 
 // Optional section: a config omitting `[idle]` parses fine, taking the
@@ -2361,6 +2397,10 @@ impl Config {
                 enabled: raw.idle.enabled,
                 screen_off_seconds: raw.idle.screen_off_seconds,
                 inhibit_when_fullscreen: raw.idle.inhibit_when_fullscreen,
+            },
+            fullscreen: FullscreenConfig {
+                overlay_above: raw.fullscreen.overlay_above,
+                above_namespaces: raw.fullscreen.above_namespaces,
             },
             theme: resolve_theme(raw.theme, sdr_white_nits),
             bar: resolve_bar(raw.bar),
