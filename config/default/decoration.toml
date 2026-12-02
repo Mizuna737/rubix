@@ -62,6 +62,9 @@ sdr_reference_nits = 203.0
 # Seconds each image is shown when `path` is a directory. Ignored for a single
 # file. Minimum 1. Omitting it defaults to 300 (five minutes).
 interval_seconds = 300
+# Show a directory's images in a random order instead of sorted by name; a new
+# order on every start and config reload.
+shuffle = false
 
 [animation]
 # Duration of scroll/rotate slide tweens, in milliseconds. Omitting this

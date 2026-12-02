@@ -1057,6 +1057,9 @@ pub struct WallpaperConfig {
     /// Seconds each image is shown when `path` names a directory. Ignored for a
     /// single file. Minimum 1.
     pub interval_seconds: u64,
+    /// Show a directory's images in a random order (reshuffled on every
+    /// start and config reload) instead of sorted.
+    pub shuffle: bool,
     /// What luminance (cd/m²) in the source image counts as white when the
     /// wallpaper is tone-mapped onto an SDR output. Measured against the file's
     /// own grading, before `luminance_scale` is applied, so the HDR and SDR
@@ -1072,6 +1075,7 @@ impl Default for WallpaperConfig {
             mode: crate::wallpaper::WallpaperMode::default(),
             luminance_scale: 1.0,
             interval_seconds: 300,
+            shuffle: false,
             sdr_reference_nits: crate::hdr_shaders::SDR_WHITE_NITS,
         }
     }
@@ -1707,6 +1711,8 @@ struct RawWallpaper {
     luminance_scale: f32,
     #[serde(default = "default_interval_seconds")]
     interval_seconds: u64,
+    #[serde(default)]
+    shuffle: bool,
     #[serde(default = "default_sdr_reference_nits")]
     sdr_reference_nits: f32,
 }
@@ -2429,6 +2435,7 @@ impl Config {
                 luminance_scale: raw.wallpaper.luminance_scale.clamp(0.05, 4.0),
                 // Floored at 1: a zero interval would re-decode continuously.
                 interval_seconds: raw.wallpaper.interval_seconds.max(1),
+                shuffle: raw.wallpaper.shuffle,
                 sdr_reference_nits: raw.wallpaper.sdr_reference_nits.clamp(80.0, 10000.0),
             },
             sdr_white_nits,

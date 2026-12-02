@@ -390,6 +390,7 @@ const WALLPAPER_SCHEMA: &[(&str, Schema)] = &[
     ("mode", Schema::Leaf),
     ("luminance_scale", Schema::Leaf),
     ("interval_seconds", Schema::Leaf),
+    ("shuffle", Schema::Leaf),
     ("sdr_reference_nits", Schema::Leaf),
 ];
 

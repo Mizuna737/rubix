@@ -148,8 +148,8 @@ impl Wallpaper {
 /// slideshow never decodes on the compositor thread --
 /// see [`WallpaperManager::request_prefetch`].
 struct Slideshow {
-    /// Sorted, so the order is the same on every start. A directory listing is
-    /// not ordered by anything on its own.
+    /// Sorted, so the order is the same on every start (a directory listing is
+    /// not ordered by anything on its own), unless `shuffle` is set.
     entries: Vec<PathBuf>,
     index: usize,
     interval: Duration,
@@ -188,6 +188,21 @@ pub struct PrefetchedWallpaper {
 /// [`decode_file`] can actually open -- a directory of mixed formats should
 /// skip what it cannot read rather than fail the whole folder.
 const SUPPORTED_EXTENSIONS: [&str; 4] = ["avif", "png", "jpg", "jpeg"];
+
+/// Fisher-Yates with a time-seeded xorshift: order only has to differ between
+/// starts, and the `rand` build here has no OS entropy source.
+fn shuffle(entries: &mut [PathBuf]) {
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+        | 1;
+    for i in (1..entries.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        entries.swap(i, (state % (i as u64 + 1)) as usize);
+    }
+}
 
 /// Every readable image in a directory, sorted by path.
 fn scan_directory(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -371,7 +386,10 @@ impl WallpaperManager {
         self.prefetch = None;
         match &wallpaper.path {
             Some(path) if path.is_dir() => match scan_directory(path) {
-                Ok(entries) => {
+                Ok(mut entries) => {
+                    if wallpaper.shuffle {
+                        shuffle(&mut entries);
+                    }
                     let interval = Duration::from_secs(wallpaper.interval_seconds.max(1));
                     // Rescanned every time, so images added to the folder are
                     // picked up; the current one is then found again by path
@@ -1945,6 +1963,7 @@ mod tests {
             mode: WallpaperMode::Fill,
             luminance_scale: 1.0,
             interval_seconds: interval,
+            shuffle: false,
             sdr_reference_nits: 203.0,
         }
     }
@@ -2284,6 +2303,7 @@ mod tests {
             mode: WallpaperMode::Fill,
             luminance_scale: 1.0,
             interval_seconds: 300,
+            shuffle: false,
             sdr_reference_nits: 203.0,
         };
         assert!(manager.resolve(&config, &[], &crate::config::DecorationConfig::default()).is_empty());
@@ -2314,6 +2334,7 @@ mod tests {
             mode: WallpaperMode::Fill,
             luminance_scale: 1.0,
             interval_seconds: 300,
+            shuffle: false,
             sdr_reference_nits: 203.0,
         };
         manager.resolve(&config, &[], &crate::config::DecorationConfig::default());
@@ -2329,6 +2350,7 @@ mod tests {
             mode: WallpaperMode::Fill,
             luminance_scale: 1.0,
             interval_seconds: 300,
+            shuffle: false,
             sdr_reference_nits: 203.0,
         };
         manager.resolve(&config, &[], &crate::config::DecorationConfig::default());
@@ -2348,6 +2370,7 @@ mod tests {
             mode: WallpaperMode::Fill,
             luminance_scale: 1.0,
             interval_seconds: 300,
+            shuffle: false,
             sdr_reference_nits: 203.0,
         };
         manager.resolve(&config, &[], &crate::config::DecorationConfig::default());
