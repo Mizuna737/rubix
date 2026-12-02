@@ -1204,15 +1204,10 @@ pub struct OutputConfig {
 /// A resolved chord: the exact modifier set and keysym to match, plus its action.
 #[derive(Clone, Debug)]
 pub struct Keybind {
-    logo: bool,
-    alt: bool,
-    ctrl: bool,
-    shift: bool,
-    /// Virtual modifiers that must be held, as a bit mask over `[modifiers]` names.
-    vmods: u64,
+    /// Real modifiers plus the virtual ones (a bit mask over `[modifiers]` names) that must be held.
+    mods: crate::input_bindings::ModKey,
     keysym: u32,
     /// For the cheat sheet and learn UI in a later batch.
-    #[allow(dead_code)]
     pub description: Option<String>,
     /// The first action of the chain: what chord echo and the map-cycle checks see.
     pub action: NavAction,
@@ -1222,9 +1217,9 @@ pub struct Keybind {
 }
 
 impl Keybind {
-    /// (logo, alt, ctrl, shift, virtual-modifier mask, keysym), for labelling.
-    pub fn trigger_parts(&self) -> (bool, bool, bool, bool, u64, u32) {
-        (self.logo, self.alt, self.ctrl, self.shift, self.vmods, self.keysym)
+    /// (modifiers, keysym), for labelling.
+    pub fn trigger_parts(&self) -> (crate::input_bindings::ModKey, u32) {
+        (self.mods, self.keysym)
     }
 
     /// True when the live modifier state and resolved keysym match this bind.
@@ -1233,13 +1228,8 @@ impl Keybind {
     pub fn matches(&self, mods: &ModifiersState, vmask: u64, sym: u32) -> bool {
         use smithay::input::keyboard::keysyms::{KEY_ISO_Left_Tab, KEY_Tab};
         // Shift+Tab resolves to ISO_Left_Tab; a "Shift+Tab" chord is written with Tab.
-        let sym = if self.keysym == KEY_Tab && self.shift && sym == KEY_ISO_Left_Tab { KEY_Tab } else { sym };
-        self.logo == mods.logo
-            && self.alt == mods.alt
-            && self.ctrl == mods.ctrl
-            && self.shift == mods.shift
-            && self.vmods == vmask
-            && self.keysym == sym
+        let sym = if self.keysym == KEY_Tab && self.mods.shift && sym == KEY_ISO_Left_Tab { KEY_Tab } else { sym };
+        self.mods.matches(mods, vmask) && self.keysym == sym
     }
 }
 
@@ -2016,47 +2006,37 @@ struct RawBarSettings {
     map: Option<RawBarMap>,
 }
 
+/// `RawBarSettings` with each listed key taken from `over` first, then `self`, and the
+/// `extra` fields spelled out; the struct literal fails to compile if a key is missed.
+macro_rules! layered_settings {
+    ($self:ident, $over:ident; $($f:ident),* ; $($extra:tt)*) => {
+        RawBarSettings { $($f: $over.$f.clone().or_else(|| $self.$f.clone()),)* $($extra)* }
+    };
+}
+
+/// `RawBarSettings` copied key for key out of a `RawBar`.
+macro_rules! copy_settings {
+    ($src:ident; $($f:ident),*) => {
+        RawBarSettings { $($f: $src.$f.clone()),* }
+    };
+}
+
 impl RawBarSettings {
     /// `over`'s keys win; anything `over` leaves unset falls through to `self`.
     fn layered(&self, over: &RawBarSettings) -> RawBarSettings {
-        RawBarSettings {
-            top: over.top.or(self.top),
-            bottom: over.bottom.or(self.bottom),
-            left: over.left.or(self.left),
-            right: over.right.or(self.right),
-            top_thickness: over.top_thickness.or(self.top_thickness),
-            bottom_thickness: over.bottom_thickness.or(self.bottom_thickness),
-            left_thickness: over.left_thickness.or(self.left_thickness),
-            right_thickness: over.right_thickness.or(self.right_thickness),
-            top_lip_length: over.top_lip_length.or(self.top_lip_length),
-            bottom_lip_length: over.bottom_lip_length.or(self.bottom_lip_length),
-            left_lip_length: over.left_lip_length.or(self.left_lip_length),
-            right_lip_length: over.right_lip_length.or(self.right_lip_length),
-            inner_radius: over.inner_radius.or(self.inner_radius),
-            color: over.color.clone().or_else(|| self.color.clone()),
-            opacity: over.opacity.or(self.opacity),
-            backdrop_tonemap: over.backdrop_tonemap.or(self.backdrop_tonemap),
-            backdrop_blur: over.backdrop_blur.or(self.backdrop_blur),
-            refract: over.refract.or(self.refract),
+        layered_settings!(
+            self, over;
+            top, bottom, left, right, top_thickness, bottom_thickness, left_thickness, right_thickness,
+            top_lip_length, bottom_lip_length, left_lip_length, right_lip_length, inner_radius, color, opacity,
+            backdrop_tonemap, backdrop_blur, refract, font, font_size, padding, spacing, edge_padding,
+            text_color, accent, pill_color, pill_radius, pill_padding, edge_glow, edge_glow_nits,
+            edge_glow_length;
             modules: layer_modules(&self.modules, &over.modules),
-            font: over.font.clone().or_else(|| self.font.clone()),
-            font_size: over.font_size.or(self.font_size),
-            padding: over.padding.or(self.padding),
-            spacing: over.spacing.or(self.spacing),
-            edge_padding: over.edge_padding.or(self.edge_padding),
-            text_color: over.text_color.clone().or_else(|| self.text_color.clone()),
-            accent: over.accent.clone().or_else(|| self.accent.clone()),
-            pill_color: over.pill_color.clone().or_else(|| self.pill_color.clone()),
-            pill_radius: over.pill_radius.or(self.pill_radius),
-            pill_padding: over.pill_padding.or(self.pill_padding),
-            edge_glow: over.edge_glow.or(self.edge_glow),
-            edge_glow_nits: over.edge_glow_nits.or(self.edge_glow_nits),
-            edge_glow_length: over.edge_glow_length.or(self.edge_glow_length),
             map: match (&self.map, &over.map) {
                 (Some(b), Some(o)) => Some(b.layered(o)),
                 (b, o) => o.clone().or_else(|| b.clone()),
             },
-        }
+        )
     }
 }
 
@@ -2164,41 +2144,15 @@ struct RawBar {
 
 impl RawBar {
     fn settings(&self) -> RawBarSettings {
-        RawBarSettings {
-            top: self.top.clone(),
-            bottom: self.bottom.clone(),
-            left: self.left.clone(),
-            right: self.right.clone(),
-            top_thickness: self.top_thickness.clone(),
-            bottom_thickness: self.bottom_thickness.clone(),
-            left_thickness: self.left_thickness.clone(),
-            right_thickness: self.right_thickness.clone(),
-            top_lip_length: self.top_lip_length.clone(),
-            bottom_lip_length: self.bottom_lip_length.clone(),
-            left_lip_length: self.left_lip_length.clone(),
-            right_lip_length: self.right_lip_length.clone(),
-            inner_radius: self.inner_radius.clone(),
-            color: self.color.clone(),
-            opacity: self.opacity.clone(),
-            backdrop_tonemap: self.backdrop_tonemap.clone(),
-            backdrop_blur: self.backdrop_blur.clone(),
-            refract: self.refract.clone(),
-            modules: self.modules.clone(),
-            font: self.font.clone(),
-            font_size: self.font_size.clone(),
-            padding: self.padding.clone(),
-            spacing: self.spacing.clone(),
-            edge_padding: self.edge_padding.clone(),
-            text_color: self.text_color.clone(),
-            accent: self.accent.clone(),
-            pill_color: self.pill_color.clone(),
-            pill_radius: self.pill_radius.clone(),
-            pill_padding: self.pill_padding.clone(),
-            edge_glow: self.edge_glow.clone(),
-            edge_glow_nits: self.edge_glow_nits.clone(),
-            edge_glow_length: self.edge_glow_length.clone(),
-            map: self.map.clone(),
-        }
+        copy_settings!(
+            self;
+            top, bottom, left, right, top_thickness, bottom_thickness, left_thickness, right_thickness,
+            top_lip_length, bottom_lip_length, left_lip_length, right_lip_length, inner_radius, color, opacity,
+            backdrop_tonemap, backdrop_blur, refract, font, font_size, padding, spacing, edge_padding,
+            text_color, accent, pill_color, pill_radius, pill_padding, edge_glow, edge_glow_nits,
+            edge_glow_length,
+            modules, map
+        )
     }
 }
 
@@ -2548,19 +2502,15 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bin
         note_config_problem(format!("chord '{chord}' has an empty action list; ignoring bind"));
         return None;
     };
-    let (mut logo, mut alt, mut ctrl, mut shift) = (false, false, false, false);
-    let mut vmods = 0u64;
+    let mut mods = crate::input_bindings::ModKey::default();
     let mut keysym = None;
 
     for token in chord.split('+').map(str::trim) {
-        match token.to_ascii_lowercase().as_str() {
-            "super" | "logo" | "mod4" | "meta" => logo = true,
-            "alt" | "mod1" => alt = true,
-            "ctrl" | "control" => ctrl = true,
-            "shift" => shift = true,
-            _ => {
+        match crate::emit_key::RealMod::parse(token) {
+            Some(real) => mods.set(real),
+            None => {
                 if let Some(bit) = vmod_names.bit(token) {
-                    vmods |= 1u64 << bit;
+                    mods.vmods |= 1u64 << bit;
                     continue;
                 }
                 let sym = keysym_from_name(token, KEYSYM_NO_FLAGS).raw();
@@ -2574,11 +2524,7 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bin
     }
 
     Some(Keybind {
-        logo,
-        alt,
-        ctrl,
-        shift,
-        vmods,
+        mods,
         keysym: keysym?,
         description: None,
         action,
@@ -2826,11 +2772,7 @@ fn resolve_bind_table(
                 continue;
             }
             table.gestures.push(crate::input_bindings::GestureBinding {
-                logo: trigger.logo,
-                alt: trigger.alt,
-                ctrl: trigger.ctrl,
-                shift: trigger.shift,
-                vmods: trigger.vmods,
+                mods: trigger.mods,
                 code: trigger.code,
                 gesture: trigger.gesture,
                 depth: trigger.depth,
@@ -2858,11 +2800,7 @@ fn resolve_bind_table(
                 problems.push(format!("keybinds: SwapWindow and MoveWindow only work on a drag trigger ('{chord}'); they do nothing here"));
             }
             table.pointer.push(PointerBinding {
-                logo: p.logo,
-                alt: p.alt,
-                ctrl: p.ctrl,
-                shift: p.shift,
-                vmods: p.vmods,
+                mods: p.mods,
                 trigger: p.trigger,
                 chain,
                 description,
@@ -3860,13 +3798,7 @@ fn resolve_bar_module_configs(
     let size = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(1.0);
     let emphasis_above = |v: Option<f32>| v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
     let emphasis_color = |name: &str, text: &Option<String>| {
-        text.as_deref().and_then(|t| {
-            let parsed = parse_color(t);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar {name} emphasis_color {t:?}; using the accent"));
-            }
-            parsed
-        })
+        parse_color_or_note(text.as_deref(), |t| format!("unparseable bar {name} emphasis_color {t:?}; using the accent"))
     };
     let mut custom_out = std::collections::BTreeMap::new();
     for (name, raw) in custom {
@@ -3980,12 +3912,8 @@ fn resolve_bar_module_configs(
             step: size(volume.step, 5.0),
             max_volume: size(volume.max_volume, 100.0),
             show_percent: volume.show_percent.unwrap_or(true),
-            muted_color: volume.muted_color.as_deref().and_then(|t| {
-                let parsed = parse_color(t);
-                if parsed.is_none() {
-                    note_config_problem(format!("unparseable bar volume muted_color {t:?}; using the muted palette color"));
-                }
-                parsed
+            muted_color: parse_color_or_note(volume.muted_color.as_deref(), |t| {
+                format!("unparseable bar volume muted_color {t:?}; using the muted palette color")
             }),
             level_bar_nits: resolve_luminance(volume.level_bar_nits),
             level_bar_nits_track: volume.level_bar_nits_track.unwrap_or(true),
@@ -4049,12 +3977,8 @@ fn resolve_bar_network(raw: &Option<RawBarNetwork>) -> (BarNetworkConfig, Vec<Ba
         show_rates: raw.show_rates.unwrap_or(false),
         level_bar_nits: resolve_luminance(raw.level_bar_nits),
         level_bar_nits_track: raw.level_bar_nits_track.unwrap_or(true),
-        muted_color: raw.muted_color.as_deref().and_then(|t| {
-            let parsed = parse_color(t);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar network muted_color {t:?}; using the muted palette color"));
-            }
-            parsed
+        muted_color: parse_color_or_note(raw.muted_color.as_deref(), |t| {
+            format!("unparseable bar network muted_color {t:?}; using the muted palette color")
         }),
         on_click: clean(&raw.on_click),
         status_interval_s: raw.status_interval_s.unwrap_or(30).max(1),
@@ -4115,13 +4039,7 @@ fn resolve_bar_modules(raw: &Option<RawBarModules>, scope: &str) -> BarModuleLis
 
 fn resolve_bar_style(raw: &RawBarSettings, scope: &str) -> BarStyle {
     let color = |name: &str, text: &Option<String>| {
-        text.as_deref().and_then(|t| {
-            let parsed = parse_color(t);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar {name} {t:?}{scope}; using the default"));
-            }
-            parsed
-        })
+        parse_color_or_note(text.as_deref(), |t| format!("unparseable bar {name} {t:?}{scope}; using the default"))
     };
     let non_negative = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(0.0);
     let pill = color("pill_color", &raw.pill_color).map(|color| BarPill {
@@ -4177,13 +4095,7 @@ fn resolve_bar_settings(raw: &RawBarSettings, scope: &str) -> BarOutputConfig {
             backdrop_blur: raw.backdrop_blur.unwrap_or(false),
             refract: raw.refract.unwrap_or(false),
         },
-        color: raw.color.as_deref().and_then(|text| {
-            let parsed = parse_color(text);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar color {text:?}{scope}; using the theme color"));
-            }
-            parsed
-        }),
+        color: parse_color_or_note(raw.color.as_deref(), |t| format!("unparseable bar color {t:?}{scope}; using the theme color")),
         modules: resolve_bar_modules(&raw.modules, scope),
         style: resolve_bar_style(raw, scope),
         edge_glow: raw.edge_glow.unwrap_or(true),
@@ -4239,6 +4151,17 @@ fn resolve_search_sources(raw: Option<&[String]>) -> Vec<SearchSource> {
     out
 }
 
+/// `parse_color` on an optional value, recording `problem(text)` when it is set but unparseable.
+fn parse_color_or_note(text: Option<&str>, problem: impl FnOnce(&str) -> String) -> Option<Color32F> {
+    text.and_then(|t| {
+        let parsed = parse_color(t);
+        if parsed.is_none() {
+            note_config_problem(problem(t));
+        }
+        parsed
+    })
+}
+
 fn resolve_indicator_color(text: &str) -> Color32F {
     parse_color(text).unwrap_or_else(|| {
         note_config_problem(format!("unparseable indicators color {text:?}; falling back to white"));
@@ -4256,6 +4179,35 @@ fn resolve_color(text: &str, fallback: Color32F) -> Color32F {
     }
 }
 
+/// A `StyleOverride` from raw values: `nits` is [border, effect] luminance, `flags` is
+/// [backdrop_tonemap, backdrop_blur, refract], `effect_knobs` is (speed, depth, fps).
+fn resolved_style(
+    color: Option<Color32F>,
+    nits: [Option<f32>; 2],
+    glow_margin: Option<u32>,
+    glow_falloff: Option<f32>,
+    opacity: Option<f32>,
+    flags: [Option<bool>; 3],
+    effect: Option<BorderEffect>,
+    effect_knobs: (Option<f32>, Option<f32>, Option<u32>),
+) -> StyleOverride {
+    StyleOverride {
+        color,
+        luminance_nits: nits[0].map(|n| resolve_luminance(Some(n))),
+        glow_margin,
+        glow_falloff,
+        opacity: opacity.map(resolve_opacity),
+        backdrop_tonemap: flags[0],
+        backdrop_blur: flags[1],
+        refract: flags[2],
+        effect,
+        effect_speed: effect_knobs.0.map(resolve_effect_speed),
+        effect_luminance_nits: nits[1].map(|n| resolve_luminance(Some(n))),
+        effect_depth: effect_knobs.1.map(resolve_effect_depth),
+        effect_fps: effect_knobs.2.map(resolve_effect_fps),
+    }
+}
+
 fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConfig {
     let active_fallback = parse_color(&default_active_color()).expect("built-in color parses");
     let inactive_fallback = parse_color(&default_inactive_color()).expect("built-in color parses");
@@ -4268,40 +4220,26 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
                 text.map(|c| resolve_color(&c, fallback))
             };
             BorderRule {
-                active: StyleOverride {
-                    color: color(r.active_color, active_fallback),
-                    luminance_nits: r.active_luminance_nits.map(|n| resolve_luminance(Some(n))),
-                    glow_margin: r.active_glow_margin,
-                    glow_falloff: r.glow_falloff,
-                    opacity: r.active_opacity.map(resolve_opacity),
-                    backdrop_tonemap: r.active_backdrop_tonemap,
-                    backdrop_blur: r.active_backdrop_blur,
-                    refract: r.active_refract,
-                    effect: r.active_effect,
-                    effect_speed: r.effect_speed.map(resolve_effect_speed),
-                    effect_luminance_nits: r
-                        .active_effect_luminance_nits
-                        .map(|n| resolve_luminance(Some(n))),
-                    effect_depth: r.effect_depth.map(resolve_effect_depth),
-                    effect_fps: r.effect_fps.map(resolve_effect_fps),
-                },
-                inactive: StyleOverride {
-                    color: color(r.inactive_color, inactive_fallback),
-                    luminance_nits: r.inactive_luminance_nits.map(|n| resolve_luminance(Some(n))),
-                    glow_margin: r.inactive_glow_margin,
-                    glow_falloff: r.glow_falloff,
-                    opacity: r.inactive_opacity.map(resolve_opacity),
-                    backdrop_tonemap: r.inactive_backdrop_tonemap,
-                    backdrop_blur: r.inactive_backdrop_blur,
-                    refract: r.inactive_refract,
-                    effect: r.inactive_effect,
-                    effect_speed: r.effect_speed.map(resolve_effect_speed),
-                    effect_luminance_nits: r
-                        .inactive_effect_luminance_nits
-                        .map(|n| resolve_luminance(Some(n))),
-                    effect_depth: r.effect_depth.map(resolve_effect_depth),
-                    effect_fps: r.effect_fps.map(resolve_effect_fps),
-                },
+                active: resolved_style(
+                    color(r.active_color, active_fallback),
+                    [r.active_luminance_nits, r.active_effect_luminance_nits],
+                    r.active_glow_margin,
+                    r.glow_falloff,
+                    r.active_opacity,
+                    [r.active_backdrop_tonemap, r.active_backdrop_blur, r.active_refract],
+                    r.active_effect,
+                    (r.effect_speed, r.effect_depth, r.effect_fps),
+                ),
+                inactive: resolved_style(
+                    color(r.inactive_color, inactive_fallback),
+                    [r.inactive_luminance_nits, r.inactive_effect_luminance_nits],
+                    r.inactive_glow_margin,
+                    r.glow_falloff,
+                    r.inactive_opacity,
+                    [r.inactive_backdrop_tonemap, r.inactive_backdrop_blur, r.inactive_refract],
+                    r.inactive_effect,
+                    (r.effect_speed, r.effect_depth, r.effect_fps),
+                ),
                 app_id: r.app_id,
                 title: r.title,
                 effects_locked: r.effects_locked,
@@ -4309,36 +4247,26 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
         })
         .collect::<Vec<BorderRule>>();
 
-    let stacked_active = StyleOverride {
-        color: raw.stacked_active_color.as_deref().map(|c| resolve_color(c, active_fallback)),
-        luminance_nits: raw.stacked_active_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        glow_margin: raw.stacked_active_glow_margin,
-        glow_falloff: raw.stacked_glow_falloff,
-        opacity: raw.stacked_active_opacity.map(resolve_opacity),
-        backdrop_tonemap: raw.stacked_active_backdrop_tonemap,
-        backdrop_blur: raw.stacked_active_backdrop_blur,
-        refract: raw.stacked_active_refract,
-        effect: raw.stacked_active_effect,
-        effect_speed: raw.stacked_effect_speed.map(resolve_effect_speed),
-        effect_luminance_nits: raw.stacked_active_effect_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        effect_depth: raw.stacked_effect_depth.map(resolve_effect_depth),
-        effect_fps: raw.stacked_effect_fps.map(resolve_effect_fps),
-    };
-    let stacked_inactive = StyleOverride {
-        color: raw.stacked_inactive_color.as_deref().map(|c| resolve_color(c, inactive_fallback)),
-        luminance_nits: raw.stacked_inactive_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        glow_margin: raw.stacked_inactive_glow_margin,
-        glow_falloff: raw.stacked_glow_falloff,
-        opacity: raw.stacked_inactive_opacity.map(resolve_opacity),
-        backdrop_tonemap: raw.stacked_inactive_backdrop_tonemap,
-        backdrop_blur: raw.stacked_inactive_backdrop_blur,
-        refract: raw.stacked_inactive_refract,
-        effect: raw.stacked_inactive_effect,
-        effect_speed: raw.stacked_effect_speed.map(resolve_effect_speed),
-        effect_luminance_nits: raw.stacked_inactive_effect_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        effect_depth: raw.stacked_effect_depth.map(resolve_effect_depth),
-        effect_fps: raw.stacked_effect_fps.map(resolve_effect_fps),
-    };
+    let stacked_active = resolved_style(
+        raw.stacked_active_color.as_deref().map(|c| resolve_color(c, active_fallback)),
+        [raw.stacked_active_luminance_nits, raw.stacked_active_effect_luminance_nits],
+        raw.stacked_active_glow_margin,
+        raw.stacked_glow_falloff,
+        raw.stacked_active_opacity,
+        [raw.stacked_active_backdrop_tonemap, raw.stacked_active_backdrop_blur, raw.stacked_active_refract],
+        raw.stacked_active_effect,
+        (raw.stacked_effect_speed, raw.stacked_effect_depth, raw.stacked_effect_fps),
+    );
+    let stacked_inactive = resolved_style(
+        raw.stacked_inactive_color.as_deref().map(|c| resolve_color(c, inactive_fallback)),
+        [raw.stacked_inactive_luminance_nits, raw.stacked_inactive_effect_luminance_nits],
+        raw.stacked_inactive_glow_margin,
+        raw.stacked_glow_falloff,
+        raw.stacked_inactive_opacity,
+        [raw.stacked_inactive_backdrop_tonemap, raw.stacked_inactive_backdrop_blur, raw.stacked_inactive_refract],
+        raw.stacked_inactive_effect,
+        (raw.stacked_effect_speed, raw.stacked_effect_depth, raw.stacked_effect_fps),
+    );
 
     let any_effect = raw.active_effect != BorderEffect::None
         || stacked_active.effect.is_some_and(|e| e != BorderEffect::None)

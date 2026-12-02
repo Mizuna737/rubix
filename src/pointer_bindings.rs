@@ -15,7 +15,7 @@ use smithay::input::keyboard::ModifiersState;
 
 use crate::evdev_keys::key_code;
 use crate::input::NavAction;
-use crate::input_bindings::VirtualMods;
+use crate::input_bindings::{ModKey, VirtualMods};
 
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
@@ -42,37 +42,23 @@ pub enum PointerTrigger {
 
 #[derive(Clone, Debug)]
 pub struct PointerBinding {
-    pub logo: bool,
-    pub alt: bool,
-    pub ctrl: bool,
-    pub shift: bool,
-    pub vmods: u64,
+    pub mods: ModKey,
     pub trigger: PointerTrigger,
     pub chain: Vec<NavAction>,
     /// For the cheat sheet and learn UI in a later batch.
-    #[allow(dead_code)]
     pub description: Option<String>,
 }
 
 impl PointerBinding {
     pub fn matches(&self, trigger: PointerTrigger, mods: &ModifiersState, vmask: u64) -> bool {
-        self.trigger == trigger
-            && self.logo == mods.logo
-            && self.alt == mods.alt
-            && self.ctrl == mods.ctrl
-            && self.shift == mods.shift
-            && self.vmods == vmask
+        self.trigger == trigger && self.mods.matches(mods, vmask)
     }
 }
 
 /// A parsed pointer trigger, before its actions are attached.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParsedPointer {
-    pub logo: bool,
-    pub alt: bool,
-    pub ctrl: bool,
-    pub shift: bool,
-    pub vmods: u64,
+    pub mods: ModKey,
     pub trigger: PointerTrigger,
 }
 
@@ -113,15 +99,12 @@ fn trigger_token(token: &str) -> Option<PointerTrigger> {
 pub fn parse_pointer_trigger(text: &str, vmods: &VirtualMods) -> Option<Result<ParsedPointer, String>> {
     let tokens: Vec<&str> = text.split('+').map(str::trim).collect();
     let trigger = trigger_token(&tokens.last()?.to_ascii_lowercase())?;
-    let mut parsed = ParsedPointer { logo: false, alt: false, ctrl: false, shift: false, vmods: 0, trigger };
+    let mut parsed = ParsedPointer { mods: ModKey::default(), trigger };
     for token in &tokens[..tokens.len() - 1] {
-        match token.to_ascii_lowercase().as_str() {
-            "super" | "logo" | "mod4" | "meta" => parsed.logo = true,
-            "alt" | "mod1" => parsed.alt = true,
-            "ctrl" | "control" => parsed.ctrl = true,
-            "shift" => parsed.shift = true,
-            _ => match vmods.bit(token) {
-                Some(bit) => parsed.vmods |= 1u64 << bit,
+        match crate::emit_key::RealMod::parse(token) {
+            Some(real) => parsed.mods.set(real),
+            None => match vmods.bit(token) {
+                Some(bit) => parsed.mods.vmods |= 1u64 << bit,
                 None => return Some(Err(format!("unknown modifier '{token}' in '{text}'"))),
             },
         }

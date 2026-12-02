@@ -44,12 +44,16 @@ impl RubixState {
         let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
         let device = self.input_device.as_ref().and_then(|d| d.device);
         let facts = device_facts(&self.devices, device);
+        self.find_in_views(&mods, |m, v| self.config.bindings.find_pointer(facts.as_ref(), trigger, m, v))
+            .map(|b| b.chain.clone())
+    }
+
+    /// The first hit of `find` over the modifier views the held virtual modifiers allow
+    /// (see `InputBindings::mod_views`).
+    pub(crate) fn find_in_views<T>(&self, mods: &smithay::input::keyboard::ModifiersState, mut find: impl FnMut(&smithay::input::keyboard::ModifiersState, u64) -> Option<T>) -> Option<T> {
         let vmask = self.gestures.active_mask();
         let also = self.gestures.also_active();
-        crate::input_bindings::InputBindings::mod_views(&mods, vmask, &also)
-            .iter()
-            .find_map(|(m, v)| self.config.bindings.find_pointer(facts.as_ref(), trigger, m, *v))
-            .map(|b| b.chain.clone())
+        crate::input_bindings::InputBindings::mod_views(mods, vmask, &also).iter().find_map(|(m, v)| find(m, *v))
     }
 
     /// Whether a bar module sits under `pos`.

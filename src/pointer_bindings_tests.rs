@@ -17,9 +17,9 @@ fn parse(text: &str) -> ParsedPointer {
 fn scroll_click_and_drag_triggers_parse_with_modifiers() {
     let m5 = 1u64 << vmods().bit("m5").unwrap();
     let p = parse("M5+ScrollDown");
-    assert_eq!((p.trigger, p.vmods, p.logo), (PointerTrigger::Scroll(ScrollDirection::Down), m5, false));
+    assert_eq!((p.trigger, p.mods.vmods, p.mods.logo), (PointerTrigger::Scroll(ScrollDirection::Down), m5, false));
     let p = parse("Super+Shift+scrollleft");
-    assert_eq!((p.trigger, p.logo, p.shift), (PointerTrigger::Scroll(ScrollDirection::Left), true, true));
+    assert_eq!((p.trigger, p.mods.logo, p.mods.shift), (PointerTrigger::Scroll(ScrollDirection::Left), true, true));
     assert_eq!(parse("Super+Middle").trigger, PointerTrigger::Click(BTN_MIDDLE));
     assert_eq!(parse("Side").trigger, PointerTrigger::Click(BTN_SIDE));
     assert_eq!(parse("Alt+LeftClick").trigger, PointerTrigger::Click(BTN_LEFT));
@@ -46,23 +46,19 @@ fn a_bad_modifier_on_a_pointer_trigger_is_an_error() {
 fn bindings_match_exact_modifiers_and_trigger() {
     let p = parse("Super+M5+ScrollDown");
     let binding = PointerBinding {
-        logo: p.logo,
-        alt: p.alt,
-        ctrl: p.ctrl,
-        shift: p.shift,
-        vmods: p.vmods,
+        mods: p.mods,
         trigger: p.trigger,
         chain: vec![NavAction::StackNextWrapping],
         description: None,
     };
     let down = PointerTrigger::Scroll(ScrollDirection::Down);
     let logo = ModifiersState { logo: true, ..Default::default() };
-    assert!(binding.matches(down, &logo, p.vmods));
+    assert!(binding.matches(down, &logo, p.mods.vmods));
     assert!(!binding.matches(down, &logo, 0), "virtual modifier missing");
-    assert!(!binding.matches(down, &ModifiersState::default(), p.vmods), "Super missing");
-    assert!(!binding.matches(PointerTrigger::Scroll(ScrollDirection::Up), &logo, p.vmods));
+    assert!(!binding.matches(down, &ModifiersState::default(), p.mods.vmods), "Super missing");
+    assert!(!binding.matches(PointerTrigger::Scroll(ScrollDirection::Up), &logo, p.mods.vmods));
     let extra = ModifiersState { logo: true, shift: true, ..Default::default() };
-    assert!(!binding.matches(down, &extra, p.vmods), "modifiers match exactly");
+    assert!(!binding.matches(down, &extra, p.mods.vmods), "modifiers match exactly");
 }
 
 #[test]

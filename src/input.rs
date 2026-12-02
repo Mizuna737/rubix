@@ -526,11 +526,7 @@ impl RubixState {
             probe.key_get_one_sym(xkb::Keycode::new(alt.code as u32 + 8)).raw()
         });
         let facts = crate::input_bindings::device_facts(&self.devices, Some(device));
-        let vmask = self.gestures.active_mask();
-        let also = self.gestures.also_active();
-        crate::input_bindings::InputBindings::mod_views(&mods, vmask, &also)
-            .iter()
-            .find_map(|(m, v)| self.config.bindings.find_keybind(&self.config.keybinds, facts.as_ref(), m, *v, sym))
+        self.find_in_views(&mods, |m, v| self.config.bindings.find_keybind(&self.config.keybinds, facts.as_ref(), m, v, sym))
             .map(|kb| kb.chain.clone())
     }
 
@@ -696,11 +692,7 @@ impl RubixState {
         }
         let device = self.input_device.as_ref().and_then(|d| d.device);
         let facts = crate::input_bindings::device_facts(&self.devices, device);
-        let vmask = self.gestures.active_mask();
-        let also = self.gestures.also_active();
-        let matched_kb = crate::input_bindings::InputBindings::mod_views(mods, vmask, &also)
-            .iter()
-            .find_map(|(m, v)| self.config.bindings.find_keybind(&self.config.keybinds, facts.as_ref(), m, *v, sym));
+        let matched_kb = self.find_in_views(mods, |m, v| self.config.bindings.find_keybind(&self.config.keybinds, facts.as_ref(), m, v, sym));
         // An open bar menu owns plain keys; a chord closes it and runs normally.
         if self.menu_is_open() {
             // Ctrl+j/k/n/p/u edit the map's search instead of ending the grab.

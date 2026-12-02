@@ -514,6 +514,16 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
     true
 }
 
+/// Write `reply` as one line to every client `wanted` selects, dropping the ones whose
+/// socket fails.
+fn send_to(clients: &mut Vec<ClientEntry>, wanted: impl Fn(&ClientEntry) -> bool, reply: &Reply) {
+    let Ok(mut line) = serde_json::to_string(reply) else {
+        return;
+    };
+    line.push('\n');
+    clients.retain_mut(|client| !wanted(client) || client.write_stream.write_all(line.as_bytes()).is_ok());
+}
+
 /// Broadcast one freshly-built snapshot to every subscribed client. Called
 /// once per dispatch cycle from `main.rs`'s `event_loop.run` closure, only
 /// when `RubixState::ipc_dirty` was set since the last cycle -- this is what
@@ -524,17 +534,7 @@ pub(crate) fn broadcast_snapshot(state: &RubixState, registry: &ClientRegistry) 
     if !clients.iter().any(|c| c.subscribed.get()) {
         return;
     }
-    let snapshot = build_snapshot(state);
-    let Ok(mut line) = serde_json::to_string(&Reply::State(snapshot)) else {
-        return;
-    };
-    line.push('\n');
-    clients.retain_mut(|client| {
-        if !client.subscribed.get() {
-            return true;
-        }
-        client.write_stream.write_all(line.as_bytes()).is_ok()
-    });
+    send_to(&mut clients, |c| c.subscribed.get(), &Reply::State(build_snapshot(state)));
 }
 
 /// Push the freshly solved theme to every subscriber, out of band from the
@@ -545,17 +545,7 @@ pub(crate) fn broadcast_theme_changed(registry: &ClientRegistry, theme: &serde_j
     if !clients.iter().any(|c| c.subscribed.get()) {
         return;
     }
-    let reply = Reply::ThemeChanged { theme: theme.clone() };
-    let Ok(mut line) = serde_json::to_string(&reply) else {
-        return;
-    };
-    line.push('\n');
-    clients.retain_mut(|client| {
-        if !client.subscribed.get() {
-            return true;
-        }
-        client.write_stream.write_all(line.as_bytes()).is_ok()
-    });
+    send_to(&mut clients, |c| c.subscribed.get(), &Reply::ThemeChanged { theme: theme.clone() });
 }
 
 /// Push one resolved chord to every `subscribe_chords` client, out of band
@@ -570,16 +560,7 @@ pub(crate) fn broadcast_chord(registry: &ClientRegistry, chord: &str, action: Op
         return;
     }
     let reply = Reply::Chord { chord: chord.to_string(), matched: action.is_some(), action: action.cloned() };
-    let Ok(mut line) = serde_json::to_string(&reply) else {
-        return;
-    };
-    line.push('\n');
-    clients.retain_mut(|client| {
-        if !client.chords_subscribed.get() {
-            return true;
-        }
-        client.write_stream.write_all(line.as_bytes()).is_ok()
-    });
+    send_to(&mut clients, |c| c.chords_subscribed.get(), &reply);
 }
 
 /// Whether any client is subscribed to state events.
@@ -595,9 +576,7 @@ pub(crate) fn broadcast_events(registry: &ClientRegistry, events: Vec<IpcEvent>)
         return;
     }
     for event in events {
-        let Ok(mut line) = serde_json::to_string(&Reply::Event(EventLine { kind: "event", event })) else { continue };
-        line.push('\n');
-        clients.retain_mut(|client| !client.events_subscribed.get() || client.write_stream.write_all(line.as_bytes()).is_ok());
+        send_to(&mut clients, |c| c.events_subscribed.get(), &Reply::Event(EventLine { kind: "event", event }));
     }
 }
 
@@ -613,17 +592,7 @@ pub(crate) fn broadcast_config_errors(registry: &ClientRegistry, messages: &[Str
     if !clients.iter().any(|c| c.subscribed.get()) {
         return;
     }
-    let reply = Reply::ConfigError { messages: messages.to_vec() };
-    let Ok(mut line) = serde_json::to_string(&reply) else {
-        return;
-    };
-    line.push('\n');
-    clients.retain_mut(|client| {
-        if !client.subscribed.get() {
-            return true;
-        }
-        client.write_stream.write_all(line.as_bytes()).is_ok()
-    });
+    send_to(&mut clients, |c| c.subscribed.get(), &Reply::ConfigError { messages: messages.to_vec() });
 }
 
 /// Read every available byte off `client`'s socket without blocking. Returns

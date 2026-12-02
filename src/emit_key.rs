@@ -11,12 +11,44 @@ const LEFT_META: u16 = 125;
 
 /// The left modifier key a `Super`/`Alt`/`Ctrl`/`Shift` token stands for.
 pub fn modifier_code(token: &str) -> Option<u16> {
-    match token.to_ascii_lowercase().as_str() {
-        "super" | "logo" | "mod4" | "meta" => Some(LEFT_META),
-        "alt" | "mod1" => Some(LEFT_ALT),
-        "ctrl" | "control" => Some(LEFT_CTRL),
-        "shift" => Some(LEFT_SHIFT),
-        _ => None,
+    RealMod::parse(token).map(|m| match m {
+        RealMod::Logo => LEFT_META,
+        RealMod::Alt => LEFT_ALT,
+        RealMod::Ctrl => LEFT_CTRL,
+        RealMod::Shift => LEFT_SHIFT,
+    })
+}
+
+/// One of the four real modifiers, by any alias a config accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RealMod {
+    Logo,
+    Alt,
+    Ctrl,
+    Shift,
+}
+
+impl RealMod {
+    /// Every accepted spelling, which a virtual modifier may not shadow.
+    pub const TOKENS: &[&str] = &["super", "logo", "mod4", "meta", "alt", "mod1", "ctrl", "control", "shift"];
+
+    pub fn parse(token: &str) -> Option<RealMod> {
+        match token.to_ascii_lowercase().as_str() {
+            "super" | "logo" | "mod4" | "meta" => Some(RealMod::Logo),
+            "alt" | "mod1" => Some(RealMod::Alt),
+            "ctrl" | "control" => Some(RealMod::Ctrl),
+            "shift" => Some(RealMod::Shift),
+            _ => None,
+        }
+    }
+
+    pub fn canonical(self) -> &'static str {
+        match self {
+            RealMod::Logo => "Super",
+            RealMod::Alt => "Alt",
+            RealMod::Ctrl => "Control",
+            RealMod::Shift => "Shift",
+        }
     }
 }
 

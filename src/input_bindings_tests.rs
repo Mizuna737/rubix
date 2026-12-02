@@ -61,8 +61,8 @@ fn virtual_modifier_names_are_checked() {
 fn gesture_triggers_parse_keys_modifiers_and_gestures() {
     let mods = vmods();
     let t = parse_gesture_trigger("M5+Super+f19:DoubleTap", &mods).unwrap();
-    assert_eq!((t.logo, t.alt, t.gesture, t.code), (true, false, Gesture::DoubleTap, key_code("f19").unwrap()));
-    assert_eq!(t.vmods, 1u64 << mods.bit("m5").unwrap());
+    assert_eq!((t.mods.logo, t.mods.alt, t.gesture, t.code), (true, false, Gesture::DoubleTap, key_code("f19").unwrap()));
+    assert_eq!(t.mods.vmods, 1u64 << mods.bit("m5").unwrap());
     assert_eq!(parse_gesture_trigger("f17:Tap", &mods).unwrap().gesture, Gesture::Tap);
     assert_eq!(parse_gesture_trigger("f17:LongTap", &mods).unwrap().gesture, Gesture::LongTap);
     assert!(parse_gesture_trigger("f17:Hold", &mods).is_err());
@@ -76,8 +76,8 @@ fn gesture_triggers_parse_keys_modifiers_and_gestures() {
 fn analog_triggers_parse_depth_modifiers_and_reject_nonsense() {
     let vm = vmods();
     let t = parse_analog_trigger("M5+Shift+1:Press@30", &vm).unwrap();
-    assert_eq!((t.code, t.edge, t.depth, t.shift), (2, Edge::Press, 30, true));
-    assert_eq!(t.vmods, 1u64 << vm.bit("M5").unwrap());
+    assert_eq!((t.code, t.edge, t.depth, t.mods.shift), (2, Edge::Press, 30, true));
+    assert_eq!(t.mods.vmods, 1u64 << vm.bit("M5").unwrap());
     assert_eq!(parse_analog_trigger("1:Release@100", &vm).unwrap().depth, 100);
     for bad in ["1:Press", "1:Press@0", "1:Press@101", "1:Press@x", "1:Release@-3", "nokey:Press@5", "1+2:Press@5"] {
         assert!(parse_analog_trigger(bad, &vm).is_err(), "{bad}");
