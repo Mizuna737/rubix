@@ -361,7 +361,10 @@ fn open_log_file() -> Option<std::fs::File> {
         let _ = std::fs::rename(&path, path.with_extension("log.1"));
     }
     let _ = std::fs::write(&marker, std::process::id().to_string());
-    std::fs::File::create(path).ok()
+    // Append mode, so Xwayland's stderr (appended to the same file) lands
+    // after our lines instead of being overwritten at our write offset.
+    std::fs::File::create(&path).ok()?;
+    std::fs::OpenOptions::new().append(true).open(path).ok()
 }
 
 /// Rotated `rubix.log.N` files kept besides the live one.
