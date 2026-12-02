@@ -230,6 +230,8 @@ pub(crate) struct BackendData {
 /// Per-CRTC (per-monitor) state: the smithay `Output`, its global, and the
 /// `DrmOutput` we scan out through.
 pub(crate) struct SurfaceData {
+    /// Whether a flip has completed yet, so the first one is logged.
+    presented_once: bool,
     /// The logical output mapped into the space.
     ///
     /// `pub(crate)` -- see `UdevData::backends`.
@@ -1190,6 +1192,7 @@ fn connector_connected(
             last_render: Instant::now(),
             flip_pending_since: None,
             power_off: false,
+            presented_once: false,
             last_scanout_promoted: None,
             last_scanout_candidate: None,
             dmabuf_feedback,
@@ -2607,6 +2610,14 @@ fn frame_finish(
         match surface.drm_output.frame_submitted() {
             Ok(feedback) => {
                 surface.flip_pending_since = None;
+                if !surface.presented_once {
+                    surface.presented_once = true;
+                    tracing::info!(
+                        "startup: first frame presented on {} at {:.3}s",
+                        surface.output.name(),
+                        crate::since_start()
+                    );
+                }
                 // wp_presentation: the frame is on screen now, so every callback
                 // collected for it gets its `presented` event.
                 //

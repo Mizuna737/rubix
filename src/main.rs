@@ -84,6 +84,13 @@ use smithay::xwayland::{X11Wm, XWayland, XWaylandEvent};
 use std::process::Stdio;
 pub use state::RubixState;
 
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Seconds since `main` started, for the `startup:` timeline log lines.
+pub(crate) fn since_start() -> f64 {
+    PROCESS_START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
+
 /// Which rendering/input backend to drive.
 enum Backend {
     /// Nested window under a host compositor (winit) -- dev/testing.
@@ -235,7 +242,7 @@ pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, displ
                     // Spawned clients get DISPLAY set explicitly from xdisplay at
                     // spawn time (see NavAction::Spawn in input.rs).
                     data.xdisplay = Some(display_number);
-                    tracing::info!("XWayland ready on :{display_number}");
+                    tracing::info!("startup: XWayland ready on :{display_number} at {:.3}s", since_start());
 
                     // Push the live display number into the systemd --user
                     // manager on EVERY Ready, respawns included. The startup
@@ -280,7 +287,7 @@ pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, displ
                             // theme this way; see `RubixState::theme_env`.
                             cmd.envs(data.theme_env.iter().cloned());
                             spawn_reaped(cmd);
-                            tracing::info!("ran startup command: {command}");
+                            tracing::info!("startup: ran startup command at {:.3}s: {command}", since_start());
                         }
                     }
                 }
@@ -851,6 +858,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // loop / backend bring-up -- see the module doc above
     // `handle_screen_subcommand`. `-c`/`--command` (below, after full
     // bring-up) is untouched by this.
+    since_start();
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = handle_screen_subcommand(&cli_args) {
         std::process::exit(code);
@@ -973,6 +981,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             crate::udev::init_udev(&mut event_loop, &mut data)?;
         }
     }
+    tracing::info!(
+        "startup: backend up, socket {} published at {:.3}s",
+        data.socket_name.to_string_lossy(),
+        since_start()
+    );
 
     init_xwayland(&event_loop.handle(), &data.display_handle);
 

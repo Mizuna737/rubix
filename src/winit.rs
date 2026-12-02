@@ -57,6 +57,7 @@ pub fn init_winit(
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
     }
 
+    let mut presented_once = false;
     event_loop.handle().insert_source(winit, move |event, _, data| {
         match event {
             WinitEvent::Resized { size, .. } => {
@@ -119,6 +120,10 @@ pub fn init_winit(
                         .unwrap();
                 }
                 backend.submit(Some(&[damage])).unwrap();
+                if !presented_once {
+                    presented_once = true;
+                    tracing::info!("startup: first frame presented on {} at {:.3}s", output.name(), crate::since_start());
+                }
 
                 // Service any screencopy captures now that this frame is
                 // presented. Re-bind to reach the renderer (the earlier bind's
