@@ -3835,13 +3835,7 @@ fn resolve_bar_module_configs(
     let size = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(1.0);
     let emphasis_above = |v: Option<f32>| v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
     let emphasis_color = |name: &str, text: &Option<String>| {
-        text.as_deref().and_then(|t| {
-            let parsed = parse_color(t);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar {name} emphasis_color {t:?}; using the accent"));
-            }
-            parsed
-        })
+        parse_color_or_note(text.as_deref(), |t| format!("unparseable bar {name} emphasis_color {t:?}; using the accent"))
     };
     let mut custom_out = std::collections::BTreeMap::new();
     for (name, raw) in custom {
@@ -3955,12 +3949,8 @@ fn resolve_bar_module_configs(
             step: size(volume.step, 5.0),
             max_volume: size(volume.max_volume, 100.0),
             show_percent: volume.show_percent.unwrap_or(true),
-            muted_color: volume.muted_color.as_deref().and_then(|t| {
-                let parsed = parse_color(t);
-                if parsed.is_none() {
-                    note_config_problem(format!("unparseable bar volume muted_color {t:?}; using the muted palette color"));
-                }
-                parsed
+            muted_color: parse_color_or_note(volume.muted_color.as_deref(), |t| {
+                format!("unparseable bar volume muted_color {t:?}; using the muted palette color")
             }),
             level_bar_nits: resolve_luminance(volume.level_bar_nits),
             level_bar_nits_track: volume.level_bar_nits_track.unwrap_or(true),
@@ -4024,12 +4014,8 @@ fn resolve_bar_network(raw: &Option<RawBarNetwork>) -> (BarNetworkConfig, Vec<Ba
         show_rates: raw.show_rates.unwrap_or(false),
         level_bar_nits: resolve_luminance(raw.level_bar_nits),
         level_bar_nits_track: raw.level_bar_nits_track.unwrap_or(true),
-        muted_color: raw.muted_color.as_deref().and_then(|t| {
-            let parsed = parse_color(t);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar network muted_color {t:?}; using the muted palette color"));
-            }
-            parsed
+        muted_color: parse_color_or_note(raw.muted_color.as_deref(), |t| {
+            format!("unparseable bar network muted_color {t:?}; using the muted palette color")
         }),
         on_click: clean(&raw.on_click),
         status_interval_s: raw.status_interval_s.unwrap_or(30).max(1),
@@ -4090,13 +4076,7 @@ fn resolve_bar_modules(raw: &Option<RawBarModules>, scope: &str) -> BarModuleLis
 
 fn resolve_bar_style(raw: &RawBarSettings, scope: &str) -> BarStyle {
     let color = |name: &str, text: &Option<String>| {
-        text.as_deref().and_then(|t| {
-            let parsed = parse_color(t);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar {name} {t:?}{scope}; using the default"));
-            }
-            parsed
-        })
+        parse_color_or_note(text.as_deref(), |t| format!("unparseable bar {name} {t:?}{scope}; using the default"))
     };
     let non_negative = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(0.0);
     let pill = color("pill_color", &raw.pill_color).map(|color| BarPill {
@@ -4152,13 +4132,7 @@ fn resolve_bar_settings(raw: &RawBarSettings, scope: &str) -> BarOutputConfig {
             backdrop_blur: raw.backdrop_blur.unwrap_or(false),
             refract: raw.refract.unwrap_or(false),
         },
-        color: raw.color.as_deref().and_then(|text| {
-            let parsed = parse_color(text);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar color {text:?}{scope}; using the theme color"));
-            }
-            parsed
-        }),
+        color: parse_color_or_note(raw.color.as_deref(), |t| format!("unparseable bar color {t:?}{scope}; using the theme color")),
         modules: resolve_bar_modules(&raw.modules, scope),
         style: resolve_bar_style(raw, scope),
         edge_glow: raw.edge_glow.unwrap_or(true),
@@ -4212,6 +4186,17 @@ fn resolve_search_sources(raw: Option<&[String]>) -> Vec<SearchSource> {
         out = vec![SearchSource::Windows, SearchSource::Apps, SearchSource::Commands];
     }
     out
+}
+
+/// `parse_color` on an optional value, recording `problem(text)` when it is set but unparseable.
+fn parse_color_or_note(text: Option<&str>, problem: impl FnOnce(&str) -> String) -> Option<Color32F> {
+    text.and_then(|t| {
+        let parsed = parse_color(t);
+        if parsed.is_none() {
+            note_config_problem(problem(t));
+        }
+        parsed
+    })
 }
 
 fn resolve_indicator_color(text: &str) -> Color32F {
