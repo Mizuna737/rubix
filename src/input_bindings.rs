@@ -267,7 +267,6 @@ pub struct GestureBinding {
     pub depth: u8,
     pub chain: Vec<NavAction>,
     /// For the cheat sheet and learn UI in a later batch.
-    #[allow(dead_code)]
     pub description: Option<String>,
 }
 
@@ -358,7 +357,6 @@ pub struct AnalogBinding {
     pub edge: Edge,
     pub depth: u8,
     pub chain: Vec<NavAction>,
-    #[allow(dead_code)]
     pub description: Option<String>,
 }
 
@@ -832,6 +830,7 @@ impl InputBindings {
 
     /// The virtual modifier a key acts as on this device: a matching device
     /// table's role first, else the global one.
+    #[cfg(test)]
     pub fn modifier_for(&self, facts: Option<&DeviceFacts>, code: u16) -> Option<u8> {
         self.modifier_role(facts, code).map(|(bit, _)| bit)
     }
@@ -907,11 +906,13 @@ impl InputBindings {
 
     /// The gesture setup for a key going down, or None when the key is not a
     /// gesture key for this device (plain typing: never delayed or consumed).
+    #[cfg(test)]
     pub fn key_cfg(&self, facts: Option<&DeviceFacts>, code: u16, mods: &ModifiersState, vmask: u64) -> Option<KeyCfg> {
         self.key_cfg_also(facts, code, mods, vmask, &[])
     }
 
     /// `key_cfg` with asserted `also` modifiers (see `mod_views`).
+    #[cfg(test)]
     pub fn key_cfg_also(&self, facts: Option<&DeviceFacts>, code: u16, mods: &ModifiersState, vmask: u64, also: &[(u8, u16)]) -> Option<KeyCfg> {
         self.key_setup(facts, code, mods, vmask, also, false).map(|(cfg, _)| cfg)
     }

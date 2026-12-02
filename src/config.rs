@@ -1208,7 +1208,6 @@ pub struct Keybind {
     mods: crate::input_bindings::ModKey,
     keysym: u32,
     /// For the cheat sheet and learn UI in a later batch.
-    #[allow(dead_code)]
     pub description: Option<String>,
     /// The first action of the chain: what chord echo and the map-cycle checks see.
     pub action: NavAction,

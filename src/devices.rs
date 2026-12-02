@@ -153,7 +153,6 @@ impl DeviceRegistry {
 
 /// What later pipeline stages need to know about the device behind an event.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // read by the gesture and binding stages in batch 2
 pub struct EventDevice {
     pub node: String,
     pub device: Option<u32>,

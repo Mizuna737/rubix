@@ -46,7 +46,6 @@ pub struct PointerBinding {
     pub trigger: PointerTrigger,
     pub chain: Vec<NavAction>,
     /// For the cheat sheet and learn UI in a later batch.
-    #[allow(dead_code)]
     pub description: Option<String>,
 }
 
