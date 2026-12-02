@@ -52,13 +52,7 @@ impl SeatHandler for RubixState {
         // Wayland and X11 alike: match the focused surface against each
         // window's wl_surface, as focused_window_id does.
         let surface = focused.and_then(|t| t.surface());
-        let id = surface.and_then(|surface| {
-            use smithay::wayland::seat::WaylandFocus;
-            self.windows
-                .iter()
-                .find(|(_, w)| w.wl_surface().is_some_and(|s| s.as_ref() == &surface))
-                .map(|(id, _)| *id)
-        });
+        let id = surface.and_then(|surface| self.window_id_for_surface(&surface));
         if let Some(id) = id {
             self.focus_history.record(id, std::time::Instant::now());
         }

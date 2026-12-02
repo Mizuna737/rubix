@@ -23,7 +23,6 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use smithay::reexports::calloop::{generic::Generic, EventLoop, Interest, Mode, PostAction};
-use smithay::wayland::seat::WaylandFocus;
 
 use crate::{
     input::NavAction,
@@ -312,11 +311,7 @@ struct WindowView {
 /// the window the user is really typing into.
 fn keyboard_focused_id(state: &RubixState) -> Option<u32> {
     let surface = state.seat.get_keyboard()?.current_focus()?.surface()?;
-    state
-        .windows
-        .iter()
-        .find(|(_, window)| window.wl_surface().is_some_and(|s| s.as_ref() == &surface))
-        .map(|(id, _)| *id)
+    state.window_id_for_surface(&surface)
 }
 
 fn build_snapshot(state: &RubixState) -> StateSnapshot {

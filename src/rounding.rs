@@ -1295,9 +1295,7 @@ where
         // belong on client chrome. A menu drawn at `inactive.opacity` because
         // it is not the focused window is the visible form of that mistake.
         let id = state
-            .windows
-            .iter()
-            .find_map(|(id, w)| (w == window).then_some(*id))
+            .window_id_for_window(window)
             .filter(|_| !crate::state::is_unmanaged(window));
         // Both windows of a stack switch are drawn by `tween_elements` while
         // it runs. The incoming top stays mapped so it keeps taking input, but

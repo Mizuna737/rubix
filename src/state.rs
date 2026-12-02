@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use smithay::reexports::wayland_server::Resource as _;
 use smithay::{
     desktop::{layer_map_for_output, LayerSurface, PopupManager, Space, Window, WindowSurface, WindowSurfaceType},
     input::{
@@ -333,6 +334,10 @@ pub struct RubixState {
     // Kept OUT of `windows` so the model/focus/IPC never see them; promoted to
     // `windows` on first buffer commit (see xdg_shell::handle_commit).
     pub(crate) unmapped: HashMap<u32, Window>,
+    /// Reverse index: wl_surface -> id for every entry of `windows` and `unmapped`.
+    /// Kept in sync by `track_window_surface` / `forget_window_surface`; an X11
+    /// window joins it when XWayland associates its surface.
+    surface_ids: HashMap<smithay::reexports::wayland_server::backend::ObjectId, u32>,
 
     // Set by any mutation that changes cube state (nav dispatch, window
     // map/unmap). The run-loop callback in main.rs checks-and-clears this once
@@ -881,6 +886,7 @@ impl RubixState {
             focus_history: Default::default(),
             next_id: 1,
             unmapped: HashMap::new(),
+            surface_ids: HashMap::new(),
             ipc_dirty: false,
             pending_config_errors: Vec::new(),
             wallpaper: crate::wallpaper::WallpaperManager::default(),
@@ -1394,6 +1400,46 @@ impl RubixState {
     /// X11 strings become `None` rather than `Some("")` so consumers can treat a
     /// missing identity uniformly. Shared by the IPC snapshot and the
     /// foreign-toplevel list so a window is named the same way everywhere.
+    /// Record `window`'s surface in the reverse index; call after inserting it into
+    /// `windows` or `unmapped`. A window with no surface yet (X11 before association)
+    /// is picked up later by `track_window_surface` again.
+    pub(crate) fn track_window_surface(&mut self, id: u32, window: &Window) {
+        if let Some(surface) = window.wl_surface() {
+            self.surface_ids.insert(surface.id(), id);
+        }
+    }
+
+    pub(crate) fn track_surface(&mut self, surface: &WlSurface, id: u32) {
+        self.surface_ids.insert(surface.id(), id);
+    }
+
+    pub(crate) fn forget_window_surface(&mut self, id: u32) {
+        self.surface_ids.retain(|_, v| *v != id);
+    }
+
+    /// Id of the mapped window whose surface is `surface`.
+    pub(crate) fn window_id_for_surface(&self, surface: &WlSurface) -> Option<u32> {
+        let id = *self.surface_ids.get(&surface.id())?;
+        self.windows.contains_key(&id).then_some(id)
+    }
+
+    /// Id of the staged (never committed a buffer) toplevel whose surface is `surface`.
+    pub(crate) fn unmapped_id_for_surface(&self, surface: &WlSurface) -> Option<u32> {
+        let id = *self.surface_ids.get(&surface.id())?;
+        self.unmapped.contains_key(&id).then_some(id)
+    }
+
+    /// Id under which `window` is tracked in `windows`. Falls back to a scan for a
+    /// window the index cannot see yet (an X11 window not yet associated with a surface).
+    pub(crate) fn window_id_for_window(&self, window: &Window) -> Option<u32> {
+        if let Some(surface) = window.wl_surface() {
+            if let Some(id) = self.window_id_for_surface(&surface) {
+                return (self.windows.get(&id) == Some(window)).then_some(id);
+            }
+        }
+        self.windows.iter().find_map(|(id, w)| (w == window).then_some(*id))
+    }
+
     pub(crate) fn window_identity(&self, id: u32) -> (Option<String>, Option<String>) {
         let Some(window) = self.windows.get(&id) else {
             return (None, None);
@@ -1421,10 +1467,7 @@ impl RubixState {
     /// Global top-left of the mapped window backing `surface`, for turning
     /// surface-local client coordinates back into compositor space.
     pub(crate) fn window_location(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
-        let window = self
-            .space
-            .elements()
-            .find(|window| window.wl_surface().is_some_and(|s| s.as_ref() == surface))?;
+        let window = self.windows.get(&self.window_id_for_surface(surface)?)?;
         self.space.element_location(window).map(|loc| loc.to_f64())
     }
 
@@ -2979,10 +3022,7 @@ impl RubixState {
         if is_unmanaged(window) {
             return None;
         }
-        self.windows
-            .iter()
-            .find(|(_, candidate)| *candidate == window)
-            .map(|(id, _)| *id)
+        self.window_id_for_window(window)
     }
 
     /// Deactivate the pointer constraint on every window except `keep`.
@@ -3150,6 +3190,7 @@ impl RubixState {
         if let Some(win) = self.windows.remove(&id) {
             self.space.unmap_elem(&win);
         }
+        self.forget_window_surface(id);
         self.fullscreen_windows.remove(&id);
         self.fullscreen_outputs.remove(&id);
         self.effects_locked_windows.remove(&id);

@@ -558,11 +558,7 @@ pub(crate) fn occlusion_map(state: &RubixState, output: &Output) -> HashMap<u32,
         if crate::state::is_unmanaged(window) {
             continue;
         }
-        if let Some(id) = state
-            .windows
-            .iter()
-            .find_map(|(id, w)| (w == window).then_some(*id))
-        {
+        if let Some(id) = state.window_id_for_window(window) {
             map.insert(id, covered_fraction(rect, &occluders));
         }
         occluders.push(rect);
