@@ -13,6 +13,6 @@ systemctl disable greetd.service 2>/dev/null || true
 [[ -f $backupDir/config.toml ]] && install -m 0644 "$backupDir/config.toml" /etc/greetd/config.toml
 [[ -f $backupDir/pam.greetd ]] && install -m 0644 "$backupDir/pam.greetd" /etc/pam.d/greetd
 rm -f /usr/local/bin/rubixSession /usr/share/wayland-sessions/rubix.desktop
-[[ ${1:-} == --purge ]] && rm -rf /var/lib/rubixGreeter /var/log/regreet
+[[ ${1:-} == --purge ]] && rm -rf /var/lib/rubixGreeter /var/log/regreet /var/cache/rubixGreeter
 
 echo "Restored. Re-enable the console login with: sudo systemctl enable getty@tty1.service"

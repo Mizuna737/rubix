@@ -19,6 +19,7 @@ mkdir -p "$backupDir"
 
 install -d -o "$userName" -g greeter -m 2750 "$greeterDir" "$greeterDir/config" "$greeterDir/config/rubix"
 install -d -o greeter -g greeter -m 0755 /var/log/regreet
+install -d -o greeter -g greeter -m 0700 /var/cache/rubixGreeter
 
 install -m 0644 "$srcDir/config.toml" /etc/greetd/config.toml
 install -m 0644 "$srcDir/pam.greetd" /etc/pam.d/greetd
