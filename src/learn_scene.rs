@@ -4,7 +4,7 @@
 //! config and a text measurer; every number and color comes from the config.
 
 use crate::bar_modules::BarPalette;
-use crate::bar_scene::{BarScene, FontStyle, ItemKind, LocalRect, Rgba};
+use crate::bar_scene::{with_alpha, BarScene, FontStyle, ItemKind, LocalRect, Rgba};
 use crate::config::{LearnColor, LearnConfig};
 use crate::device_profile::{DeviceProfile, KeyShape};
 use crate::learn_rows::Group;
@@ -31,7 +31,7 @@ pub(crate) fn resolve_colors(cfg: &LearnConfig, surface: Rgba, palette: &BarPale
         LearnColor::Surface => surface,
         LearnColor::Palette(p) => crate::bar_minimap::palette_color(p, palette),
     };
-    let faded = |c: Rgba, opacity: f32| [c[0], c[1], c[2], c[3] * opacity];
+    let faded = with_alpha;
     let highlight = pick(cfg.highlight_color);
     LearnColors {
         backdrop: faded(pick(cfg.backdrop_color), cfg.backdrop_opacity),
@@ -94,20 +94,14 @@ pub(crate) fn picture_rects(profile: &DeviceProfile, area: LocalRect, max_unit: 
         .collect()
 }
 
-/// `text` cut with an ellipsis to fit `max_w`.
+/// `text` cut with an ellipsis to fit `max_w`; empty when not even the ellipsis fits.
 fn fit(text: &str, max_w: f32, font: &FontStyle, measure: Measure) -> String {
-    if measure(text, font).0 <= max_w {
-        return text.to_owned();
+    let width = |t: &str| measure(t, font).0;
+    let cut = crate::text::truncate_to(text, max_w, &width);
+    if cut == crate::text::ELLIPSIS && width(&cut) > max_w {
+        return String::new();
     }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let candidate: String = chars.iter().collect::<String>() + "\u{2026}";
-        if measure(&candidate, font).0 <= max_w {
-            return candidate;
-        }
-    }
-    String::new()
+    cut
 }
 
 struct Painter<'a, 'b> {
@@ -119,7 +113,7 @@ impl Painter<'_, '_> {
     fn text(&mut self, key: u64, x: f32, y: f32, text: &str, color: Rgba, font: &FontStyle) -> (f32, f32) {
         let (w, h) = (self.inp.measure)(text, font);
         if !text.is_empty() {
-            self.scene.push(key, LocalRect::new(x, y, w, h), ItemKind::Text { text: text.to_owned(), font: font.clone(), color });
+            self.scene.push_text(key, LocalRect::new(x, y, w, h), text, font, color);
         }
         (w, h)
     }

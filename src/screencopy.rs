@@ -23,6 +23,9 @@
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -44,7 +47,7 @@ use smithay::{
             Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
         },
     },
-    utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Transform},
+    utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Size, Transform},
     wayland::shm::{with_buffer_contents, with_buffer_contents_mut},
 };
 
@@ -376,45 +379,118 @@ where
 {
     let mode = output.current_mode().ok_or("output has no mode")?;
     let phys = output.current_transform().transform_size(mode.size);
-    let scale = 1.0_f64;
 
     let elements = build_elements(state, renderer, output, pending.overlay_cursor);
 
     // Offscreen sized to the whole output; render Normal (the winit display's
     // Flipped180 is a window quirk, not the content) then read back the sub-rect.
-    let buffer_size = smithay::utils::Size::<i32, BufferCoord>::from((phys.w, phys.h));
-    let mut target = renderer
-        .create_buffer(Fourcc::Xrgb8888, buffer_size)
-        .map_err(|e| format!("create_buffer: {e:?}"))?;
-    {
-        let mut fb = renderer
-            .bind(&mut target)
-            .map_err(|e| format!("bind: {e:?}"))?;
-        let mut damage_tracker = OutputDamageTracker::new(phys, scale, Transform::Normal);
-        damage_tracker
-            .render_output(renderer, &mut fb, 0, &elements, [0.1, 0.1, 0.1, 1.0])
-            .map_err(|e| format!("render_output: {e:?}"))?;
+    let region = Rectangle::<i32, BufferCoord>::new(
+        Point::from((pending.region.loc.x, pending.region.loc.y)),
+        (pending.region.size.w, pending.region.size.h).into(),
+    );
+    let key = output.name();
+    let mut cache = SCREENCOPY_CACHE.with(|c| c.borrow_mut().remove(&key));
+    let result = render_to_cpu(
+        renderer,
+        &mut cache,
+        phys,
+        &elements,
+        [0.1, 0.1, 0.1, 1.0],
+        region,
+        false,
+        "screencopy",
+        |src, mapping_flipped| {
+            // Normalize to top-down ourselves and report no inversion, rather than
+            // depend on the client honouring the `y_invert` flag (grim does not
+            // reliably here). See `source_row` for the orientation semantics.
+            write_shm(&pending.buffer, src, pending.region.size.w, pending.region.size.h, mapping_flipped)
+        },
+    );
+    if let Some(cache) = cache {
+        SCREENCOPY_CACHE.with(|c| c.borrow_mut().insert(key, cache));
+    }
+    result?;
+    // Always false: we already delivered top-down pixels above.
+    Ok(false)
+}
 
-        let region = Rectangle::<i32, BufferCoord>::new(
-            Point::from((pending.region.loc.x, pending.region.loc.y)),
-            (pending.region.size.w, pending.region.size.h).into(),
-        );
+thread_local! {
+    /// Per-output offscreen + damage tracker reused across screencopy requests
+    /// (loop thread only; the renderbuffer is not `Send`).
+    static SCREENCOPY_CACHE: RefCell<HashMap<String, OffscreenCache>> = RefCell::new(HashMap::new());
+}
+
+/// A persistent offscreen renderbuffer and its damage tracker. Reusing both
+/// across captures avoids a GL allocation per capture and lets the tracker
+/// redraw only what changed (age 1) once the first full frame is in.
+pub(crate) struct OffscreenCache {
+    size: Size<i32, Physical>,
+    buffer: GlesRenderbuffer,
+    tracker: OutputDamageTracker,
+    rendered: bool,
+}
+
+/// Render `elements` into the cached offscreen (created or recreated on a size
+/// change; the first render into a fresh one is always a full redraw), read
+/// back `region`, and hand the mapped bytes plus `Mapping::flipped()` to
+/// `consume`. With `skip_if_undamaged`, an unchanged frame returns `Ok(None)`
+/// without a readback. A failed render drops the cache so the next call starts
+/// from a clean full frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_to_cpu<R, T>(
+    renderer: &mut R,
+    cache: &mut Option<OffscreenCache>,
+    phys: Size<i32, Physical>,
+    elements: &[RubixRenderElement<R>],
+    clear: [f32; 4],
+    region: Rectangle<i32, BufferCoord>,
+    skip_if_undamaged: bool,
+    path: &str,
+    consume: impl FnOnce(&[u8], bool) -> Result<T, String>,
+) -> Result<Option<T>, String>
+where
+    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesRenderbuffer> + Bind<GlesRenderbuffer>,
+    R::TextureId: Texture + Clone + Send + 'static,
+    RubixRenderElement<R>: RenderElement<R>,
+    R: crate::rounding::GlesAccess,
+{
+    if cache.as_ref().is_none_or(|c| c.size != phys) {
+        let buffer = renderer
+            .create_buffer(Fourcc::Xrgb8888, Size::<i32, BufferCoord>::from((phys.w, phys.h)))
+            .map_err(|e| format!("create_buffer: {e:?}"))?;
+        *cache = Some(OffscreenCache {
+            size: phys,
+            buffer,
+            tracker: OutputDamageTracker::new(phys, 1.0, Transform::Normal),
+            rendered: false,
+        });
+    }
+    let c = cache.as_mut().expect("cache populated above");
+    let age = usize::from(c.rendered);
+    let result = (|| {
+        let mut fb = renderer.bind(&mut c.buffer).map_err(|e| format!("bind: {e:?}"))?;
+        let damaged = c
+            .tracker
+            .render_output(renderer, &mut fb, age, elements, clear)
+            .map_err(|e| format!("render_output: {e:?}"))?
+            .damage
+            .is_some();
+        c.rendered = true;
+        if !damaged && skip_if_undamaged {
+            return Ok(None);
+        }
         let mapping = renderer
             .copy_framebuffer(&fb, region, Fourcc::Xrgb8888)
             .map_err(|e| format!("copy_framebuffer: {e:?}"))?;
-        // Normalize to top-down ourselves and report no inversion, rather than
-        // depend on the client honouring the `y_invert` flag (grim does not
-        // reliably here). See `source_row` for the orientation semantics.
-        let mapping_flipped = mapping.flipped();
-        log_readback_orientation("screencopy", mapping_flipped);
-        let src = renderer
-            .map_texture(&mapping)
-            .map_err(|e| format!("map_texture: {e:?}"))?;
-
-        write_shm(&pending.buffer, src, pending.region.size.w, pending.region.size.h, mapping_flipped)?;
-        // Always false: we already delivered top-down pixels above.
-        Ok(false)
+        let flipped = mapping.flipped();
+        log_readback_orientation(path, flipped);
+        let src = renderer.map_texture(&mapping).map_err(|e| format!("map_texture: {e:?}"))?;
+        consume(src, flipped).map(Some)
+    })();
+    if result.is_err() {
+        *cache = None;
     }
+    result
 }
 
 /// Copy the tightly-packed BGRX source into the client SHM buffer, honouring the

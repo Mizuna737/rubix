@@ -218,6 +218,11 @@ struct StreamState {
     /// blanking -- exactly the M2 "resubmit last frame's content unchanged"
     /// behaviour, now with real frames instead of a painted test pattern.
     last_frame: Option<Arc<FrameBuffer>>,
+    /// The frame most recently painted into a dequeued buffer. While the slot
+    /// still holds it there is nothing new to send, so `process` returns
+    /// without dequeuing or copying (damage-driven, like mutter). Cleared on
+    /// every state change so a (re)started stream always gets a full frame.
+    delivered: Option<Arc<FrameBuffer>>,
 }
 
 fn state_changed(
@@ -227,6 +232,7 @@ fn state_changed(
     new: pw::stream::StreamState,
 ) {
     tracing::debug!("[portal] pipewire stream state {old:?} -> {new:?}");
+    state.delivered = None;
     match new {
         pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming => {
             if let Some(reply) = state.node_id_reply.take() {
@@ -251,15 +257,20 @@ fn state_changed(
 /// the capture cadence), and to black (never uninitialized memory) before the
 /// very first capture has landed.
 fn process(state: &mut StreamState, stream: &pw::stream::Stream) {
+    if let Some(frame) = state.frame_slot.lock().unwrap().clone() {
+        state.last_frame = Some(frame);
+    }
+    if let (Some(last), Some(delivered)) = (&state.last_frame, &state.delivered) {
+        if Arc::ptr_eq(last, delivered) {
+            return;
+        }
+    }
+
     let Some(mut buffer) = stream.dequeue_buffer() else {
         return;
     };
     let datas = buffer.datas_mut();
     let Some(data) = datas.first_mut() else { return };
-
-    if let Some(frame) = state.frame_slot.lock().unwrap().clone() {
-        state.last_frame = Some(frame);
-    }
 
     let stride = state.width * 4;
     let expected_len = (stride * state.height) as usize;
@@ -297,6 +308,7 @@ fn process(state: &mut StreamState, stream: &pw::stream::Stream) {
     *chunk.offset_mut() = 0;
     *chunk.stride_mut() = stride as i32;
     *chunk.size_mut() = stride * state.height;
+    state.delivered = state.last_frame.clone();
 }
 
 fn run_pw_thread(
@@ -332,6 +344,7 @@ fn run_pw_thread(
         node_id_reply: Some(reply.clone()),
         frame_slot,
         last_frame: None,
+        delivered: None,
     };
 
     let _listener = stream

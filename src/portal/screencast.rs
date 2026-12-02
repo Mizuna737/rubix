@@ -24,11 +24,13 @@
 //! to wire up if a later milestone needs it; in the real request flow it will
 //! never be invoked.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use smithay::reexports::calloop::{self, timer::TimeoutAction, timer::Timer, EventLoop};
+use smithay::reexports::calloop::{self, timer::TimeoutAction, timer::Timer, EventLoop, LoopHandle};
 use zbus::fdo;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
@@ -506,6 +508,8 @@ pub fn init_portal(event_loop: &EventLoop<'static, RubixState>) {
     let active_captures: ActiveCaptures = Arc::new(Mutex::new(HashMap::new()));
     let active_captures_for_loop = active_captures.clone();
     let active_captures_for_timer = active_captures.clone();
+    let loop_handle = event_loop.handle();
+    let timer_armed = Rc::new(Cell::new(false));
 
     let registered =
         event_loop.handle().insert_source(bridge_channel, move |event, _, data: &mut RubixState| {
@@ -562,6 +566,7 @@ pub fn init_portal(event_loop: &EventLoop<'static, RubixState>) {
                             .lock()
                             .unwrap()
                             .insert(session_handle, (target, slot));
+                        arm_capture_timer(&loop_handle, &active_captures_for_timer, &timer_armed);
                     } else {
                         // Session vanished (raced with Close) between the
                         // check above and here; stop the thread we just
@@ -578,20 +583,6 @@ pub fn init_portal(event_loop: &EventLoop<'static, RubixState>) {
         return;
     }
 
-    // Capture cadence: re-render every active session's target at ~30fps and
-    // refresh its `FrameSlot`. A no-op (empty map, no renderer touched) while
-    // no session is streaming, so this runs unconditionally rather than being
-    // spawned/torn down per-session. Only produces real frames on the udev
-    // backend (`state.udev_handle` is `None` under nested winit); see
-    // `run_capture_tick`.
-    let capture_timer = Timer::from_duration(CAPTURE_INTERVAL);
-    if let Err(e) = event_loop.handle().insert_source(capture_timer, move |_, _, data: &mut RubixState| {
-        run_capture_tick(&active_captures_for_timer, data);
-        TimeoutAction::ToDuration(CAPTURE_INTERVAL)
-    }) {
-        tracing::warn!("[portal] failed to register capture timer ({e}); ScreenCast frames disabled");
-    }
-
     let spawned = std::thread::Builder::new().name("rubix-portal-dbus".to_string()).spawn(move || {
         async_io::block_on(async move {
             if let Err(e) = run_dbus_service(bridge_tx, sessions, active_captures).await {
@@ -606,6 +597,39 @@ pub fn init_portal(event_loop: &EventLoop<'static, RubixState>) {
     }
 }
 
+/// Capture cadence: while at least one session exists, re-render every active
+/// session's target at ~30fps and refresh its `FrameSlot`. The timer is armed
+/// by the first `StartStream` and drops itself on the first tick that finds no
+/// sessions, so an idle desktop carries no periodic wakeups. Only produces real
+/// frames on the udev backend (`state.udev_handle` is `None` under nested
+/// winit); see `run_capture_tick`.
+fn arm_capture_timer(
+    handle: &LoopHandle<'static, RubixState>,
+    active_captures: &ActiveCaptures,
+    armed: &Rc<Cell<bool>>,
+) {
+    if armed.get() {
+        return;
+    }
+    let active = active_captures.clone();
+    let armed_in_timer = armed.clone();
+    let mut caches: HashMap<OwnedObjectPath, Option<capture::OffscreenCache>> = HashMap::new();
+    let timer = Timer::from_duration(CAPTURE_INTERVAL);
+    match handle.insert_source(timer, move |_, _, data: &mut RubixState| {
+        if active.lock().unwrap().is_empty() {
+            armed_in_timer.set(false);
+            return TimeoutAction::Drop;
+        }
+        run_capture_tick(&active, data, &mut caches);
+        TimeoutAction::ToDuration(CAPTURE_INTERVAL)
+    }) {
+        Ok(_) => armed.set(true),
+        Err(e) => {
+            tracing::warn!("[portal] failed to register capture timer ({e}); ScreenCast frames disabled")
+        }
+    }
+}
+
 /// One capture-timer tick: re-render every active session's target and
 /// refresh its `FrameSlot`. Renderer acquisition mirrors `udev.rs`'s own
 /// render path (`render()`'s `single_renderer` call): only the udev backend
@@ -613,16 +637,25 @@ pub fn init_portal(event_loop: &EventLoop<'static, RubixState>) {
 /// winit -- there is no equivalent renderer handle to reach for there (see
 /// the M3/M4 milestone report for why real-content validation is deferred to
 /// the user's next udev/TTY session rather than exercised here).
-fn run_capture_tick(active_captures: &ActiveCaptures, data: &mut RubixState) {
+///
+/// `caches` holds each session's persistent offscreen + damage tracker. Once a
+/// session has a frame, a tick whose render finds no damage leaves the slot
+/// untouched (the pw thread sees the same `Arc` and skips its copy).
+fn run_capture_tick(
+    active_captures: &ActiveCaptures,
+    data: &mut RubixState,
+    caches: &mut HashMap<OwnedObjectPath, Option<capture::OffscreenCache>>,
+) {
     let Some(udev) = data.udev_handle.clone() else { return };
 
     let targets: Vec<(OwnedObjectPath, CaptureTarget, capture::FrameSlot)> = {
         let guard = active_captures.lock().unwrap();
-        if guard.is_empty() {
-            return;
-        }
         guard.iter().map(|(handle, (target, slot))| (handle.clone(), target.clone(), slot.clone())).collect()
     };
+    caches.retain(|handle, _| targets.iter().any(|(h, _, _)| h == handle));
+    if targets.is_empty() {
+        return;
+    }
 
     let mut guard = udev.borrow_mut();
     let primary = guard.primary_gpu;
@@ -635,8 +668,11 @@ fn run_capture_tick(active_captures: &ActiveCaptures, data: &mut RubixState) {
     };
 
     for (session_handle, target, slot) in targets {
-        match capture::capture_frame(data, &mut renderer, &target) {
-            Ok(frame) => *slot.lock().unwrap() = Some(Arc::new(frame)),
+        let has_frame = slot.lock().unwrap().is_some();
+        let cache = caches.entry(session_handle.clone()).or_default();
+        match capture::capture_frame(data, &mut renderer, &target, cache, has_frame) {
+            Ok(Some(frame)) => *slot.lock().unwrap() = Some(Arc::new(frame)),
+            Ok(None) => {}
             Err(e) => {
                 tracing::debug!("[portal] capture tick: {session_handle} ({target:?}) failed: {e}")
             }

@@ -19,6 +19,17 @@ pub(crate) type ItemKey = u64;
 
 pub(crate) type Rgba = [f32; 4];
 
+/// `c` with its alpha scaled by `a`.
+pub(crate) fn with_alpha(mut c: Rgba, a: f32) -> Rgba {
+    c[3] *= a;
+    c
+}
+
+/// `rgb` at full opacity.
+pub(crate) fn opaque(rgb: [f32; 3]) -> Rgba {
+    [rgb[0], rgb[1], rgb[2], 1.0]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Curve {
     /// Reachable through `AnimHint` once modules (and v2 Lua) set hints.
@@ -103,7 +114,6 @@ pub(crate) enum ItemKind {
     /// A soft-edged rect: coverage falls off over `softness` px on each side
     /// of the rect's edge, so it lights up to `softness` px outside `rect`.
     /// Drawn and tweened already; the first user is phase 3's edge signals.
-    #[allow(dead_code)]
     /// `taper` > 0 turns the rect into a lens: full thickness at the center of
     /// its long axis, shrinking smoothly to nothing at both ends.
     Glow { radii: [f32; 4], color: Rgba, softness: f32, taper: f32, nits: Option<f32> },
@@ -226,6 +236,16 @@ impl BarScene {
         self.items.push(SceneItem { key, rect, kind, anim });
     }
 
+    pub(crate) fn push_text(&mut self, key: ItemKey, rect: LocalRect, text: &str, font: &FontStyle, color: Rgba) {
+        self.push(key, rect, ItemKind::Text { text: text.to_owned(), font: font.clone(), color });
+    }
+
+    /// A rounded fill with a 1 px outline over it, at `key` and `key + 1`.
+    pub(crate) fn push_panel(&mut self, key: ItemKey, rect: LocalRect, radius: f32, fill: Rgba, border: Rgba, hint: AnimHint) {
+        self.push_hinted(key, rect, ItemKind::Shape { radii: [radius; 4], color: fill, nits: None }, hint);
+        self.push_hinted(key + 1, rect, ItemKind::Outline { radii: [radius; 4], color: border, width: 1.0, nits: None }, hint);
+    }
+
     pub(crate) fn translate(&mut self, dx: f32, dy: f32) {
         for item in &mut self.items {
             item.rect.x += dx;
@@ -323,11 +343,14 @@ pub(crate) struct SceneTween {
     entries: Vec<Entry>,
     drawn: Vec<Drawn>,
     next_id: u64,
+    /// The clip and white `drawn` was last rebuilt for once every animation had
+    /// finished; `step` has nothing to redo while those still hold.
+    settled: Option<(Option<LocalRect>, f32)>,
 }
 
 impl Default for SceneTween {
     fn default() -> Self {
-        Self { white_nits: SDR_WHITE_NITS, clip: None, entries: Vec::new(), drawn: Vec::new(), next_id: 0 }
+        Self { white_nits: SDR_WHITE_NITS, clip: None, entries: Vec::new(), drawn: Vec::new(), next_id: 0, settled: None }
     }
 }
 
@@ -342,6 +365,10 @@ impl SceneTween {
     /// out; a key whose text changed crossfades. An unchanged target never
     /// restarts a running animation.
     pub(crate) fn apply(&mut self, now: Instant, scene: &BarScene, default_dur: Duration) {
+        if scene.items.is_empty() && self.entries.is_empty() {
+            return;
+        }
+        self.settled = None;
         let mut under: Vec<Entry> = Vec::new();
         let mut by_key: HashMap<ItemKey, Entry> = HashMap::new();
         for e in std::mem::take(&mut self.entries) {
@@ -418,6 +445,9 @@ impl SceneTween {
     /// Advance to `now`: settle finished animations, drop faded-out entries and
     /// rebuild what gets drawn. True while any animation is still running.
     pub(crate) fn step(&mut self, now: Instant) -> bool {
+        if self.settled == Some((self.clip, self.white_nits)) {
+            return false;
+        }
         let mut live = false;
         self.entries.retain_mut(|e| {
             if e.progress(now) < 1.0 {
@@ -431,6 +461,7 @@ impl SceneTween {
             true
         });
         self.refresh(now);
+        self.settled = (!live).then_some((self.clip, self.white_nits));
         live
     }
 

@@ -16,7 +16,7 @@ use crate::bar_modules::{
     build_module, BarModule, BarPalette, EdgeInfo, ModuleAction, ModuleContext, ModuleEvent, TextMetrics, WallTime,
 };
 use crate::bar_popup::{layout_menu, menu_scene, tooltip_scene, PopupColors, PopupLayer, TOOLTIP_DELAY};
-use crate::bar_scene::{AnimHint, BarScene, Drawn, FontStyle, ItemKind, LocalRect, Rgba, SceneTween};
+use crate::bar_scene::{AnimHint, BarScene, Drawn, FontStyle, ItemKind, LocalRect, Rgba, SceneTween, opaque};
 use crate::config::{BarModuleConfigs, BarModuleLists, BarOutputConfig, BarSlots, BarStyle};
 use crate::model::geometry::Rect;
 use crate::model::grid::Monitor;
@@ -188,8 +188,7 @@ pub(crate) fn wake_delay(armed: &mut Option<Instant>, earliest: Option<Instant>,
 pub(crate) fn bar_palette(theme: Option<&Theme>, style: &BarStyle, sdr_white_nits: f32) -> BarPalette {
     let themed = |pick: fn(&Theme) -> [f32; 3], fallback: Rgba| -> Rgba {
         theme.map_or(fallback, |t| {
-            let [r, g, b] = abs10k_to_display_srgb(pick(t), sdr_white_nits);
-            [r, g, b, 1.0]
+            opaque(abs10k_to_display_srgb(pick(t), sdr_white_nits))
         })
     };
     let over = |c: Option<smithay::backend::renderer::Color32F>, base: Rgba| c.map_or(base, |c| [c.r(), c.g(), c.b(), c.a()]);
@@ -222,14 +221,13 @@ impl BarRuntime {
             return false;
         }
         self.popup.surface = state.theme().map_or(FALLBACK_SURFACE, |t| {
-            let [r, g, b] = abs10k_to_display_srgb(t.surface.abs10k, state.config.theme.sdr_white_nits);
-            [r, g, b, 1.0]
+            opaque(abs10k_to_display_srgb(t.surface.abs10k, state.config.theme.sdr_white_nits))
         });
         let now = Instant::now();
         let wall = WallTime::now();
         let metrics = RendererMetrics(&state.text);
-        let mut names: Vec<String> = Vec::new();
         let mut live = false;
+        let mut stepped = 0;
         for output in state.space.outputs() {
             let Some(geo) = state.space.output_geometry(output) else { continue };
             let name = output.name();
@@ -249,7 +247,10 @@ impl BarRuntime {
                 .filter(|m| m.output == name)
                 .map(|m| crate::bar_map::collect_inputs(state, &name, grid, !m.query.is_empty()));
             let stacked: std::collections::HashSet<u32> = state.stacked.iter().flatten().copied().collect();
+            // Window identities lock every toplevel; only a hover tooltip reads them.
+            let hovered = self.popup.hover.as_ref().is_some_and(|h| h.output == name);
             let identities: HashMap<u32, (Option<String>, Option<String>)> = grid
+                .filter(|_| hovered)
                 .map(|m| {
                     m.columns().iter().flat_map(|c| c.groups().iter().flat_map(|g| g.window_ids())).map(|id| (id, state.window_identity(id))).collect()
                 })
@@ -278,9 +279,12 @@ impl BarRuntime {
                 wall,
             };
             live |= self.step_output(&inputs);
-            names.push(name);
+            stepped += 1;
         }
-        self.outputs.retain(|name, _| names.contains(name));
+        if self.outputs.len() != stepped {
+            let names: Vec<String> = state.space.outputs().filter(|o| state.space.output_geometry(o).is_some()).map(|o| o.name()).collect();
+            self.outputs.retain(|name, _| names.contains(name));
+        }
         live
     }
 
@@ -520,6 +524,9 @@ fn update_edge_glow(bar: &mut OutputBar, inp: &OutputInputs) {
     let (width, height) = inp.size;
     let edges = inp.cfg.edges();
     let on = inp.cfg.edge_glow && inp.indicators_visible;
+    if !on && bar.glow_key.as_ref().is_some_and(|k| !k.on) {
+        return;
+    }
     let (left, right) = inp.grid.map_or((false, false), |m| {
         let band = m.band();
         (band.start > 0, band.end < m.columns().len())
@@ -613,23 +620,27 @@ fn update_edge_glow(bar: &mut OutputBar, inp: &OutputInputs) {
     bar.glow_key = Some(key);
 }
 
-/// Rebuild the tooltip and menu scenes for this output and feed them to their tweens. A popup
-/// that is gone gets an empty scene, which fades its items out.
-fn update_popups(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs, ctx: &ModuleContext, font: &FontStyle) {
-    let colors = PopupColors {
-        surface: popup.surface,
+fn popup_colors(surface: Rgba, inp: &OutputInputs, font: &FontStyle) -> PopupColors {
+    PopupColors {
+        surface,
         border: inp.palette.muted,
         text: inp.palette.text,
         muted: inp.palette.muted,
         accent: inp.palette.accent,
         font: font.clone(),
-    };
+    }
+}
+
+/// Rebuild the tooltip and menu scenes for this output and feed them to their tweens. A popup
+/// that is gone gets an empty scene, which fades its items out.
+fn update_popups(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs, ctx: &ModuleContext, font: &FontStyle) {
     let measure = |t: &str| inp.text.measure(t, font);
     let out = (inp.size.0 as f32, inp.size.1 as f32);
     let mut tooltip = BarScene::default();
     let mut menu_scene_out = BarScene::default();
     if let Some(menu) = popup.menu.as_mut() {
         if menu.output == inp.name {
+            let colors = popup_colors(popup.surface, inp, font);
             menu.stack.open_rested(inp.now);
             let built = crate::bar_dbusmenu::guarded("laying out a menu", || {
                 let layout = layout_menu(&menu.stack, menu.anchor, menu.side, out, &measure);
@@ -652,6 +663,7 @@ fn update_popups(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs
             if let Some(placed) = bar.modules.get(hover.module) {
                 let body = placed.edge.and_then(|edge| placed.module.tooltip(ctx, &edge)).filter(|t| !t.is_empty());
                 if let (Some(body), Some(anchor)) = (body, placed.tween.clip) {
+                    let colors = popup_colors(popup.surface, inp, font);
                     tooltip = tooltip_scene(&body, anchor, placed.side, out, &colors, &measure);
                 }
             }
@@ -700,14 +712,7 @@ fn update_map(bar: &mut OutputBar, popup: &mut PopupLayer, inp: &OutputInputs, f
                     .into_iter()
                     .map(|(key, r)| (key, LocalRect::new(r.x + origin.0, r.y + origin.1, r.w, r.h)))
                     .collect();
-                let colors = PopupColors {
-                    surface: popup.surface,
-                    border: inp.palette.muted,
-                    text: inp.palette.text,
-                    muted: inp.palette.muted,
-                    accent: inp.palette.accent,
-                    font: font.clone(),
-                };
+                let colors = popup_colors(popup.surface, inp, font);
                 let stepped = crate::bar_map::step_map(
                     map,
                     &crate::bar_map::StepInputs {

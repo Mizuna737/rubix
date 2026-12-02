@@ -1917,6 +1917,7 @@ impl RubixState {
         // or material edit just repaints.
         let bar_reservation_changed = new.bar.reservation_key() != self.config.bar.reservation_key();
         self.config.bar = new.bar;
+        self.bar_custom.wanted_for = None;
         self.config.focus_follows_mouse = new.focus_follows_mouse;
         self.config.mouse_follows_focus = new.mouse_follows_focus;
         // Swapped before the report below, so an edit that changes the sink is
@@ -2432,8 +2433,12 @@ impl RubixState {
         if crate::bar_dbusmenu::guarded("polling tray menus", || self.poll_tray_menu()).is_none() {
             self.menu_abort();
         }
-        let wanted = crate::bar_custom::wanted_instances(self);
-        self.bar_custom.reconcile(&wanted);
+        let outputs = self.space.outputs().count();
+        if self.bar_custom.wanted_for != Some(outputs) {
+            let wanted = crate::bar_custom::wanted_instances(self);
+            self.bar_custom.reconcile(&wanted);
+            self.bar_custom.wanted_for = Some(outputs);
+        }
         let mut runtime = std::mem::take(&mut self.bar_runtime);
         let live = runtime.step_all(self, transition);
         self.bar_runtime = runtime;
