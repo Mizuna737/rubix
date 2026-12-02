@@ -323,11 +323,14 @@ pub(crate) struct SceneTween {
     entries: Vec<Entry>,
     drawn: Vec<Drawn>,
     next_id: u64,
+    /// The clip and white `drawn` was last rebuilt for once every animation had
+    /// finished; `step` has nothing to redo while those still hold.
+    settled: Option<(Option<LocalRect>, f32)>,
 }
 
 impl Default for SceneTween {
     fn default() -> Self {
-        Self { white_nits: SDR_WHITE_NITS, clip: None, entries: Vec::new(), drawn: Vec::new(), next_id: 0 }
+        Self { white_nits: SDR_WHITE_NITS, clip: None, entries: Vec::new(), drawn: Vec::new(), next_id: 0, settled: None }
     }
 }
 
@@ -342,6 +345,10 @@ impl SceneTween {
     /// out; a key whose text changed crossfades. An unchanged target never
     /// restarts a running animation.
     pub(crate) fn apply(&mut self, now: Instant, scene: &BarScene, default_dur: Duration) {
+        if scene.items.is_empty() && self.entries.is_empty() {
+            return;
+        }
+        self.settled = None;
         let mut under: Vec<Entry> = Vec::new();
         let mut by_key: HashMap<ItemKey, Entry> = HashMap::new();
         for e in std::mem::take(&mut self.entries) {
@@ -418,6 +425,9 @@ impl SceneTween {
     /// Advance to `now`: settle finished animations, drop faded-out entries and
     /// rebuild what gets drawn. True while any animation is still running.
     pub(crate) fn step(&mut self, now: Instant) -> bool {
+        if self.settled == Some((self.clip, self.white_nits)) {
+            return false;
+        }
         let mut live = false;
         self.entries.retain_mut(|e| {
             if e.progress(now) < 1.0 {
@@ -431,6 +441,7 @@ impl SceneTween {
             true
         });
         self.refresh(now);
+        self.settled = (!live).then_some((self.clip, self.white_nits));
         live
     }
 
