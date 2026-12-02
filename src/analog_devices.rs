@@ -157,17 +157,21 @@ fn read_events(fd: &OwnedFd, axes: &[Axis], samples: &mut Vec<(u16, u8)>) -> boo
 
 impl RubixState {
     fn open_analog_node(&mut self, c: &Candidate) -> Option<OwnedFd> {
-        // logind hands a device to one TakeDevice per session, so when libinput
-        // already holds the node the session open fails; the seat ACL still
-        // allows a plain open.
-        let opened = self.analog_session.as_mut().and_then(|open| open(&c.path)).or_else(|| {
+        // logind hands a device to one TakeDevice per session: taking a node
+        // that also has keys would lock libinput out of it whenever we get there
+        // first. Open those directly (the seat ACL allows it) and leave the
+        // session open to axis-only nodes libinput never claims.
+        let plain = || {
             std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
                 .open(&c.path)
                 .ok()
                 .map(OwnedFd::from)
-        });
+        };
+        let has_keys = read_sysfs(&c.node, "capabilities/key")
+            .is_some_and(|caps| caps.split_whitespace().any(|w| u64::from_str_radix(w, 16).is_ok_and(|v| v != 0)));
+        let opened = if has_keys { plain() } else { self.analog_session.as_mut().and_then(|open| open(&c.path)).or_else(plain) };
         if opened.is_none() && self.analog_warned.insert(c.node.clone()) {
             tracing::warn!("analog: could not open {} ({} {:04x}:{:04x})", c.path.display(), c.name, c.vendor, c.product);
         }
