@@ -3,7 +3,7 @@
 [GTK]
 application_prefer_dark_theme = true
 cursor_theme_name = "default"
-font_name = "Cantarell 14"
+font_name = "JetBrainsMono Nerd Font 14"
 
 [commands]
 reboot = [ "systemctl", "reboot" ]
