@@ -214,6 +214,8 @@ pub struct Config {
     /// Live/hot-reloadable: `RubixState::reload_config` re-arms the idle
     /// timer against the new `screen_off_seconds` immediately.
     pub idle: IdleConfig,
+    /// `[lock]`: what a locked session (ext-session-lock) shows. Live/hot-reloadable.
+    pub lock: LockConfig,
 
     /// Which layer-shell surfaces stay visible above an exclusive fullscreen window.
     pub fullscreen: FullscreenConfig,
@@ -997,6 +999,14 @@ impl BarConfig {
     }
 }
 
+/// Resolved `[lock]`. See `config/default/` for the on-disk defaults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LockConfig {
+    /// Drawn on every output while the session is locked, under the locker's
+    /// own surface and alone on an output the locker has not covered (yet).
+    pub color: Color32F,
+}
+
 /// Resolved `[idle]`. See `config/default/` for the on-disk defaults.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IdleConfig {
@@ -1527,6 +1537,8 @@ struct RawConfig {
     idle: RawIdle,
     #[serde(default)]
     fullscreen: RawFullscreen,
+    #[serde(default)]
+    lock: RawLock,
     // Optional section: a config omitting [theme] leaves the feature off --
     // no solve, no file write, no spawn. See `ThemeConfig::enable`.
     #[serde(default)]
@@ -1815,6 +1827,22 @@ fn default_overlay_above() -> bool {
 
 fn default_above_namespaces() -> Vec<String> {
     vec!["notifications".to_string()]
+}
+
+#[derive(Deserialize)]
+struct RawLock {
+    #[serde(default = "default_lock_color")]
+    color: String,
+}
+
+impl Default for RawLock {
+    fn default() -> Self {
+        RawLock { color: default_lock_color() }
+    }
+}
+
+fn default_lock_color() -> String {
+    "#000000".into()
 }
 
 // Optional section: a config omitting `[idle]` parses fine, taking the
@@ -2401,6 +2429,16 @@ impl Config {
             fullscreen: FullscreenConfig {
                 overlay_above: raw.fullscreen.overlay_above,
                 above_namespaces: raw.fullscreen.above_namespaces,
+            },
+            lock: LockConfig {
+                // Always opaque: the lock screen never shows what is behind it.
+                color: match parse_color(&raw.lock.color) {
+                    Some(c) => Color32F::new(c.r(), c.g(), c.b(), 1.0),
+                    None => {
+                        note_config_problem(format!("unparseable lock color {:?}; using black", raw.lock.color));
+                        Color32F::new(0.0, 0.0, 0.0, 1.0)
+                    }
+                },
             },
             theme: resolve_theme(raw.theme, sdr_white_nits),
             bar: resolve_bar(raw.bar),

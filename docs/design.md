@@ -165,6 +165,16 @@ Example default bindings (configurable):
 | Window switcher overlay | `Super + Space` |
 | Move window to group | `Super + Shift + H/J/K/L` |
 
+### Session lock
+
+`ext-session-lock-v1` (src/session_lock.rs): a locker such as `swaylock` is
+bound with `Spawn` (no built-in locker). While locked, every output, capture
+and screenshare shows only lock surfaces over the `[lock] color`; input goes
+only to the lock surface (VT switching aside) and no binding, gesture or IPC
+action runs. If the locker dies the session stays locked and a new locker can
+take over; only the owning locker's `unlock_and_destroy` unlocks. `get_state`
+reports `locked`.
+
 ---
 
 ## Configuration

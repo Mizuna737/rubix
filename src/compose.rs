@@ -103,7 +103,7 @@ where
 /// Compositor chrome (bar, popups, cursor, indicators...) is never client HDR
 /// content, so on the composite pass it takes `Decode(Sdr)` at `white` nits; the
 /// SDR pass leaves it untouched.
-fn wrap_chrome<R>(
+pub(crate) fn wrap_chrome<R>(
     elems: Vec<RubixRenderElement<R>>,
     wrap: &WrapMode<'_>,
     scale: f64,
@@ -177,6 +177,10 @@ where
     R::TextureId: Texture + Clone + Send + 'static,
     RubixRenderElement<R>: RenderElement<R>,
 {
+    if state.session_lock.is_locked() {
+        return crate::session_lock::lock_output_elements(state, renderer, output, &opts);
+    }
+
     // Two separate locals, not one: on `HdrComposite` the pass forwards the
     // caller's flag to `space_elements` but always asks `wallpaper.element`
     // for the untone-mapped image, since this pass installs its own

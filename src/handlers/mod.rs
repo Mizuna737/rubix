@@ -57,6 +57,7 @@ impl SeatHandler for RubixState {
             self.focus_history.record(id, std::time::Instant::now());
         }
         self.layers_dirty = true;
+        self.lock_focus_changed();
     }
 }
 

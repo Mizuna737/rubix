@@ -69,6 +69,7 @@ pub fn init_winit(
                     None,
                     None,
                 );
+                data.lock_reconfigure();
             }
             WinitEvent::Input(event) => data.process_input_event(event),
             WinitEvent::Redraw => {
@@ -130,6 +131,7 @@ pub fn init_winit(
                 }
 
                 crate::udev::send_frames(&data.space, &output, data.start_time.elapsed());
+                crate::session_lock::send_lock_frames(data, &output, data.start_time.elapsed());
 
                 data.space.refresh();
                 data.popups.cleanup();

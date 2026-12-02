@@ -17,8 +17,9 @@
 //! path serves both the winit `GlesRenderer` and the udev `MultiRenderer`.
 //!
 //! Scope (v1): full-output and region SHM capture. `overlay_cursor` is honoured.
-//! Linux-dmabuf buffers are not advertised (SHM only); multi-output assumes the
-//! single output sits at the origin (see the multi-monitor sprint item).
+//! Linux-dmabuf buffers are not advertised (SHM only). Every element is built
+//! output-local by `compose_output_elements`, so outputs at any position (and
+//! rotated ones) capture their own content; the region is output-local logical.
 
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -571,7 +572,8 @@ fn write_shm(
 /// Build the output's render element list, top-to-bottom: cursor (optional) ->
 /// overlay -> top -> tiled windows -> bottom -> background. Mirrors the backend
 /// render paths' z-order, minus the rotation ghosts (irrelevant to a still
-/// capture). Assumes a single output at the origin.
+/// capture). Output-local for any output position; the cursor is drawn only on
+/// the output the pointer is over.
 fn build_elements<R>(
     state: &RubixState,
     renderer: &mut R,
@@ -612,7 +614,7 @@ where
             wrap: crate::compose::WrapMode::Sdr { tonemap },
             include_wallpaper: true,
             cursor: if overlay_cursor {
-                crate::compose::CursorMode::Global
+                crate::compose::CursorMode::OutputLocal
             } else {
                 crate::compose::CursorMode::Hidden
             },

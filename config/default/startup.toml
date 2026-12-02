@@ -73,3 +73,10 @@ screen_off_seconds = 600
 # hardware, weigh that against a fullscreen window pinning the panel on
 # indefinitely.
 inhibit_when_fullscreen = true
+
+[lock]
+# While the session is locked (by swaylock or another ext-session-lock
+# client), every screen shows this color behind the locker's own window, and
+# only this color on a screen the locker has not covered yet or after the
+# locker exits without unlocking. Hex `#rrggbb`; alpha is ignored.
+color = "#000000"

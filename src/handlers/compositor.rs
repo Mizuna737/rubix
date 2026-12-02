@@ -205,6 +205,7 @@ impl CompositorHandler for RubixState {
     fn destroyed(&mut self, surface: &WlSurface) {
         // Whatever the surface showed is gone; nothing else tells the renderer.
         self.nudge_paced_all();
+        self.lock_surface_destroyed();
         if self.idle_inhibitors.remove(surface) {
             self.sync_idle_inhibited();
         }

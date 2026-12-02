@@ -239,6 +239,8 @@ struct StateSnapshot {
     activity_source: ActivitySource,
     /// Names of the binding layers currently on, highest precedence first.
     active_layers: Vec<String>,
+    /// An ext-session-lock locker (e.g. swaylock) holds the session.
+    locked: bool,
 }
 
 /// A discrete state change pushed to `subscribe_events` clients as
@@ -331,6 +333,7 @@ fn build_snapshot(state: &RubixState) -> StateSnapshot {
             activity_idle_ms: state.last_activity.elapsed().as_millis() as u64,
             activity_source: state.last_activity_source,
             active_layers: state.active_layer_names(),
+            locked: state.session_lock.is_locked(),
         };
     };
     let columns = monitor
@@ -364,6 +367,7 @@ fn build_snapshot(state: &RubixState) -> StateSnapshot {
         activity_idle_ms: state.last_activity.elapsed().as_millis() as u64,
         activity_source: state.last_activity_source,
         active_layers: state.active_layer_names(),
+        locked: state.session_lock.is_locked(),
     }
 }
 
@@ -417,6 +421,9 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
             Ok(Request::Action { action }) => {
                 data.dispatch_nav(action);
                 Reply::Ok
+            }
+            Ok(Request::FocusWindow { .. }) if data.session_lock.is_locked() => {
+                Reply::Error { message: "session is locked".into() }
             }
             Ok(Request::FocusWindow { id }) => {
                 if data.focus_window_by_id(id) {

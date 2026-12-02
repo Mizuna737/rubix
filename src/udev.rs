@@ -1648,6 +1648,7 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     let frame_duration = surface.frame_duration;
     let output = surface.output.clone();
     send_frames(&data.space, &output, data.start_time.elapsed());
+    crate::session_lock::send_lock_frames(data, &output, data.start_time.elapsed());
 
     drop(guard);
 
@@ -2236,6 +2237,10 @@ fn fullscreen_candidate_id(state: &RubixState, output: &Output) -> Option<u32> {
 }
 
 fn fullscreen_scanout_target(state: &RubixState, output: &Output, hdr_capable: bool) -> Option<DecodeKind> {
+    // The lock screen composites; no window's buffer may reach a plane.
+    if state.session_lock.is_locked() {
+        return None;
+    }
     let output_geo = state.space.output_geometry(output)?;
     state.fullscreen_windows.iter().find_map(|id| {
         if !state.is_fullscreen_on(*id, output) {
