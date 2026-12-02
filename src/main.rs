@@ -99,12 +99,15 @@ pub(crate) fn greeter_mode() -> bool {
 enum Launch {
     /// A normal session, optionally spawning one command (`-c`, nested dev).
     Session(Option<String>),
+    /// `--start-locked`: a normal session that boots locked; see `session_lock`.
+    StartLocked,
     /// `--greeter -- <command> [args...]`: run the command, exit when it does.
     Greeter(Vec<String>),
     Help,
 }
 
 const USAGE: &str = "usage: rubix [-c|--command <cmd>]
+       rubix --start-locked
        rubix --greeter -- <command> [args...]
        rubix screen on|off|toggle|status [OUTPUT]
        rubix idle poke
@@ -118,6 +121,7 @@ fn parse_launch(args: &[String]) -> Option<Launch> {
     match args.as_slice() {
         [] => Some(Launch::Session(None)),
         ["-c" | "--command", command] => Some(Launch::Session(Some(command.to_string()))),
+        ["--start-locked"] => Some(Launch::StartLocked),
         ["-h" | "--help"] => Some(Launch::Help),
         ["--greeter", rest @ ..] => {
             let command = rest.strip_prefix(&["--"]).unwrap_or(rest);
@@ -378,7 +382,7 @@ fn push_display_env(n: u32) {
 /// respawn must never relaunch the whole session over itself. The startup
 /// wallpaper's theme is usually still decoding, so `theme_env` is often empty
 /// here; the theme file and `on_change` hook still follow when it lands.
-fn run_startup_commands(data: &RubixState, display: Option<u32>) {
+pub(crate) fn run_startup_commands(data: &RubixState, display: Option<u32>) {
     for command in &data.config.startup {
         let mut cmd = std::process::Command::new("sh");
         cmd.arg("-c").arg(command);
@@ -998,7 +1002,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let display: Display<RubixState> = Display::new()?;
     let config = crate::config::Config::load();
+    let start_locked = matches!(launch, Launch::StartLocked);
+    if start_locked && config.lock.command.trim().is_empty() {
+        tracing::error!("--start-locked needs [lock] command; refusing to boot an unlocked session");
+        eprintln!("rubix: --start-locked needs [lock] command in the config");
+        mark_clean_exit();
+        std::process::exit(1);
+    }
     let mut data = RubixState::new(&mut event_loop, display, config);
+    // Before any backend exists, so no frame precedes the lock.
+    if start_locked {
+        data.start_locked();
+    }
 
     // Problems noticed while parsing the config above. Deliberately deferred
     // rather than reported inline: at this point neither sink can receive
@@ -1109,7 +1124,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Before the first dispatch, which renders the first frame and can
         // block for seconds on a cold GL shader cache.
-        run_startup_commands(&data, reserved_display);
+        if let Some(boot) = &mut data.session_lock.boot {
+            // Held until the first unlock: startup commands launch the
+            // user's session services, which belong behind the login.
+            boot.deferred_startup = Some(reserved_display);
+        } else {
+            run_startup_commands(&data, reserved_display);
+        }
+        if start_locked {
+            data.boot_locker_spawn();
+        }
     }
 
     init_config_watch(&event_loop);
@@ -1233,6 +1257,8 @@ mod launch_tests {
         assert_eq!(parse(&["--greeter", "regreet"]), Some(Launch::Greeter(vec!["regreet".into()])));
         assert_eq!(parse(&["--greeter", "--"]), None);
         assert_eq!(parse(&["--greeter"]), None);
+        assert_eq!(parse(&["--start-locked"]), Some(Launch::StartLocked));
+        assert_eq!(parse(&["--start-locked", "-c", "x"]), None);
         assert_eq!(parse(&["-c"]), None);
         assert_eq!(parse(&["outputs"]), None);
         assert_eq!(parse(&["--bogus"]), None);

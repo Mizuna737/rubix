@@ -1002,11 +1002,14 @@ impl BarConfig {
 }
 
 /// Resolved `[lock]`. See `config/default/` for the on-disk defaults.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LockConfig {
     /// Drawn on every output while the session is locked, under the locker's
     /// own surface and alone on an output the locker has not covered (yet).
     pub color: Color32F,
+    /// Shell command for the boot-time locker (`rubix --start-locked`);
+    /// empty when unset.
+    pub command: String,
 }
 
 /// Resolved `[idle]`. See `config/default/` for the on-disk defaults.
@@ -1835,11 +1838,13 @@ fn default_above_namespaces() -> Vec<String> {
 struct RawLock {
     #[serde(default = "default_lock_color")]
     color: String,
+    #[serde(default)]
+    command: String,
 }
 
 impl Default for RawLock {
     fn default() -> Self {
-        RawLock { color: default_lock_color() }
+        RawLock { color: default_lock_color(), command: String::new() }
     }
 }
 
@@ -2441,6 +2446,7 @@ impl Config {
                         Color32F::new(0.0, 0.0, 0.0, 1.0)
                     }
                 },
+                command: raw.lock.command,
             },
             theme: resolve_theme(raw.theme, sdr_white_nits),
             bar: resolve_bar(raw.bar),

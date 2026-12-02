@@ -281,6 +281,7 @@ pub(crate) struct LayerView {
 struct OutputPowerView {
     name: String,
     on: bool,
+    primary: bool,
 }
 
 #[derive(Serialize)]
@@ -469,13 +470,16 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
                 data.notify_activity(crate::state::ActivitySource::Ipc);
                 Reply::Ok
             }
-            Ok(Request::ScreenStatus) => Reply::ScreenStatus {
-                outputs: data
-                    .output_power_status()
-                    .into_iter()
-                    .map(|(name, off)| OutputPowerView { name, on: !off })
-                    .collect(),
-            },
+            Ok(Request::ScreenStatus) => {
+                let primary = data.primary_output_name();
+                Reply::ScreenStatus {
+                    outputs: data
+                        .output_power_status()
+                        .into_iter()
+                        .map(|(name, off)| OutputPowerView { primary: primary.as_deref() == Some(name.as_str()), name, on: !off })
+                        .collect(),
+                }
+            }
             Ok(Request::SetWallpaper { path, output }) => {
                 match data.wallpaper.set(output.as_deref(), std::path::Path::new(&path)) {
                     Ok(()) => {

@@ -103,6 +103,49 @@ impl<T: PartialEq> LockBook<T> {
     pub(crate) fn locker(&self) -> Option<&T> {
         self.locker.as_ref()
     }
+
+    /// Locked with no locker, as after a crashed locker: the boot-locked
+    /// session, until the first client takes the lock and unlocks it.
+    pub(crate) fn start_locked(&mut self) {
+        self.locked = true;
+    }
+}
+
+/// Respawn delays for the boot locker: 0.5s, doubling to 8s, back to 0.5s
+/// once a locker has survived 30s.
+#[derive(Debug)]
+pub(crate) struct RespawnBackoff {
+    next: std::time::Duration,
+}
+
+impl RespawnBackoff {
+    const MIN: std::time::Duration = std::time::Duration::from_millis(500);
+    const MAX: std::time::Duration = std::time::Duration::from_secs(8);
+    const STABLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    pub(crate) fn new() -> Self {
+        Self { next: Self::MIN }
+    }
+
+    /// The wait before respawning a locker that ran for `ran_for` before exiting.
+    pub(crate) fn delay_after(&mut self, ran_for: std::time::Duration) -> std::time::Duration {
+        if ran_for >= Self::STABLE {
+            self.next = Self::MIN;
+        }
+        let delay = self.next;
+        self.next = (delay * 2).min(Self::MAX);
+        delay
+    }
+}
+
+/// `rubix --start-locked`: the session boots locked and `[lock] command` runs
+/// as the locker until the first unlock.
+pub(crate) struct BootLock {
+    backoff: RespawnBackoff,
+    exits: smithay::reexports::calloop::channel::Sender<std::time::Duration>,
+    /// Set by `main` when startup commands are held back; `Some(display)`
+    /// runs them on the first unlock.
+    pub(crate) deferred_startup: Option<Option<u32>>,
 }
 
 pub(crate) struct SessionLock {
@@ -113,6 +156,8 @@ pub(crate) struct SessionLock {
     focus_output: Option<Output>,
     /// Per-output cover, kept so its id (and so damage) is stable across frames.
     covers: RefCell<HashMap<String, SolidColorBuffer>>,
+    /// `Some` from boot until the first unlock when started with `--start-locked`.
+    pub(crate) boot: Option<BootLock>,
 }
 
 impl SessionLock {
@@ -123,6 +168,7 @@ impl SessionLock {
             surfaces: Vec::new(),
             focus_output: None,
             covers: RefCell::new(HashMap::new()),
+            boot: None,
         }
     }
 
@@ -169,6 +215,11 @@ impl SessionLockHandler for RubixState {
             return;
         }
         tracing::info!("session unlocked");
+        if let Some(boot) = self.session_lock.boot.take() {
+            if let Some(display) = boot.deferred_startup {
+                crate::run_startup_commands(self, display);
+            }
+        }
         self.session_lock.surfaces.clear();
         self.session_lock.focus_output = None;
         self.focus_active_window();
@@ -227,6 +278,74 @@ impl RubixState {
             pointer.frame(self);
         }
         self.ipc_dirty = true;
+    }
+
+    /// `--start-locked`: lock before any output exists, so the first frame on
+    /// every output is already the lock cover. Call before the backend starts.
+    pub(crate) fn start_locked(&mut self) {
+        use smithay::reexports::calloop::channel;
+        let (tx, rx) = channel::channel::<std::time::Duration>();
+        let inserted = self.loop_handle.insert_source(rx, |event, _, data: &mut RubixState| {
+            if let channel::Event::Msg(ran_for) = event {
+                data.boot_locker_exited(ran_for);
+            }
+        });
+        if let Err(e) = inserted {
+            tracing::error!("boot lock: failed to watch the locker: {e}");
+        }
+        self.session_lock.book.start_locked();
+        self.session_lock.boot = Some(BootLock { backoff: RespawnBackoff::new(), exits: tx, deferred_startup: None });
+    }
+
+    /// Run `[lock] command`; its exit (or a failed spawn) is reported on the
+    /// boot lock's channel with how long it ran.
+    pub(crate) fn boot_locker_spawn(&mut self) {
+        let Some(boot) = &self.session_lock.boot else { return };
+        let tx = boot.exits.clone();
+        let command = self.config.lock.command.trim().to_string();
+        if command.is_empty() {
+            tracing::error!("boot lock: [lock] command is empty; the session stays locked with no locker");
+            return;
+        }
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(&command);
+        if let Some(n) = self.xdisplay {
+            cmd.env("DISPLAY", format!(":{n}"));
+        }
+        cmd.envs(self.theme_env.iter().cloned());
+        let started = std::time::Instant::now();
+        match cmd.spawn() {
+            Ok(mut child) => {
+                tracing::info!("boot lock: locker started: {command}");
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    let _ = tx.send(started.elapsed());
+                });
+            }
+            Err(e) => {
+                tracing::warn!("boot lock: failed to spawn locker: {e}");
+                let _ = tx.send(std::time::Duration::ZERO);
+            }
+        }
+    }
+
+    /// The locker process ended. The respawn always waits out the backoff,
+    /// and re-checks the lock state when it fires: a locker that unlocked
+    /// and then exited must not be respawned.
+    fn boot_locker_exited(&mut self, ran_for: std::time::Duration) {
+        if !self.session_lock.book.locked {
+            return;
+        }
+        let Some(boot) = &mut self.session_lock.boot else { return };
+        let delay = boot.backoff.delay_after(ran_for);
+        tracing::warn!("boot lock: locker exited after {ran_for:?} without unlocking; respawning in {delay:?}");
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
+        let _ = self.loop_handle.insert_source(timer, |_, _, data: &mut RubixState| {
+            if data.session_lock.boot.is_some() && data.session_lock.book.locked {
+                data.boot_locker_spawn();
+            }
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        });
     }
 
     /// Re-size every lock surface to its output, after an output changed size.

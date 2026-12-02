@@ -175,6 +175,16 @@ action runs. If the locker dies the session stays locked and a new locker can
 take over; only the owning locker's `unlock_and_destroy` unlocks. `get_state`
 reports `locked`.
 
+`rubix --start-locked` boots into this state: locked, with no locker, before
+the first frame on any output, so only the `[lock] color` is ever scanned out
+or captured. The `[lock] command` (required; Rubix exits 1 without it) is
+spawned once the socket is published and respawned if it exits without
+unlocking (0.5s, doubling to 8s, reset after a 30s run). Startup commands wait
+for the first unlock; the bar, wallpaper, IPC and the rest start as usual but
+draw nothing while locked. After the first unlock the boot lock is over: no
+respawns, and later locks follow the normal rules. IPC `quit` works while
+locked; there is no IPC unlock. `screen_status` outputs carry `primary`.
+
 ---
 
 ## Configuration

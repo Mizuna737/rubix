@@ -81,3 +81,9 @@ inhibit_when_fullscreen = true
 # only this color on a screen the locker has not covered yet or after the
 # locker exits without unlocking. Hex `#rrggbb`; alpha is ignored.
 color = "#000000"
+# Boot-locked sessions (`rubix --start-locked`, e.g. greetd autologin): the
+# lock-screen client that doubles as the login screen. Run once the socket is
+# published and respawned if it exits without unlocking. Required with
+# --start-locked (Rubix refuses to boot an unlocked session without it);
+# ignored otherwise.
+# command = "rubixLogin"

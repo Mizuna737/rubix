@@ -1461,6 +1461,13 @@ impl RubixState {
     /// applies: a pointer-driven action leaves the pointer where it is.
     pub(crate) fn dispatch_nav_with(&mut self, action: NavAction, warp: PointerWarp) {
         // Bindings, gestures, analog points and IPC `action` all land here.
+        // Quit stays available while locked: a locker uses it to hand the
+        // seat to another session. It cannot unlock anything.
+        if matches!(action, NavAction::Quit) {
+            tracing::info!("quit requested; stopping event loop");
+            self.loop_signal.stop();
+            return;
+        }
         if self.session_lock.is_locked() {
             return;
         }
@@ -1594,10 +1601,7 @@ impl RubixState {
                 if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.grow_active_column(); }
             },
             NavAction::Spawn(command) => self.spawn_command(&command),
-            NavAction::Quit => {
-                tracing::info!("quit requested; stopping event loop");
-                self.loop_signal.stop();
-            },
+            NavAction::Quit => {}
             NavAction::IncrementVisibleColumns => {
                 if let Some(monitor) = self.workspace.active_monitor_mut() { monitor.zoom_visible_columns(1); }
             },

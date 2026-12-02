@@ -59,3 +59,25 @@ fn unlock_while_unlocked_does_nothing() {
     let mut b = book();
     assert!(!b.unlock(|_| true, |_| false));
 }
+
+#[test]
+fn respawn_backoff_doubles_to_the_cap_and_resets_after_a_stable_run() {
+    use std::time::Duration;
+    let mut b = RespawnBackoff::new();
+    let quick = Duration::from_secs(1);
+    let waits: Vec<_> = (0..6).map(|_| b.delay_after(quick).as_millis()).collect();
+    assert_eq!(waits, [500, 1000, 2000, 4000, 8000, 8000]);
+    // 29s is not enough to count as stable; 30s is.
+    assert_eq!(b.delay_after(Duration::from_secs(29)).as_millis(), 8000);
+    assert_eq!(b.delay_after(Duration::from_secs(30)).as_millis(), 500);
+    assert_eq!(b.delay_after(quick).as_millis(), 1000);
+}
+
+#[test]
+fn start_locked_book_is_locked_without_a_locker_and_a_client_can_take_it() {
+    let mut b = book();
+    b.start_locked();
+    assert!(b.locked && b.locker().is_none());
+    assert!(b.request(1, |_| true));
+    assert!(b.unlock(|_| true, |_| false));
+}

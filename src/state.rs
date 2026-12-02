@@ -584,6 +584,9 @@ pub struct RubixState {
     // in sync by BOTH input paths (relative + absolute) in `input.rs`. The
     // cursor render element (src/cursor.rs) reads this each frame.
     pub pointer_location: Point<f64, Logical>,
+    // Where `bind_output_monitor` last centred the pointer; equal to
+    // `pointer_location` only while nothing has moved it since.
+    pointer_seeded_at: Option<Point<f64, Logical>>,
     // The client-requested cursor image (named/surface/hidden), set by the
     // `SeatHandler::cursor_image` callback in handlers/mod.rs.
     pub cursor_status: CursorImageStatus,
@@ -1003,6 +1006,7 @@ impl RubixState {
             seat,
 
             pointer_location,
+            pointer_seeded_at: None,
             cursor_status: CursorImageStatus::default_named(),
             dnd_icon: None,
             cursor_position_hint: None,
@@ -1615,6 +1619,39 @@ impl RubixState {
         if is_primary || self.workspace.active_monitor().is_none() {
             self.set_active_monitor(id);
         }
+        self.seed_pointer_on(output, is_primary);
+    }
+
+    /// Start the pointer on the primary output even when another head bound
+    /// first (connectors enumerate in any order), so windows and the lock
+    /// surface do not open on a secondary strip. Only until the pointer has
+    /// moved or a window has focus: a later hotplug never yanks it.
+    fn seed_pointer_on(&mut self, output: &Output, is_primary: bool) {
+        let untouched = self.pointer_seeded_at.is_none_or(|p| p == self.pointer_location);
+        if !untouched || self.focused_window_id().is_some() {
+            return;
+        }
+        if !is_primary && self.pointer_seeded_at.is_some() {
+            return;
+        }
+        let Some(geo) = self.space.output_geometry(output) else { return };
+        let center = Point::<f64, Logical>::from((
+            geo.loc.x as f64 + geo.size.w as f64 / 2.0,
+            geo.loc.y as f64 + geo.size.h as f64 / 2.0,
+        ));
+        self.pointer_location = center;
+        self.pointer_seeded_at = Some(center);
+    }
+
+    /// The configured primary output when connected, else the first output.
+    pub(crate) fn primary_output_name(&self) -> Option<String> {
+        self.config
+            .outputs
+            .iter()
+            .filter(|o| o.primary)
+            .find_map(|o| self.space.outputs().find(|s| s.name() == o.name))
+            .or_else(|| self.space.outputs().next())
+            .map(|o| o.name())
     }
 
     /// Make `id` the active monitor and tell the bar about it.
