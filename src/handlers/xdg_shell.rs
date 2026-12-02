@@ -95,9 +95,7 @@ impl XdgShellHandler for RubixState {
         let destroyed_id = self.window_id_for_surface(surface.wl_surface());
 
         if let Some(id) = destroyed_id {
-            self.remove_window_by_id(id);
-            self.apply_layout();
-            self.ipc_dirty = true;
+            self.finish_window_removed(id, true);
             tracing::info!(
                 "toplevel destroyed -> window {id} ({} tracked, {} mapped in space)",
                 self.windows.len(),
