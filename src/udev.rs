@@ -1539,7 +1539,8 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     // rescheduling -- the render loop for this crtc stays fully quiet until
     // `set_screen_power(.., true)` wakes it back up with its own
     // `schedule_render` call.
-    if backend.surfaces.get(&crtc).is_some_and(|s| s.power_off) {
+    let powered_off = backend.surfaces.get(&crtc).is_some_and(|s| s.power_off);
+    if powered_off && data.pending_screencopy.is_empty() {
         return;
     }
 
@@ -1558,6 +1559,14 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     let Some(surface) = backend.surfaces.get_mut(&crtc) else {
         return;
     };
+
+    // A capture of a dark output still gets its frame (offscreen only, no
+    // commit); otherwise grim blocks until the screen wakes.
+    if powered_off {
+        let sc_output = surface.output.clone();
+        crate::screencopy::fulfill_pending(data, &mut renderer, &sc_output);
+        return;
+    }
 
     let animating = data.step_animations();
     // Read alongside `step_animations`, before the surface `guard` is

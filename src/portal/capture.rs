@@ -241,6 +241,7 @@ where
         renderer,
         cache,
         phys,
+        smithay::utils::Transform::Normal,
         elements,
         [0.0, 0.0, 0.0, 1.0],
         region,
