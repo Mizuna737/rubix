@@ -536,6 +536,9 @@ impl WallpaperManager {
             // A send failure means the compositor is gone; there is nothing
             // useful to do about it and nothing to clean up.
             let _ = tx.send(PrefetchedWallpaper { path: next, scale, blur_radius, result, palette });
+            // The decode and blur scratch (hundreds of MB at 4K) is freed by
+            // now, but glibc keeps it in this thread's arena; hand it back.
+            unsafe { libc::malloc_trim(0) };
         });
     }
 
