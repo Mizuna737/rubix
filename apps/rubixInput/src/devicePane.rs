@@ -2,7 +2,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    rc::Weak,
+    rc::{Rc, Weak},
 };
 
 use gtk4 as gtk;
@@ -10,10 +10,9 @@ use gtk::prelude::*;
 
 use crate::{
     app::App,
+    layoutEditor::{LayoutEditor, UNIT},
     model::{Device, Schematic},
 };
-
-const UNIT: f64 = 46.0;
 
 fn fill(list: &gtk::ListBox, devices: &[&Device]) -> Vec<u32> {
     while let Some(child) = list.first_child() {
@@ -45,6 +44,9 @@ pub struct DevicePane {
     listen: gtk::ToggleButton,
     status: gtk::Label,
     cancel: gtk::Button,
+    edit: gtk::Button,
+    list_scroll: gtk::ScrolledWindow,
+    pub layout: Rc<LayoutEditor>,
     buttons: RefCell<HashMap<String, gtk::Button>>,
     ids: RefCell<Vec<u32>>,
     other_ids: RefCell<Vec<u32>>,
@@ -89,7 +91,13 @@ impl DevicePane {
         list_scroll.set_propagate_natural_height(true);
         root.append(&list_scroll);
 
+        let edit = gtk::Button::with_label("Edit layout");
+        edit.set_halign(gtk::Align::End);
+        edit.set_sensitive(false);
+        root.append(&edit);
         let fixed = gtk::Fixed::new();
+        let layout = LayoutEditor::new(app.clone(), fixed.clone());
+        root.append(&layout.root);
         let schem_scroll = gtk::ScrolledWindow::builder().child(&fixed).vexpand(true).hexpand(true).build();
         schem_scroll.add_css_class("card");
         root.append(&schem_scroll);
@@ -120,6 +128,12 @@ impl DevicePane {
             }
             app.set_listening(btn.is_active());
         });
+        let a = app.clone();
+        edit.connect_clicked(move |_| {
+            if let Some(app) = a.upgrade() {
+                app.begin_layout_edit();
+            }
+        });
         let a = app;
         cancel.connect_clicked(move |_| {
             if let Some(app) = a.upgrade() {
@@ -136,6 +150,9 @@ impl DevicePane {
             listen,
             status,
             cancel,
+            edit,
+            list_scroll,
+            layout,
             buttons: RefCell::new(HashMap::new()),
             ids: RefCell::new(Vec::new()),
             other_ids: RefCell::new(Vec::new()),
@@ -167,6 +184,11 @@ impl DevicePane {
     }
 
     pub fn set_schematic(&self, app: &Weak<App>, schematic: &Schematic) {
+        if self.layout.active() {
+            return;
+        }
+        self.edit.set_label(if schematic.has_profile { "Edit layout" } else { "Create layout" });
+        self.edit.set_sensitive(true);
         while let Some(child) = self.fixed.first_child() {
             self.fixed.remove(&child);
         }
@@ -197,6 +219,17 @@ impl DevicePane {
         *self.buttons.borrow_mut() = buttons;
         let selected = self.selected_key.borrow().clone();
         self.mark_selected(selected.as_deref());
+    }
+
+    /// While editing a layout the device list, Listen and the edit button are locked.
+    pub fn set_editing(&self, on: bool) {
+        self.list_scroll.set_sensitive(!on);
+        self.listen.set_sensitive(!on);
+        self.edit.set_sensitive(!on);
+    }
+
+    pub fn set_edit_enabled(&self, on: bool) {
+        self.edit.set_sensitive(on);
     }
 
     pub fn mark_selected(&self, key: Option<&str>) {

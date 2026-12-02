@@ -71,6 +71,12 @@ button.keyCap.round, button.keyCap.wheel { border-radius: 999px; }
 button.keyCap.analog { border-bottom: 3px solid @accent@; }
 button.keyCap.pressed { background: @accent@; color: @bg@; }
 button.keyCap.selected { border: 2px solid @accent@; }
+.editKey { background: @surface@; color: @fg@; border: 1px solid @border@; padding: 0 2px; font-size: 90%; }
+.editKey.round, .editKey.wheel { border-radius: 999px; }
+.editKey.selected { border: 2px solid @accent@; }
+.resizeHandle { background: @accent@; }
+.keyError { color: #e06c75; }
+entry.error { border-color: #e06c75; }
 entry, spinbutton, dropdown > button { background: @bg@; color: @fg@; border: 1px solid @border@; }
 .banner { padding: 6px 10px; border: 1px solid @border@; }
 .banner.error { border-color: #e06c75; }

@@ -677,6 +677,13 @@ pub(crate) fn key_code(name: &str) -> Option<u16> {
     by_name().get(bare).copied()
 }
 
+/// Every key name the config accepts, sorted and without duplicates.
+pub(crate) fn key_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = by_name().keys().copied().collect();
+    names.sort_unstable();
+    names
+}
+
 /// Canonical config name for an evdev code, if it has one.
 pub(crate) fn key_name(code: u16) -> Option<&'static str> {
     by_code().get(&code).copied()

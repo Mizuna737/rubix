@@ -107,6 +107,8 @@ pub(crate) struct DeviceProfileView {
     builtin: bool,
     /// A starting point when there is no profile: the keys seen so far.
     suggested: Option<ProfileData>,
+    /// Every key name a profile may use, for client-side validation.
+    key_names: Vec<&'static str>,
 }
 
 /// File stem for a saved profile: the request's `file`, else the file already in force, else the camelCase name.
@@ -420,6 +422,7 @@ impl RubixState {
             source: profile.map(|p| p.path.as_ref().map_or_else(|| "builtin".to_owned(), |p| p.display().to_string())),
             builtin,
             suggested,
+            key_names: crate::evdev_keys::key_names(),
         })
     }
 

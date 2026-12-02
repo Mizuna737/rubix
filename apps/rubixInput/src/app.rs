@@ -15,6 +15,8 @@ use crate::{
     bindingPane::BindingPane,
     devicePane::DevicePane,
     ipc::{self, Conn, Msg, Sock},
+    layoutEditor::LayoutCapture,
+    layoutMath::Draft,
     model::{ActionInfo, Device, KeyBindings, Schematic, SelKey, Source},
     theme,
 };
@@ -31,6 +33,9 @@ enum Tag {
     Write { req: Value, then: Option<Value> },
     Capture,
     Plain,
+    Profile(u32),
+    /// A `set_device_profile` or `delete_device_profile` of the device being edited.
+    ProfileWrite(u32),
 }
 
 /// Devices whose keys stream, and the one analog key whose depth streams.
@@ -46,6 +51,7 @@ pub struct State {
     pub actions: Vec<ActionInfo>,
     pub controls: Value,
     listening: bool,
+    layout_capture: Option<LayoutCapture>,
     input_sub: Option<InputSub>,
 }
 
@@ -303,7 +309,9 @@ impl App {
             self.show_message(false, line["message"].as_str().unwrap_or("request failed"));
             if matches!(tag, Tag::Capture) {
                 self.st.borrow_mut().listening = false;
+                self.st.borrow_mut().layout_capture = None;
                 self.devices.set_listening(false, "");
+                self.devices.layout.capture_ended();
             }
             return;
         }
@@ -345,7 +353,71 @@ impl App {
             Tag::Controls => self.st.borrow_mut().controls = line.clone(),
             Tag::Theme => self.apply_theme(Some(&line["theme"])),
             Tag::Write { req, then } => self.on_write_result(line, req, then),
+            Tag::Profile(id) => self.on_profile(id, line),
+            Tag::ProfileWrite(id) => self.on_profile_write(id, line),
             Tag::Capture | Tag::Plain => {}
+        }
+    }
+
+    pub fn begin_layout_edit(&self) {
+        if let Some(id) = self.st.borrow().sel_device {
+            self.send(Tag::Profile(id), json!({"type": "get_device_profile", "device": id}));
+        }
+    }
+
+    fn on_profile(&self, id: u32, line: &Value) {
+        if self.st.borrow().sel_device != Some(id) || self.devices.layout.active() {
+            return;
+        }
+        let profile = if line["profile"].is_null() { &line["suggested"] } else { &line["profile"] };
+        let Some(draft) = Draft::from_json(profile) else { return };
+        let names = line["key_names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        let user_file = line["source"].as_str().is_some_and(|s| s != "builtin");
+        let can_reset = user_file && line["builtin"].as_bool().unwrap_or(false);
+        self.devices.layout.begin(id, draft, names, can_reset);
+    }
+
+    fn on_profile_write(&self, id: u32, line: &Value) {
+        let message = line["message"].as_str().unwrap_or_default();
+        let problems: Vec<&str> = line["problems"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let text = if problems.is_empty() { message.to_owned() } else { format!("{message}\n{}", problems.join("\n")) };
+        if !line["ok"].as_bool().unwrap_or(false) {
+            self.show_message(false, &text);
+            return;
+        }
+        self.show_message(problems.is_empty(), &text);
+        self.devices.layout.finish();
+        self.send(Tag::Devices, json!({"type": "list_devices"}));
+        if self.st.borrow().sel_device == Some(id) {
+            self.select_device(id);
+        }
+    }
+
+    pub fn save_layout(&self, req: Value) {
+        let id = req["device"].as_u64().and_then(|d| u32::try_from(d).ok()).unwrap_or_default();
+        self.send(Tag::ProfileWrite(id), req);
+    }
+
+    /// Lock everything that works on the normal selection while a layout is being edited.
+    pub fn set_editing(&self, on: bool) {
+        self.devices.set_editing(on);
+        self.bindings.root.set_sensitive(!on);
+        self.analog.root.set_sensitive(!on);
+    }
+
+    pub fn layout_capturing(&self) -> bool {
+        self.st.borrow().layout_capture.is_some()
+    }
+
+    pub fn start_layout_capture(&self, mode: LayoutCapture) {
+        self.st.borrow_mut().layout_capture = Some(mode);
+        self.send(Tag::Capture, json!({"type": "capture_next_key"}));
+    }
+
+    pub fn cancel_layout_capture(&self) {
+        if self.st.borrow_mut().layout_capture.take().is_some() {
+            self.send(Tag::Plain, json!({"type": "cancel_capture"}));
+            self.devices.layout.capture_ended();
         }
     }
 
@@ -430,6 +502,8 @@ impl App {
     }
 
     pub fn select_device(&self, id: u32) {
+        self.devices.layout.finish();
+        self.devices.set_edit_enabled(false);
         {
             let mut st = self.st.borrow_mut();
             st.sel_device = Some(id);
@@ -509,6 +583,14 @@ impl App {
 
     fn on_capture(&self, line: &Value) {
         let status = line["status"].as_str();
+        let layout_mode = self.st.borrow_mut().layout_capture.take();
+        if let Some(mode) = layout_mode {
+            match (status, line["physical"].as_str()) {
+                (Some("captured"), Some(physical)) => self.devices.layout.on_captured(mode, physical),
+                _ => self.devices.layout.capture_ended(),
+            }
+            return;
+        }
         // A persistent capture keeps listening after each press; only its end turns Listen off.
         let was_listening = if status == Some("captured") {
             self.st.borrow().listening
