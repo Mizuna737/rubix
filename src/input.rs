@@ -1011,6 +1011,7 @@ impl RubixState {
                 }
 
                 self.pointer_location = loc;
+                self.nudge_pointer_move(origin, loc);
 
                 pointer.motion(
                     self,
@@ -1061,7 +1062,9 @@ impl RubixState {
                 // Keep the single source of truth in sync with the relative
                 // path above -- the cursor renderer (src/cursor.rs) reads
                 // `pointer_location` regardless of which input path moved it.
+                let moved_from = self.pointer_location;
                 self.pointer_location = pos;
+                self.nudge_pointer_move(moved_from, pos);
 
                 let serial = SERIAL_COUNTER.next_serial();
 

@@ -40,6 +40,7 @@ impl SeatHandler for RubixState {
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: smithay::input::pointer::CursorImageStatus) {
         self.cursor_status = image;
+        self.nudge_paced_all();
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {

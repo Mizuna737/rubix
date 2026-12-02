@@ -234,11 +234,13 @@ impl XwmHandler for RubixState {
         // it was in the middle of opening.
         self.space.map_element(win, (loc.x, loc.y), false);
         self.ipc_dirty = true;
+        self.nudge_paced_all();
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let _ = window.set_mapped(false);
         remove_x11_window(self, &window);
+        self.nudge_paced_all();
     }
 
     fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -246,6 +248,7 @@ impl XwmHandler for RubixState {
         // remaps itself around going fullscreen still owes us its monitor choice.
         self.x11_requested_geometry.remove(&window.window_id());
         remove_x11_window(self, &window);
+        self.nudge_paced_all();
     }
 
     // Fires when the X11 connection to XWayland breaks -- the only signal
@@ -638,6 +641,7 @@ impl smithay::input::dnd::DndGrabHandler for RubixState {
         _location: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) {
         self.dnd_icon = None;
+        self.nudge_paced_all();
     }
 
     fn cancelled(
@@ -646,5 +650,6 @@ impl smithay::input::dnd::DndGrabHandler for RubixState {
         _location: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) {
         self.dnd_icon = None;
+        self.nudge_paced_all();
     }
 }

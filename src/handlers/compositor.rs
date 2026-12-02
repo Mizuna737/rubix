@@ -196,6 +196,7 @@ impl CompositorHandler for RubixState {
             self.focus_interactive_layer(surface);
         }
         resize_grab::handle_commit(&mut self.space, surface);
+        self.nudge_commit(surface);
     }
 
     // Safety net for idle-inhibit-unstable-v1: Smithay's own dispatch only
@@ -207,8 +208,56 @@ impl CompositorHandler for RubixState {
     // identity here catches exactly the case an explicit-destroy-only handler
     // misses: a dead client that never got to send `destroy` at all.
     fn destroyed(&mut self, surface: &WlSurface) {
+        // Whatever the surface showed is gone; nothing else tells the renderer.
+        self.nudge_paced_all();
         if self.idle_inhibitors.remove(surface) {
             self.sync_idle_inhibited();
+        }
+    }
+}
+
+impl RubixState {
+    /// Schedule a repaint of the output(s) `surface` is visible on. Redraws are
+    /// commit-driven: an idle output renders nothing on its own. When the surface
+    /// cannot be placed (cursor, DnD icon, unmapped, unknown role) every output
+    /// repaints, which is always safe.
+    fn nudge_commit(&self, surface: &WlSurface) {
+        use smithay::wayland::seat::WaylandFocus;
+        let Some(udev) = &self.udev_handle else { return };
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some(popup) = self.popups.find_popup(&root) {
+            // A popup repaints wherever its parent does.
+            if let Ok(parent) = smithay::desktop::find_popup_root_surface(&popup) {
+                root = parent;
+            }
+        }
+        let placed = if let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &root))
+        {
+            let outputs: Vec<_> = self.space.outputs_for_element(window);
+            (!outputs.is_empty()).then_some(outputs)
+        } else {
+            self.space
+                .outputs()
+                .find(|o| {
+                    smithay::desktop::layer_map_for_output(o)
+                        .layer_for_surface(&root, smithay::desktop::WindowSurfaceType::TOPLEVEL)
+                        .is_some()
+                })
+                .map(|o| vec![o.clone()])
+        };
+        crate::udev::nudge_paced(udev, placed.as_deref());
+    }
+
+    /// Paced repaint of every output; see `udev::nudge_paced`.
+    pub(crate) fn nudge_paced_all(&self) {
+        if let Some(udev) = &self.udev_handle {
+            crate::udev::nudge_paced(udev, None);
         }
     }
 }

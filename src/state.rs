@@ -1026,6 +1026,18 @@ impl RubixState {
         }
     }
 
+    /// Repaint the outputs the pointer left and entered: the cursor sprite is part of
+    /// the frame, and an idle output renders nothing on its own.
+    pub(crate) fn nudge_pointer_move(&self, from: Point<f64, Logical>, to: Point<f64, Logical>) {
+        let Some(udev) = &self.udev_handle else { return };
+        let outputs: Vec<Output> = [from, to].iter().filter_map(|p| self.output_at(*p)).collect();
+        if outputs.is_empty() {
+            crate::udev::nudge_paced(udev, None);
+        } else {
+            crate::udev::nudge_paced(udev, Some(&outputs));
+        }
+    }
+
     /// Live A/B toggle of HDR on every HDR-capable output; see
     /// `crate::udev::toggle_hdr`. Notifies bound `wp_color_management_output_v1`
     /// objects for the toggled outputs afterward, so HDR-aware clients
@@ -3520,6 +3532,7 @@ impl RubixState {
                 self.space.raise_element(&window, false);
             }
         }
+        self.nudge_paced_all();
     }
 }
 
