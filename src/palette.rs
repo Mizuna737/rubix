@@ -200,33 +200,7 @@ pub(crate) struct Palette {
     pub intensity_p99: f32,
 }
 
-/// SMPTE ST 2084 inverse EOTF (the "OETF" direction): linear, 1.0 == 10000
-/// cd/m², to PQ code 0..1. Same constants as `hdr_shaders`' `pq_oetf` GLSL.
-pub(crate) fn pq_encode(value: f32) -> f32 {
-    const M1: f32 = 0.159_301_76;
-    const M2: f32 = 78.84375;
-    const C1: f32 = 0.8359375;
-    const C2: f32 = 18.851_563;
-    const C3: f32 = 18.6875;
-    let ym = value.max(0.0).powf(M1);
-    ((C1 + C2 * ym) / (1.0 + C3 * ym)).powf(M2)
-}
-
-/// Inverse of [`pq_encode`].
-pub(crate) fn pq_decode(code: f32) -> f32 {
-    const M1: f32 = 0.159_301_76;
-    const M2: f32 = 78.84375;
-    const C1: f32 = 0.8359375;
-    const C2: f32 = 18.851_563;
-    const C3: f32 = 18.6875;
-    let e = code.max(0.0).powf(1.0 / M2);
-    let numerator = (e - C1).max(0.0);
-    let denominator = C2 - C3 * e;
-    if denominator <= 0.0 {
-        return 1.0;
-    }
-    (numerator / denominator).powf(1.0 / M1)
-}
+pub(crate) use crate::color_math::{pq_decode, pq_encode};
 
 /// Linear BT.2020 (abs10k) to ICtCp, per Rec. BT.2100.
 pub(crate) fn abs10k_to_ictcp(rgb: [f32; 3]) -> Ictcp {
@@ -431,8 +405,7 @@ pub(crate) fn preview_hex(abs10k: [f32; 3], sdr_white_nits: f32) -> String {
         -0.018_154_3 * r - 0.100_578_8 * g + 1.118_733 * b,
     ];
     let encode = |c: f32| -> u8 {
-        let c = c.clamp(0.0, 1.0);
-        let srgb = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        let srgb = crate::color_math::linear_to_srgb_f32(c.clamp(0.0, 1.0));
         (srgb * 255.0).round().clamp(0.0, 255.0) as u8
     };
     format!("#{:02x}{:02x}{:02x}", encode(lin709[0]), encode(lin709[1]), encode(lin709[2]))

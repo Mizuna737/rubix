@@ -50,6 +50,7 @@ mod pointer_bindings;
 mod pointer_drag;
 mod pointer_input;
 mod edid;
+mod color_math;
 mod wallpaper;
 mod focus;
 mod grabs;
