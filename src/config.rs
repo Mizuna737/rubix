@@ -2007,47 +2007,37 @@ struct RawBarSettings {
     map: Option<RawBarMap>,
 }
 
+/// `RawBarSettings` with each listed key taken from `over` first, then `self`, and the
+/// `extra` fields spelled out; the struct literal fails to compile if a key is missed.
+macro_rules! layered_settings {
+    ($self:ident, $over:ident; $($f:ident),* ; $($extra:tt)*) => {
+        RawBarSettings { $($f: $over.$f.clone().or_else(|| $self.$f.clone()),)* $($extra)* }
+    };
+}
+
+/// `RawBarSettings` copied key for key out of a `RawBar`.
+macro_rules! copy_settings {
+    ($src:ident; $($f:ident),*) => {
+        RawBarSettings { $($f: $src.$f.clone()),* }
+    };
+}
+
 impl RawBarSettings {
     /// `over`'s keys win; anything `over` leaves unset falls through to `self`.
     fn layered(&self, over: &RawBarSettings) -> RawBarSettings {
-        RawBarSettings {
-            top: over.top.or(self.top),
-            bottom: over.bottom.or(self.bottom),
-            left: over.left.or(self.left),
-            right: over.right.or(self.right),
-            top_thickness: over.top_thickness.or(self.top_thickness),
-            bottom_thickness: over.bottom_thickness.or(self.bottom_thickness),
-            left_thickness: over.left_thickness.or(self.left_thickness),
-            right_thickness: over.right_thickness.or(self.right_thickness),
-            top_lip_length: over.top_lip_length.or(self.top_lip_length),
-            bottom_lip_length: over.bottom_lip_length.or(self.bottom_lip_length),
-            left_lip_length: over.left_lip_length.or(self.left_lip_length),
-            right_lip_length: over.right_lip_length.or(self.right_lip_length),
-            inner_radius: over.inner_radius.or(self.inner_radius),
-            color: over.color.clone().or_else(|| self.color.clone()),
-            opacity: over.opacity.or(self.opacity),
-            backdrop_tonemap: over.backdrop_tonemap.or(self.backdrop_tonemap),
-            backdrop_blur: over.backdrop_blur.or(self.backdrop_blur),
-            refract: over.refract.or(self.refract),
+        layered_settings!(
+            self, over;
+            top, bottom, left, right, top_thickness, bottom_thickness, left_thickness, right_thickness,
+            top_lip_length, bottom_lip_length, left_lip_length, right_lip_length, inner_radius, color, opacity,
+            backdrop_tonemap, backdrop_blur, refract, font, font_size, padding, spacing, edge_padding,
+            text_color, accent, pill_color, pill_radius, pill_padding, edge_glow, edge_glow_nits,
+            edge_glow_length;
             modules: layer_modules(&self.modules, &over.modules),
-            font: over.font.clone().or_else(|| self.font.clone()),
-            font_size: over.font_size.or(self.font_size),
-            padding: over.padding.or(self.padding),
-            spacing: over.spacing.or(self.spacing),
-            edge_padding: over.edge_padding.or(self.edge_padding),
-            text_color: over.text_color.clone().or_else(|| self.text_color.clone()),
-            accent: over.accent.clone().or_else(|| self.accent.clone()),
-            pill_color: over.pill_color.clone().or_else(|| self.pill_color.clone()),
-            pill_radius: over.pill_radius.or(self.pill_radius),
-            pill_padding: over.pill_padding.or(self.pill_padding),
-            edge_glow: over.edge_glow.or(self.edge_glow),
-            edge_glow_nits: over.edge_glow_nits.or(self.edge_glow_nits),
-            edge_glow_length: over.edge_glow_length.or(self.edge_glow_length),
             map: match (&self.map, &over.map) {
                 (Some(b), Some(o)) => Some(b.layered(o)),
                 (b, o) => o.clone().or_else(|| b.clone()),
             },
-        }
+        )
     }
 }
 
@@ -2155,41 +2145,15 @@ struct RawBar {
 
 impl RawBar {
     fn settings(&self) -> RawBarSettings {
-        RawBarSettings {
-            top: self.top.clone(),
-            bottom: self.bottom.clone(),
-            left: self.left.clone(),
-            right: self.right.clone(),
-            top_thickness: self.top_thickness.clone(),
-            bottom_thickness: self.bottom_thickness.clone(),
-            left_thickness: self.left_thickness.clone(),
-            right_thickness: self.right_thickness.clone(),
-            top_lip_length: self.top_lip_length.clone(),
-            bottom_lip_length: self.bottom_lip_length.clone(),
-            left_lip_length: self.left_lip_length.clone(),
-            right_lip_length: self.right_lip_length.clone(),
-            inner_radius: self.inner_radius.clone(),
-            color: self.color.clone(),
-            opacity: self.opacity.clone(),
-            backdrop_tonemap: self.backdrop_tonemap.clone(),
-            backdrop_blur: self.backdrop_blur.clone(),
-            refract: self.refract.clone(),
-            modules: self.modules.clone(),
-            font: self.font.clone(),
-            font_size: self.font_size.clone(),
-            padding: self.padding.clone(),
-            spacing: self.spacing.clone(),
-            edge_padding: self.edge_padding.clone(),
-            text_color: self.text_color.clone(),
-            accent: self.accent.clone(),
-            pill_color: self.pill_color.clone(),
-            pill_radius: self.pill_radius.clone(),
-            pill_padding: self.pill_padding.clone(),
-            edge_glow: self.edge_glow.clone(),
-            edge_glow_nits: self.edge_glow_nits.clone(),
-            edge_glow_length: self.edge_glow_length.clone(),
-            map: self.map.clone(),
-        }
+        copy_settings!(
+            self;
+            top, bottom, left, right, top_thickness, bottom_thickness, left_thickness, right_thickness,
+            top_lip_length, bottom_lip_length, left_lip_length, right_lip_length, inner_radius, color, opacity,
+            backdrop_tonemap, backdrop_blur, refract, font, font_size, padding, spacing, edge_padding,
+            text_color, accent, pill_color, pill_radius, pill_padding, edge_glow, edge_glow_nits,
+            edge_glow_length,
+            modules, map
+        )
     }
 }
 
