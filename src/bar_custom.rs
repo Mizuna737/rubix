@@ -38,7 +38,6 @@ pub(crate) struct CustomOutput {
     pub classes: Vec<String>,
     /// 0..=100.
     pub percentage: Option<f32>,
-    #[allow(dead_code)]
     pub alt: Option<String>,
     /// The right-click menu; item ids run in reading order from 0.
     pub menu: Vec<MenuItem>,

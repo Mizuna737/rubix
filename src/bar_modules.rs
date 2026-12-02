@@ -427,11 +427,7 @@ fn text_item(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32, f32), t
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn text_item_colored(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32, f32), text: String, ctx: &ModuleContext, color: Rgba) {
-    scene.push(
-        key,
-        LocalRect::new(x, y, size.0, size.1),
-        ItemKind::Text { text, font: ctx.font.clone(), color },
-    );
+    scene.push_text(key, LocalRect::new(x, y, size.0, size.1), &text, ctx.font, color);
 }
 
 /// The HDR peak luminance of a level bar's fill, from `level_bar_nits` and

@@ -413,16 +413,11 @@ pub(crate) struct PopupColors {
 }
 
 fn panel(scene: &mut BarScene, key: u64, rect: LocalRect, colors: &PopupColors) {
-    scene.push(key, rect, ItemKind::Shape { radii: [RADIUS; 4], color: colors.surface, nits: None });
-    scene.push(key + 1, rect, ItemKind::Outline { radii: [RADIUS; 4], color: colors.border, width: 1.0, nits: None });
+    scene.push_panel(key, rect, RADIUS, colors.surface, colors.border, AnimHint::default());
 }
 
 fn text(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32, f32), label: &str, color: Rgba, colors: &PopupColors) {
-    scene.push(
-        key,
-        LocalRect::new(x, y, size.0, size.1),
-        ItemKind::Text { text: label.to_owned(), font: colors.font.clone(), color },
-    );
+    scene.push_text(key, LocalRect::new(x, y, size.0, size.1), label, &colors.font, color);
 }
 
 pub(crate) fn tooltip_scene(

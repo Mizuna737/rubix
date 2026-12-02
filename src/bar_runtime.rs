@@ -16,7 +16,7 @@ use crate::bar_modules::{
     build_module, BarModule, BarPalette, EdgeInfo, ModuleAction, ModuleContext, ModuleEvent, TextMetrics, WallTime,
 };
 use crate::bar_popup::{layout_menu, menu_scene, tooltip_scene, PopupColors, PopupLayer, TOOLTIP_DELAY};
-use crate::bar_scene::{AnimHint, BarScene, Drawn, FontStyle, ItemKind, LocalRect, Rgba, SceneTween};
+use crate::bar_scene::{AnimHint, BarScene, Drawn, FontStyle, ItemKind, LocalRect, Rgba, SceneTween, opaque};
 use crate::config::{BarModuleConfigs, BarModuleLists, BarOutputConfig, BarSlots, BarStyle};
 use crate::model::geometry::Rect;
 use crate::model::grid::Monitor;
@@ -188,8 +188,7 @@ pub(crate) fn wake_delay(armed: &mut Option<Instant>, earliest: Option<Instant>,
 pub(crate) fn bar_palette(theme: Option<&Theme>, style: &BarStyle, sdr_white_nits: f32) -> BarPalette {
     let themed = |pick: fn(&Theme) -> [f32; 3], fallback: Rgba| -> Rgba {
         theme.map_or(fallback, |t| {
-            let [r, g, b] = abs10k_to_display_srgb(pick(t), sdr_white_nits);
-            [r, g, b, 1.0]
+            opaque(abs10k_to_display_srgb(pick(t), sdr_white_nits))
         })
     };
     let over = |c: Option<smithay::backend::renderer::Color32F>, base: Rgba| c.map_or(base, |c| [c.r(), c.g(), c.b(), c.a()]);
@@ -222,8 +221,7 @@ impl BarRuntime {
             return false;
         }
         self.popup.surface = state.theme().map_or(FALLBACK_SURFACE, |t| {
-            let [r, g, b] = abs10k_to_display_srgb(t.surface.abs10k, state.config.theme.sdr_white_nits);
-            [r, g, b, 1.0]
+            opaque(abs10k_to_display_srgb(t.surface.abs10k, state.config.theme.sdr_white_nits))
         });
         let now = Instant::now();
         let wall = WallTime::now();

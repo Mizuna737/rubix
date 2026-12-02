@@ -19,6 +19,17 @@ pub(crate) type ItemKey = u64;
 
 pub(crate) type Rgba = [f32; 4];
 
+/// `c` with its alpha scaled by `a`.
+pub(crate) fn with_alpha(mut c: Rgba, a: f32) -> Rgba {
+    c[3] *= a;
+    c
+}
+
+/// `rgb` at full opacity.
+pub(crate) fn opaque(rgb: [f32; 3]) -> Rgba {
+    [rgb[0], rgb[1], rgb[2], 1.0]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Curve {
     /// Reachable through `AnimHint` once modules (and v2 Lua) set hints.
@@ -103,7 +114,6 @@ pub(crate) enum ItemKind {
     /// A soft-edged rect: coverage falls off over `softness` px on each side
     /// of the rect's edge, so it lights up to `softness` px outside `rect`.
     /// Drawn and tweened already; the first user is phase 3's edge signals.
-    #[allow(dead_code)]
     /// `taper` > 0 turns the rect into a lens: full thickness at the center of
     /// its long axis, shrinking smoothly to nothing at both ends.
     Glow { radii: [f32; 4], color: Rgba, softness: f32, taper: f32, nits: Option<f32> },
@@ -224,6 +234,16 @@ impl BarScene {
 
     pub(crate) fn push_hinted(&mut self, key: ItemKey, rect: LocalRect, kind: ItemKind, anim: AnimHint) {
         self.items.push(SceneItem { key, rect, kind, anim });
+    }
+
+    pub(crate) fn push_text(&mut self, key: ItemKey, rect: LocalRect, text: &str, font: &FontStyle, color: Rgba) {
+        self.push(key, rect, ItemKind::Text { text: text.to_owned(), font: font.clone(), color });
+    }
+
+    /// A rounded fill with a 1 px outline over it, at `key` and `key + 1`.
+    pub(crate) fn push_panel(&mut self, key: ItemKey, rect: LocalRect, radius: f32, fill: Rgba, border: Rgba, hint: AnimHint) {
+        self.push_hinted(key, rect, ItemKind::Shape { radii: [radius; 4], color: fill, nits: None }, hint);
+        self.push_hinted(key + 1, rect, ItemKind::Outline { radii: [radius; 4], color: border, width: 1.0, nits: None }, hint);
     }
 
     pub(crate) fn translate(&mut self, dx: f32, dy: f32) {
