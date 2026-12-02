@@ -661,6 +661,10 @@ impl RubixState {
     // ---- stream ----
 
     pub(crate) fn note_input_key(&mut self, code: u16, pressed: bool) {
+        // Never stream while locked: the keys are the user's password.
+        if self.session_lock.is_locked() {
+            return;
+        }
         let device = self.input_device.as_ref().and_then(|d| d.device);
         if device.is_some_and(|d| self.input_ipc.key_devices.contains(&d)) {
             let key = key_name(code).map_or_else(|| code.to_string(), str::to_owned);
@@ -669,6 +673,9 @@ impl RubixState {
     }
 
     pub(crate) fn note_input_depth(&mut self, device: Option<u32>, code: u16, depth: u8) {
+        if self.session_lock.is_locked() {
+            return;
+        }
         if self.input_ipc.depth_watch.contains(&(device.unwrap_or(0), code)) {
             let key = key_name(code).map_or_else(|| code.to_string(), str::to_owned);
             self.input_ipc.events.push(InputEvt::Depth { device, key, code, depth });
