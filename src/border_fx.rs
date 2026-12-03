@@ -45,6 +45,17 @@ pub struct SweepDraw {
     pub nits: Option<f32>,
 }
 
+/// A sweep-to-effect handoff in flight over one window, resolved for drawing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HandoffDraw {
+    /// Perimeter coordinate (0..1) the effect grows out from and counts its phase from.
+    pub anchor: f32,
+    /// How much of the ring the effect has been revealed over, 0..1.
+    pub coverage: f32,
+    /// When the effect's phase started counting.
+    pub origin: Instant,
+}
+
 /// A blend between the inactive (0) and active (1) look.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Fade {
@@ -74,6 +85,74 @@ impl Fade {
 struct Sweep {
     start: Instant,
     entry: f32,
+}
+
+struct Handoff {
+    /// When the reveal begins; later than now while the sweep is still travelling.
+    start: Instant,
+    anchor: f32,
+    grow_ms: u32,
+    /// Coverage held from the moment focus left mid-reveal, so the fade-out
+    /// starts from what was showing.
+    frozen: Option<f32>,
+}
+
+impl Handoff {
+    fn coverage(&self, now: Instant) -> f32 {
+        self.frozen.unwrap_or_else(|| match now.checked_duration_since(self.start) {
+            None => 0.0,
+            Some(d) => reveal_coverage(d.as_secs_f32() * 1000.0, self.grow_ms),
+        })
+    }
+
+    fn growing(&self, now: Instant) -> bool {
+        self.frozen.is_none()
+            && now < self.start + Duration::from_millis(self.grow_ms as u64)
+    }
+}
+
+/// Fraction of the ring revealed `elapsed_ms` into the grow: ease-out, instant at zero length.
+pub(crate) fn reveal_coverage(elapsed_ms: f32, grow_ms: u32) -> f32 {
+    if grow_ms == 0 {
+        return 1.0;
+    }
+    let t = (elapsed_ms / grow_ms as f32).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Where a handoff's effect is anchored: where the sweep ends. A split sweep's heads
+/// meet opposite the entry; a single head comes back round to it.
+pub(crate) fn handoff_anchor(style: SweepStyle, entry: f32) -> f32 {
+    match style {
+        SweepStyle::Split => (entry + 0.5).rem_euclid(1.0),
+        SweepStyle::Single => entry,
+    }
+}
+
+/// Milliseconds after focus gain at which the reveal begins: when the sweep arrives
+/// at its end point, or at once when no sweep runs.
+pub(crate) fn reveal_start_ms(sweep_fired: bool, sweep_duration_ms: u32) -> u32 {
+    if sweep_fired { sweep_duration_ms } else { 0 }
+}
+
+/// Reveal mask at perimeter coordinate `p`: opens both ways from `anchor` and
+/// reaches every point, seam included, at full coverage. Reference for
+/// `revealMask` in the shader. `feather` is the soft edge as a perimeter fraction.
+#[cfg(test)]
+pub(crate) fn reveal_mask(p: f32, anchor: f32, coverage: f32, feather: f32) -> f32 {
+    let d = ((p - anchor + 0.5).rem_euclid(1.0) - 0.5).abs();
+    ((coverage * (0.5 + feather) - d) / feather).clamp(0.0, 1.0)
+}
+
+/// Copy the effect-related fields of `src` onto `dst`.
+pub(crate) fn copy_effect(dst: &mut WindowStyle, src: &WindowStyle) {
+    dst.effect = src.effect;
+    dst.effect_speed = src.effect_speed;
+    dst.effect_depth = src.effect_depth;
+    dst.effect_fps = src.effect_fps;
+    dst.dash_length = src.dash_length;
+    dst.dash_gap = src.dash_gap;
+    dst.effect_luminance_nits = src.effect_luminance_nits;
 }
 
 /// How much of an effect's amplitude remains `elapsed_ms` after its state began.
@@ -275,6 +354,7 @@ pub struct BorderFx {
     since: HashMap<u32, [Instant; 2]>,
     fades: HashMap<u32, Fade>,
     sweeps: HashMap<u32, Sweep>,
+    handoffs: HashMap<u32, Handoff>,
     last_focused: Option<u32>,
     /// The last window that held focus, kept across moments of no focus.
     last_window: Option<u32>,
@@ -292,6 +372,7 @@ impl BorderFx {
             since: HashMap::new(),
             fades: HashMap::new(),
             sweeps: HashMap::new(),
+            handoffs: HashMap::new(),
             last_focused: None,
             last_window: None,
             last_center: None,
@@ -312,6 +393,7 @@ impl BorderFx {
         self.since.retain(|id, _| live.contains(id));
         self.fades.retain(|id, _| live.contains(id));
         self.sweeps.retain(|id, _| live.contains(id));
+        self.handoffs.retain(|id, _| live.contains(id));
     }
 
     /// Milliseconds the window has spent in its current state.
@@ -351,17 +433,30 @@ impl BorderFx {
         (t < 1.0).then_some((s.entry, t))
     }
 
+    pub(crate) fn handoff_draw(&self, id: u32) -> Option<HandoffDraw> {
+        let h = self.handoffs.get(&id)?;
+        Some(HandoffDraw { anchor: h.anchor, coverage: h.coverage(self.now), origin: h.start })
+    }
+
     pub(crate) fn is_live(&self, id: u32) -> bool {
-        self.fades.contains_key(&id) || self.sweeps.contains_key(&id)
+        self.fades.contains_key(&id)
+            || self.sweeps.contains_key(&id)
+            || self.handoffs.get(&id).is_some_and(|h| h.growing(self.now))
     }
 
     pub(crate) fn any_live(&self) -> bool {
-        !self.fades.is_empty() || !self.sweeps.is_empty()
+        !self.fades.is_empty()
+            || !self.sweeps.is_empty()
+            || self.handoffs.values().any(|h| h.growing(self.now))
     }
 
     fn retire(&mut self, sweep_ms: u32) {
         let now = self.now;
         self.fades.retain(|_, f| !f.done(now));
+        // A handoff outlives its reveal (the effect keeps its phase) but not the
+        // window's active look.
+        let (fades, focused) = (&self.fades, self.last_focused);
+        self.handoffs.retain(|id, _| focused == Some(*id) || fades.contains_key(id));
         let dur = Duration::from_millis(sweep_ms as u64);
         self.sweeps.retain(|_, s| now.saturating_duration_since(s.start) < dur);
     }
@@ -436,6 +531,12 @@ impl RubixState {
 
         if let (Some(id), Some(ms)) = (old, old_ms) {
             self.border_fx.start_fade(id, true, 0.0, ms);
+            if let Some(h) = self.border_fx.handoffs.get_mut(&id)
+                && h.frozen.is_none()
+                && h.growing(now)
+            {
+                h.frozen = Some(h.coverage(now));
+            }
             if let Some(s) = self.border_fx.since.get_mut(&id) {
                 s[0] = now;
             }
@@ -447,36 +548,53 @@ impl RubixState {
             }
         }
         if let Some(id) = focused {
-            self.maybe_start_sweep(id);
+            self.start_focus_light(id);
             self.border_fx.last_window = Some(id);
         }
         self.border_fx.last_focused = focused;
     }
 
-    fn maybe_start_sweep(&mut self, id: u32) {
-        let cfg = &self.config.decoration.focus_sweep;
+    /// Start the sweep and the handoff for a window that just gained focus.
+    fn start_focus_light(&mut self, id: u32) {
+        let cfg = self.config.decoration.focus_sweep.clone();
         let now = self.border_fx.now;
-        if !cfg.enabled || self.border_fx.last_window == Some(id) {
-            return;
-        }
-        let too_soon = self.border_fx.last_sweep_start.is_some_and(|t| {
-            now.saturating_duration_since(t) < Duration::from_millis(cfg.min_interval_ms as u64)
-        });
         let Some(window) = self.windows.get(&id) else { return };
-        if too_soon || crate::state::is_unmanaged(window) {
+        if (!cfg.enabled && !cfg.handoff) || crate::state::is_unmanaged(window) {
             return;
         }
+        let revisit = self.border_fx.last_window == Some(id);
         let size = window.geometry().size;
         let half = (size.w as f32 / 2.0, size.h as f32 / 2.0);
         let target = match (self.border_fx.last_center, self.window_center(id)) {
-            (Some(prev), Some(mine)) if self.border_fx.last_window.is_some() => {
+            (Some(prev), Some(mine)) if self.border_fx.last_window.is_some() && !revisit => {
                 Some((prev.0 - mine.0, prev.1 - mine.1))
             }
             _ => None,
         };
         let entry = entry_coord(half, self.config.decoration.corner_radius as f32, target);
-        self.border_fx.sweeps.insert(id, Sweep { start: now, entry });
-        self.border_fx.last_sweep_start = Some(now);
+        let too_soon = self.border_fx.last_sweep_start.is_some_and(|t| {
+            now.saturating_duration_since(t) < Duration::from_millis(cfg.min_interval_ms as u64)
+        });
+        let sweeps = cfg.enabled && !revisit && !too_soon;
+        if sweeps {
+            self.border_fx.sweeps.insert(id, Sweep { start: now, entry });
+            self.border_fx.last_sweep_start = Some(now);
+        }
+        if cfg.handoff {
+            let anchor = if sweeps { handoff_anchor(cfg.style, entry) } else { entry };
+            let delay = reveal_start_ms(sweeps, cfg.duration_ms);
+            self.border_fx.handoffs.insert(
+                id,
+                Handoff {
+                    start: now + Duration::from_millis(delay as u64),
+                    anchor,
+                    grow_ms: cfg.grow_ms,
+                    frozen: None,
+                },
+            );
+        } else {
+            self.border_fx.handoffs.remove(&id);
+        }
     }
 
     /// Re-read which windows and monitors the ScreenCast portal is streaming and,
@@ -786,6 +904,64 @@ mod tests {
         assert!(dash_on(16.0, 5.0, len, period));
         // Negative positions wrap rather than going dark.
         assert!(dash_on(-0.5 + 20.0, 0.0, len, period) == dash_on(-0.5, 0.0, len, period));
+    }
+
+    #[test]
+    fn handoff_anchors_where_the_sweep_ends() {
+        assert!(near(handoff_anchor(SweepStyle::Single, 0.3), 0.3), "single comes back to the entry");
+        assert!(near(handoff_anchor(SweepStyle::Split, 0.3), 0.8), "split heads meet opposite");
+        assert!(near(handoff_anchor(SweepStyle::Split, 0.75), 0.25), "wraps past the seam");
+    }
+
+    #[test]
+    fn reveal_opens_both_ways_across_the_seam() {
+        let f = 0.01;
+        // Anchored just past the seam: the mask reaches back across it as fast as forward.
+        let anchor = 0.02;
+        assert_eq!(reveal_mask(anchor, anchor, 0.0, f), 0.0, "nothing before it starts");
+        let c = 0.2;
+        let ahead = reveal_mask(0.10, anchor, c, f);
+        let behind = reveal_mask(0.94, anchor, c, f);
+        assert!(near(ahead, 1.0) && near(behind, 1.0), "{ahead} {behind}");
+        assert_eq!(reveal_mask(0.60, anchor, c, f), 0.0, "far side still hidden");
+        let edge = reveal_mask(anchor + c * 0.5, anchor, c, f);
+        assert!(edge > 0.0 && edge < 1.0 || near(edge, 1.0), "soft edge {edge}");
+        // Full coverage reaches the opposite point, so the ring is complete.
+        for p in [0.0, 0.25, 0.52, 0.77, 0.999] {
+            assert!(near(reveal_mask(p, anchor, 1.0, f), 1.0), "{p}");
+        }
+    }
+
+    #[test]
+    fn reveal_coverage_eases_out_to_full() {
+        assert_eq!(reveal_coverage(0.0, 300), 0.0);
+        assert!(reveal_coverage(150.0, 300) > 0.5, "ease-out is front-loaded");
+        assert_eq!(reveal_coverage(300.0, 300), 1.0);
+        assert_eq!(reveal_coverage(5.0, 0), 1.0, "zero length is instant");
+    }
+
+    #[test]
+    fn handoff_waits_for_the_sweep_and_the_fallback_starts_at_once() {
+        let t0 = Instant::now();
+        let h = Handoff {
+            start: t0 + Duration::from_millis(reveal_start_ms(true, 450) as u64),
+            anchor: 0.0,
+            grow_ms: 300,
+            frozen: None,
+        };
+        assert_eq!(h.coverage(t0 + Duration::from_millis(449)), 0.0);
+        assert!(h.coverage(t0 + Duration::from_millis(600)) > 0.0);
+        assert_eq!(h.coverage(t0 + Duration::from_millis(750)), 1.0);
+        assert!(h.growing(t0 + Duration::from_millis(600)));
+        assert!(!h.growing(t0 + Duration::from_millis(750)), "static once grown");
+        assert_eq!(reveal_start_ms(false, 450), 0);
+    }
+
+    #[test]
+    fn settle_still_wins_over_a_slow_handoff() {
+        // Sweep 450 + grow 300 = 750 ms to full; a 200 ms settle is already gone by then.
+        let full_at = (reveal_start_ms(true, 450) + 300) as f32;
+        assert_eq!(settle_amp(full_at, 200), 0.0);
     }
 
     #[test]

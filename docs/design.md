@@ -159,6 +159,11 @@ Borders can carry time-dependent light, all off by default and configured in
   new window's border, entering on the side that faces the previous window. This
   is the same principle as the slide animations: motion encodes where focus came
   from, so the eye can follow it without hunting.
+  With `handoff = true` the active effect is anchored where the sweep ends and
+  grows out from there over `grow_ms` (a perimeter mask opening both ways), in
+  place of the effect's share of the crossfade; the steady border still
+  crossfades. With no sweep it grows from the entry point at once. Settling
+  counts from focus gain as ever, so a short `effect_settle_ms` wins.
 - **Screen-share border** (`[decoration.sharing]`) marks windows the ScreenCast
   portal is capturing, from cast start to stop.
 - **Dashes** is an effect (marching ants) usable anywhere an effect is.

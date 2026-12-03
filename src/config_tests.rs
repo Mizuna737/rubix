@@ -1158,6 +1158,7 @@
             dash_gap: 8.0,
             focus_fade_ms: 0,
             sweep: None,
+            handoff: None,
         };
         let before = style.clone();
         let over = StyleOverride { backdrop_blur: Some(true), ..StyleOverride::default() };
@@ -1513,6 +1514,8 @@
         assert_eq!(sweep.length, 0.5);
         assert_eq!((sweep.duration_ms, sweep.min_interval_ms), (450, 80));
         assert_eq!(sweep.easing, Easing::EaseOut);
+        assert!(!sweep.handoff);
+        assert_eq!(sweep.grow_ms, 300);
     }
 
     #[test]

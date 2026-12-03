@@ -423,6 +423,8 @@ const FOCUS_SWEEP_SCHEMA: &[(&str, Schema)] = &[
     ("nits", Schema::Leaf),
     ("easing", Schema::Leaf),
     ("min_interval_ms", Schema::Leaf),
+    ("handoff", Schema::Leaf),
+    ("grow_ms", Schema::Leaf),
 ];
 
 const WALLPAPER_SCHEMA: &[(&str, Schema)] = &[

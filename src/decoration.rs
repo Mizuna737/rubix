@@ -97,6 +97,9 @@ uniform vec2 rubix_dash;
 // Focus sweep: entry (0..1 around the perimeter), eased progress, tail length as
 // a fraction of the perimeter, mode (0 off, 1 single head, 2 split).
 uniform vec4 rubix_sweep;
+// Handoff: x is the perimeter coordinate the effect is anchored at (0 without a
+// handoff), y how much of the ring is revealed, z is 1 with a handoff.
+uniform vec4 rubix_reveal;
 // Sweep colour in the destination's space; alpha is the overall fade.
 uniform vec4 rubix_sweep_color;
 
@@ -225,6 +228,18 @@ float dashMask(float p, vec2 winHalf, float r) {
     return mix(1.0, m, clamp(rubix_dash.y, 0.0, 1.0));
 }
 
+// Reveal mask at perimeter coordinate `p`: opens both ways from the anchor, with a
+// few pixels of soft edge. Mirrors `reveal_mask` in border_fx.rs. 1.0 everywhere
+// without a handoff.
+float revealMask(float p, vec2 winHalf, float r) {
+    if (rubix_reveal.z < 0.5) {
+        return 1.0;
+    }
+    float f = 3.0 / perimeterLength(winHalf, r);
+    float d = abs(fract(p - rubix_reveal.x + 0.5) - 0.5);
+    return clamp((rubix_reveal.y * (0.5 + f) - d) / f, 0.0, 1.0);
+}
+
 // One head's tail: brightest at the head, dying off over `rubix_sweep.z`, and
 // only along ground the head has already covered.
 float sweepTail(float behind, float travelled) {
@@ -275,7 +290,8 @@ float effectAmount(vec2 centred, vec2 winHalf, float r) {
         // to colour is the dashes themselves, at the effect's peak.
         return 1.0;
     }
-    float p = perimeterCoord(centred, winHalf, r);
+    // Measured from the handoff anchor, so a travelling effect starts there.
+    float p = perimeterCoord(centred, winHalf, r) - rubix_reveal.x;
     if (rubix_effect < 3.5) {
         // GradientFlow: two wavelengths around the ring, drifting.
         return 0.5 + 0.5 * sin((p * 2.0 - rubix_time) * TAU);
@@ -311,8 +327,14 @@ void main() {
     a += ringCoverage(centred + vec2(0.25, 0.25), winHalf, r);
     a *= 0.25;
 
+    // How far the active effect has been revealed here; the steady ring is untouched.
+    float rev = 1.0;
+    if (rubix_effect > 0.5 && rubix_reveal.z > 0.5) {
+        rev = revealMask(perimeterCoord(centred, winHalf, r), winHalf, r);
+    }
     if (rubix_effect > 4.5) {
-        a *= dashMask(perimeterCoord(centred, winHalf, r), winHalf, r);
+        float dm = dashMask(perimeterCoord(centred, winHalf, r) - rubix_reveal.x, winHalf, r);
+        a *= mix(1.0, dm, rev);
     }
 
     // Gated to where the ring actually puts something. `a` is exactly zero
@@ -330,7 +352,8 @@ void main() {
     float lit = smoothstep(0.0, 1.0 / 255.0, a);
     a = clamp(a + dither(v_coords * size) * (1.0 / 512.0) * lit, 0.0, 1.0);
 
-    float m = effectAmount(centred, winHalf, r);
+    float m0 = effectAmount(centred, winHalf, r);
+    float m = m0 * rev;
 
     // Colour travels from the ring's own colour to its effect peak. On an SDR
     // output, or with no `effect_luminance_nits`, the two endpoints are the
@@ -341,7 +364,7 @@ void main() {
 
     // Alpha dip. Gated on the effect being live so that `None` is exactly the
     // old behaviour rather than the old behaviour times (1.0 - depth).
-    float k = (rubix_effect < 0.5) ? 1.0 : mix(1.0 - rubix_depth, 1.0, m);
+    float k = (rubix_effect < 0.5) ? 1.0 : mix(1.0, mix(1.0 - rubix_depth, 1.0, m0), rev);
 
     // Premultiplied, which is what the renderer blends for.
     vec4 steady = vec4(c.rgb * c.a * a * k, c.a * a * k);
@@ -384,6 +407,9 @@ struct RingInputs {
     dash: (f32, f32),
     sweep: (f32, f32, f32, f32),
     sweep_color: (f32, f32, f32, f32),
+    reveal: (f32, f32, f32, f32),
+    /// Seconds after `start_time` the effect's phase counts from; zero without a handoff.
+    time_origin: f64,
     /// The quantised clock, as a tick count rather than a float.
     ///
     /// An integer is what makes the frame-to-frame `PartialEq` exact: two
@@ -435,6 +461,7 @@ fn ring_program(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
                         UniformName::new("rubix_dash", UniformType::_2f),
                         UniformName::new("rubix_sweep", UniformType::_4f),
                         UniformName::new("rubix_sweep_color", UniformType::_4f),
+                        UniformName::new("rubix_reveal", UniformType::_4f),
                     ],
                 ) {
                     Ok(program) => Some(program),
@@ -713,6 +740,17 @@ pub(crate) fn style_for_window(state: &RubixState, id: u32, covered: f32) -> Win
         }
         None => settled(focused),
     };
+    // Where a handoff is running the gaining window's effect is the plain active one,
+    // revealed by the mask below instead of dipping through the crossfade.
+    style.handoff = fx.handoff_draw(id).filter(|_| {
+        focused || fx.fade_level(id).is_some_and(|level| level >= 0.5)
+    });
+    if style.handoff.is_some()
+        && focused
+        && let Some(active) = &active_style
+    {
+        crate::border_fx::copy_effect(&mut style, active);
+    }
     if deco.focus_sweep.enabled && fx.is_live(id) {
         let active = active_style.unwrap_or_else(|| if focused { style.clone() } else { settled(true) });
         style.sweep = crate::border_fx::sweep_draw(state, id, active.color, &active);
@@ -723,6 +761,7 @@ pub(crate) fn style_for_window(state: &RubixState, id: u32, covered: f32) -> Win
         && let Some(sharing) = &deco.sharing
     {
         sharing.style.apply(&mut style);
+        style.handoff = None;
     }
     // `min`, not assignment: a window a rule already made more transparent
     // stays that way, and being covered can only ever fade it further. That
@@ -873,6 +912,19 @@ where
         None => ((0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
     };
 
+    // Pulse and Breathing keep their phase, and a static effect has no clock to shift.
+    let (reveal, time_origin) = match &style.handoff {
+        Some(h) => (
+            (h.anchor, h.coverage, 1.0, 0.0),
+            if style.effect_animates() && !matches!(style.effect, BorderEffect::Pulse | BorderEffect::Breathing) {
+                h.origin.saturating_duration_since(state.start_time).as_secs_f64()
+            } else {
+                0.0
+            },
+        ),
+        None => ((0.0, 0.0, 0.0, 0.0), 0.0),
+    };
+
     let inputs = RingInputs {
         area,
         color: (color.r(), color.g(), color.b(), color.a()),
@@ -894,6 +946,8 @@ where
         dash,
         sweep,
         sweep_color,
+        reveal,
+        time_origin,
         tick,
     };
 
@@ -916,12 +970,14 @@ where
             // is then just `time * TAU` and there is one fewer uniform.
             Uniform::new(
                 "rubix_time",
-                inputs.tick as f32 / style.effect_fps.max(1) as f32 * style.effect_speed,
+                ((inputs.tick as f64 / style.effect_fps.max(1) as f64 - inputs.time_origin)
+                    * style.effect_speed as f64) as f32,
             ),
             Uniform::new("rubix_depth", inputs.depth),
             Uniform::new("rubix_dash", inputs.dash),
             Uniform::new("rubix_sweep", inputs.sweep),
             Uniform::new("rubix_sweep_color", inputs.sweep_color),
+            Uniform::new("rubix_reveal", inputs.reveal),
         ];
         // An animated tick or a colour change keeps the ring's footprint, so the element
         // keeps its `Id` and only reports new damage; a footprint change makes a fresh
@@ -994,6 +1050,7 @@ mod tests {
             dash_gap: 8.0,
             focus_fade_ms: 0,
             sweep: None,
+            handoff: None,
         }
     }
 
@@ -1018,9 +1075,11 @@ mod tests {
             dash: (12.0, 8.0),
             sweep: (0.0, 0.5, 0.15, 2.0),
             sweep_color: (1.0, 1.0, 1.0, 1.0),
+            reveal: (0.5, 0.5, 1.0, 0.0),
+            time_origin: 1.0,
             tick: 5,
         };
-        let mutations: [(&str, fn(&mut RingInputs)); 14] = [
+        let mutations: [(&str, fn(&mut RingInputs)); 16] = [
             ("area", |i| i.area = rect(1, 0, 100, 100)),
             ("color", |i| i.color = (0.9, 0.2, 0.3, 1.0)),
             ("radius", |i| i.radius = 9.0),
@@ -1034,6 +1093,8 @@ mod tests {
             ("dash", |i| i.dash = (13.0, 8.0)),
             ("sweep", |i| i.sweep = (0.0, 0.6, 0.15, 2.0)),
             ("sweep_color", |i| i.sweep_color = (1.0, 1.0, 1.0, 0.5)),
+            ("reveal", |i| i.reveal = (0.5, 0.6, 1.0, 0.0)),
+            ("time_origin", |i| i.time_origin = 2.0),
             ("tick", |i| i.tick = 6),
         ];
         for (name, mutate) in mutations {
@@ -1177,6 +1238,7 @@ mod tests {
             ("rubix_dash", "uniform vec2 rubix_dash;"),
             ("rubix_sweep", "uniform vec4 rubix_sweep;"),
             ("rubix_sweep_color", "uniform vec4 rubix_sweep_color;"),
+            ("rubix_reveal", "uniform vec4 rubix_reveal;"),
         ] {
             assert!(
                 BORDER_RING.contains(decl),
@@ -1368,6 +1430,8 @@ mod tests {
             dash: (0.0, 0.0),
             sweep: (0.0, 0.0, 0.0, 0.0),
             sweep_color: (0.0, 0.0, 0.0, 0.0),
+            reveal: (0.0, 0.0, 0.0, 0.0),
+            time_origin: 0.0,
             tick: tick_a,
         };
         let b = RingInputs { effect: id_b, tick: tick_b, ..a };

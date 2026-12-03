@@ -330,6 +330,8 @@ fn border_fx_tables_and_keys_are_known_to_the_schema() {
         [decoration.focus_sweep]
         enabled = true
         min_interval_ms = 100
+        handoff = true
+        grow_ms = 250
         [[decoration.rule]]
         effect_settle_ms = 1000
         "#,

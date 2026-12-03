@@ -3201,6 +3201,8 @@ pub struct WindowStyle {
     pub focus_fade_ms: u32,
     /// A focus sweep in flight over this window, filled in per frame.
     pub sweep: Option<crate::border_fx::SweepDraw>,
+    /// A sweep-to-effect handoff in flight over this window, filled in per frame.
+    pub handoff: Option<crate::border_fx::HandoffDraw>,
 }
 
 impl WindowStyle {
@@ -3317,6 +3319,9 @@ pub struct FocusSweepConfig {
     pub nits: Option<f32>,
     pub easing: Easing,
     pub min_interval_ms: u32,
+    /// Anchor the active effect where the sweep ends and grow it out from there.
+    pub handoff: bool,
+    pub grow_ms: u32,
 }
 
 impl Default for FocusSweepConfig {
@@ -4021,6 +4026,10 @@ struct RawFocusSweep {
     easing: Easing,
     #[serde(default)]
     min_interval_ms: u32,
+    #[serde(default)]
+    handoff: bool,
+    #[serde(default = "default_sweep_grow_ms")]
+    grow_ms: u32,
 }
 
 impl Default for RawFocusSweep {
@@ -4034,8 +4043,14 @@ impl Default for RawFocusSweep {
             nits: None,
             easing: default_sweep_easing(),
             min_interval_ms: 0,
+            handoff: false,
+            grow_ms: default_sweep_grow_ms(),
         }
     }
+}
+
+fn default_sweep_grow_ms() -> u32 {
+    300
 }
 
 fn default_sweep_duration_ms() -> u32 {
@@ -4230,6 +4245,8 @@ fn resolve_focus_sweep(raw: RawFocusSweep) -> FocusSweepConfig {
         nits: resolve_luminance(raw.nits),
         easing: raw.easing,
         min_interval_ms: raw.min_interval_ms,
+        handoff: raw.handoff,
+        grow_ms: raw.grow_ms.min(10_000),
     }
 }
 
@@ -4910,6 +4927,7 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
             dash_gap: resolve_dash_gap(raw.dash_gap),
             focus_fade_ms: raw.focus_fade_ms,
             sweep: None,
+            handoff: None,
         },
         inactive: WindowStyle {
             color: resolve_color(&raw.inactive_color, inactive_fallback),
@@ -4930,6 +4948,7 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
             dash_gap: resolve_dash_gap(raw.dash_gap),
             focus_fade_ms: raw.focus_fade_ms,
             sweep: None,
+            handoff: None,
         },
         rules,
         stacked_active,

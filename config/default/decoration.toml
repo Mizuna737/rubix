@@ -420,6 +420,14 @@ inactive_color = "#45475a"
 # Skip a sweep when another one started less than this many milliseconds ago, to
 # calm focus-follows-mouse flicking across windows. 0 sweeps every time.
 # min_interval_ms = 0
+# Hand the sweep over to the active effect: the effect is anchored where the sweep
+# ends (opposite the entry for Split, back at the entry for Single) and grows out
+# from there both ways. Comet starts its head there, GradientFlow and Dashes start
+# their pattern there. Without a sweep it grows from the entry point at once. Off
+# by default.
+# handoff = false
+# How long the effect takes to grow round the whole ring, in milliseconds.
+# grow_ms = 300
 
 # Screen sharing. A window the ScreenCast portal is streaming as a WINDOW source
 # wears this look instead of its active/inactive one (rules included), from the
