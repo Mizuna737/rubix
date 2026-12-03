@@ -87,7 +87,8 @@ use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
-use smithay::reexports::drm::control::{connector, crtc, ModeTypeFlags};
+use smithay::reexports::drm::control::{connector, crtc, Device as ControlDevice, ModeTypeFlags};
+use std::os::fd::{AsFd, BorrowedFd};
 use smithay::reexports::drm::Device as BaseDrmDevice;
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
@@ -546,7 +547,7 @@ pub fn init_udev(
                 }
                 UdevEvent::Changed { device_id } => {
                     if let Ok(node) = DrmNode::from_dev_id(device_id) {
-                        device_changed(&udev, data, node);
+                        device_changed(&udev, data, node, false);
                     }
                 }
                 UdevEvent::Removed { device_id } => {
@@ -795,21 +796,60 @@ fn device_added(
     );
 
     drop(guard);
-    device_changed(udev, data, node);
+    device_changed(udev, data, node, true);
     Ok(())
 }
 
+/// Logs a loop-blocking step that took long enough to be a visible stall, so a
+/// freeze reports which phase caused it.
+const SLOW_STEP: Duration = Duration::from_millis(50);
+
+fn log_if_slow(what: &str, started: Instant) {
+    let elapsed = started.elapsed();
+    if elapsed >= SLOW_STEP {
+        tracing::info!("slow step: {what} took {} ms", elapsed.as_millis());
+    }
+}
+
+/// `get_connector` with the forced probe turned off. The scanner always forces
+/// one per connector per uevent, which re-reads EDID over DDC; on NVIDIA with
+/// the flaky HDMI strip that blocks the whole loop for seconds. The kernel has
+/// already re-probed by the time the hotplug uevent reaches us.
+struct CachedProbeDevice<'a>(&'a DrmDevice);
+
+impl AsFd for CachedProbeDevice<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+impl BaseDrmDevice for CachedProbeDevice<'_> {}
+impl ControlDevice for CachedProbeDevice<'_> {
+    fn get_connector(
+        &self,
+        handle: connector::Handle,
+        _force_probe: bool,
+    ) -> std::io::Result<connector::Info> {
+        self.0.get_connector(handle, false)
+    }
+}
+
 /// Re-scan a device's connectors, creating/tearing down outputs to match.
-fn device_changed(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode) {
+/// `force_probe` is for the first scan of a device, whose connectors the kernel
+/// may not have probed yet; later scans follow a hotplug uevent and must not.
+fn device_changed(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, force_probe: bool) {
+    let scan_start = Instant::now();
     let scan = {
         let mut guard = udev.borrow_mut();
         let Some(backend) = guard.backends.get_mut(&node) else {
             return;
         };
-        match backend
-            .drm_scanner
-            .scan_connectors(backend.drm_output_manager.device())
-        {
+        let device = backend.drm_output_manager.device();
+        let result = if force_probe {
+            backend.drm_scanner.scan_connectors(device)
+        } else {
+            backend.drm_scanner.scan_connectors(&CachedProbeDevice(device))
+        };
+        match result {
             Ok(scan) => scan,
             Err(e) => {
                 tracing::warn!("connector scan failed on {node}: {e}");
@@ -817,19 +857,28 @@ fn device_changed(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: Drm
             }
         }
     };
+    log_if_slow("connector scan", scan_start);
 
     for event in scan {
+        let step_start = Instant::now();
         match event {
             DrmScanEvent::Connected {
                 connector,
                 crtc: Some(crtc),
-            } => connector_connected(udev, data, node, connector, crtc),
+            } => {
+                connector_connected(udev, data, node, connector, crtc);
+                log_if_slow("connector connected handler", step_start);
+            }
             DrmScanEvent::Disconnected {
                 crtc: Some(crtc), ..
-            } => connector_disconnected(udev, data, node, crtc),
+            } => {
+                connector_disconnected(udev, data, node, crtc);
+                log_if_slow("connector disconnected handler", step_start);
+            }
             _ => {}
         }
     }
+    log_if_slow("device change total", scan_start);
 }
 
 /// A DRM device went away: tear down its outputs, drop it from the renderer, and
@@ -2876,7 +2925,9 @@ fn schedule_render(udev: &Rc<RefCell<UdevData>>, node: DrmNode, crtc: crtc::Hand
     };
     match loop_handle.insert_source(timer, move |_, _, data| {
         PENDING_RENDER.with_borrow_mut(|p| p.remove(&key));
+        let render_start = Instant::now();
         render(&udev, data, node, crtc);
+        log_if_slow("render", render_start);
         TimeoutAction::Drop
     }) {
         Ok(token) => {
