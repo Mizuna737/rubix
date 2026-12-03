@@ -306,6 +306,8 @@ inactive_color = "#45475a"
 #                   reads as breathing rather than blinking
 #   "GradientFlow"  a travelling wave running around the ring's perimeter
 #   "Comet"         a bright head chasing a decaying tail around the perimeter
+#   "Dashes"        marching ants: dashes drifting clockwise round the border
+#                   (see dash_length / dash_gap below)
 # active_effect = "None"
 # inactive_effect = "None"
 
@@ -352,6 +354,107 @@ inactive_color = "#45475a"
 # effect_speed = 0.5
 # effect_depth = 0.0
 
+# Dashes. Dashes of `dash_length` logical pixels separated by `dash_gap`,
+# marching clockwise along the border and following the rounded corners. The gaps
+# are transparent -- the border simply is not drawn there, so whatever is under it
+# shows. The pattern stretches very slightly so a whole number of dashes fits the
+# perimeter and there is no seam where it wraps. Speed is `effect_speed` in dash
+# periods per second (one period = dash + gap); `effect_speed = 0` holds the
+# dashes still and costs no frames. Glow, if any, is dashed too. Dashes pair with
+# *_effect_luminance_nits to light the dashes above the border's own level.
+# Usable anywhere effects are: top level, stacked_*, rules, and [decoration.sharing].
+# dash_length = 12
+# dash_gap = 8
+#
+# [[decoration.rule]]
+# app_id = "signal"
+# active_effect = "Dashes"
+# effect_speed = 0.5
+# dash_length = 10
+# dash_gap = 6
+
+# Focus crossfade. How long, in milliseconds, the border takes to blend from one
+# focus state to the other: the window that loses focus eases from its active look
+# to its inactive one while the window that gains it eases the other way (colour,
+# glow, luminance and effect). Ease-out. Moving focus again mid-fade carries on
+# from the current blend, with no snap. 0 (the default) switches instantly, as
+# before. Window opacity and backdrop flags still switch at once.
+#
+# Effects are discrete, so when the two states name different effects the one in
+# charge dips to nothing at the midpoint and the other rises out of it.
+# Also settable per rule and as stacked_focus_fade_ms.
+# focus_fade_ms = 150
+
+# Settling effects. 0 (the default) loops an effect forever. A value runs the
+# effect for that many milliseconds after the window enters the state (focus gain
+# for active_effect, focus loss for inactive_effect), then eases it out over about
+# 400 ms to the steady border -- effect_depth and the luminance swing go to zero --
+# and the window stops asking for frames. It re-arms the next time the state is
+# entered. Dashes close their gaps instead. Not applied to [decoration.sharing].
+# Also settable per rule and as stacked_effect_settle_ms.
+# effect_settle_ms = 3000
+
+# Focus sweep. A one-shot light that travels once round the border of the window
+# that just gained focus, entering on the side facing the window that had it, so
+# the eye can follow focus across the screen. Drawn over the steady border and
+# faded out at the end; with no earlier window it enters at the top centre. Works
+# alongside the crossfade and settling effects. Off by default.
+#
+# Uses the same shader and damage rules as effects: nothing is drawn or scheduled
+# once the sweep ends, and fullscreen windows never get a border to sweep.
+# [decoration.focus_sweep]
+# enabled = true
+# Split: two heads leave the entry point in opposite directions and meet on the
+# far side. Single: one head goes clockwise all the way round.
+# style = "Split"
+# duration_ms = 450
+# Tail length as a fraction of the perimeter, 0.02 to 0.5.
+# length = 0.15
+# Defaults to the window's active colour.
+# color = "#89b4fa"
+# Luminance of the light on an HDR output. Default: the active effect luminance,
+# else half again the border's, else twice SDR white. Hue and saturation are kept.
+# nits = 800
+# Easing: Linear, EaseOut or EaseInOut.
+# easing = "EaseOut"
+# Skip a sweep when another one started less than this many milliseconds ago, to
+# calm focus-follows-mouse flicking across windows. 0 sweeps every time.
+# min_interval_ms = 0
+
+# Screen sharing. A window the ScreenCast portal is streaming as a WINDOW source
+# wears this look instead of its active/inactive one (rules included), from the
+# moment the cast starts to the moment it stops. One stateless set of keys:
+# color, luminance_nits, glow_margin, glow_falloff, effect, effect_speed,
+# effect_depth, effect_fps, effect_luminance_nits, dash_length, dash_gap. A key
+# left out keeps whatever the window would have worn. The table being absent
+# turns the feature off.
+#
+# A MONITOR cast dresses nothing unless include_monitor_shares is set, in which
+# case every window on the captured output wears it.
+# [decoration.sharing]
+# color = "#fab387"
+# glow_margin = 10
+# effect = "Breathing"
+# effect_speed = 0.25
+# effect_depth = 0.5
+# effect_luminance_nits = 500
+# include_monitor_shares = false
+
+# A tasteful setup: a short crossfade, effects that settle after a few seconds, a
+# split sweep on focus, and a slow warm breathing border on whatever is shared.
+#
+# focus_fade_ms = 150
+# effect_settle_ms = 3000
+# active_effect = "Breathing"
+# effect_speed = 0.5
+# [decoration.focus_sweep]
+# enabled = true
+# style = "Split"
+# [decoration.sharing]
+# color = "#fab387"
+# effect = "Breathing"
+# effect_speed = 0.2
+
 # Stacked groups. A window in a stacked group can be dressed differently from
 # an unstacked one. Every key mirrors its non-stacked twin above with a
 # `stacked_` prefix, and every one is optional: a key left out keeps whatever
@@ -368,6 +471,7 @@ inactive_color = "#45475a"
 #   stacked_active_effect / stacked_inactive_effect
 #   stacked_active_effect_luminance_nits / stacked_inactive_effect_luminance_nits
 # Shared across both states, like their non-stacked twins:
-#   stacked_glow_falloff, stacked_effect_speed, stacked_effect_depth, stacked_effect_fps
+#   stacked_glow_falloff, stacked_effect_speed, stacked_effect_depth, stacked_effect_fps,
+#   stacked_effect_settle_ms, stacked_dash_length, stacked_dash_gap, stacked_focus_fade_ms
 # stacked_active_color = "#f9e2af"
 # stacked_inactive_color = "#7f6e4a"

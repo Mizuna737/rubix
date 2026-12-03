@@ -1153,6 +1153,11 @@
             effect_luminance_nits: None,
             effect_depth: 0.6,
             effect_fps: 24,
+            effect_settle_ms: 0,
+            dash_length: 12.0,
+            dash_gap: 8.0,
+            focus_fade_ms: 0,
+            sweep: None,
         };
         let before = style.clone();
         let over = StyleOverride { backdrop_blur: Some(true), ..StyleOverride::default() };
@@ -1436,6 +1441,78 @@
     fn any_effect_is_true_when_the_section_default_names_one() {
         let deco = decoration_from("active_effect = \"Breathing\"\n");
         assert!(deco.any_effect);
+    }
+
+    #[test]
+    fn border_fx_keys_default_to_off() {
+        let deco = decoration_from("");
+        assert_eq!(deco.active.focus_fade_ms, 0);
+        assert_eq!(deco.active.effect_settle_ms, 0);
+        assert!(deco.sharing.is_none());
+        assert!(!deco.focus_sweep.enabled);
+        assert_eq!((deco.active.dash_length, deco.active.dash_gap), (12.0, 8.0));
+    }
+
+    #[test]
+    fn fade_settle_and_dashes_resolve_at_top_level_stacked_and_in_rules() {
+        let deco = decoration_from(
+            r#"
+            focus_fade_ms = 150
+            effect_settle_ms = 3000
+            dash_length = 6.0
+            stacked_focus_fade_ms = 0
+            stacked_dash_gap = 3.0
+            active_effect = "Dashes"
+
+            [[rule]]
+            app_id = "term"
+            effect_settle_ms = 500
+            dash_gap = 2.0
+            "#,
+        );
+        assert_eq!(deco.inactive.focus_fade_ms, 150);
+        assert_eq!(deco.active.effect_settle_ms, 3000);
+        assert_eq!(deco.active.effect, BorderEffect::Dashes);
+        assert_eq!(deco.stacked_active.focus_fade_ms, Some(0));
+        assert_eq!(deco.stacked_active.dash_gap, Some(3.0));
+        let term = deco.style_for(Some("term"), None, true, false);
+        assert_eq!((term.effect_settle_ms, term.dash_gap, term.dash_length), (500, 2.0, 6.0));
+        assert!(deco.any_effect);
+    }
+
+    #[test]
+    fn sharing_table_overrides_and_counts_as_an_effect() {
+        let deco = decoration_from(
+            r##"
+            [sharing]
+            color = "#ff8800"
+            effect = "Breathing"
+            effect_speed = 0.3
+            include_monitor_shares = true
+            "##,
+        );
+        let sharing = deco.sharing.as_ref().expect("table present");
+        assert!(sharing.include_monitor_shares);
+        let mut style = deco.style_for(None, None, false, false);
+        let before = style.clone();
+        sharing.style.apply(&mut style);
+        assert_eq!(style.effect, BorderEffect::Breathing);
+        assert_eq!(style.color, parse_color("#ff8800").unwrap());
+        assert_eq!(style.opacity, before.opacity, "unnamed fields keep what the window had");
+        assert!(deco.any_effect);
+    }
+
+    #[test]
+    fn focus_sweep_resolves_with_clamps() {
+        let deco = decoration_from(
+            "[focus_sweep]\nenabled = true\nstyle = \"Single\"\nlength = 9.0\nmin_interval_ms = 80\n",
+        );
+        let sweep = &deco.focus_sweep;
+        assert!(sweep.enabled);
+        assert_eq!(sweep.style, SweepStyle::Single);
+        assert_eq!(sweep.length, 0.5);
+        assert_eq!((sweep.duration_ms, sweep.min_interval_ms), (450, 80));
+        assert_eq!(sweep.easing, Easing::EaseOut);
     }
 
     #[test]

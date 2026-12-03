@@ -479,6 +479,13 @@ pub struct RubixState {
     // persisted (this set starts empty every run).
     pub(crate) effects_locked_windows: HashSet<u32>,
 
+    // Clocks for border fades, sweeps and settling, plus which windows the
+    // ScreenCast portal is capturing. See `border_fx`.
+    pub(crate) border_fx: crate::border_fx::BorderFx,
+    // The portal's live-session registry, shared with its zbus thread; set when
+    // the first stream starts. Read by `refresh_sharing`.
+    pub(crate) screencast_captures: Option<crate::portal::screencast::ActiveCaptures>,
+
     // X11 windows last reported to their client as iconified. Only what the
     // client was told -- `sync_x11_iconic` diffs against it so an unchanged
     // layout pass sends no property writes.
@@ -979,6 +986,8 @@ impl RubixState {
             fullscreen_stamp: 0,
             x11_requested_geometry: HashMap::new(),
             effects_locked_windows: HashSet::new(),
+            border_fx: crate::border_fx::BorderFx::new(start_time),
+            screencast_captures: None,
             iconified: HashSet::new(),
             pending_x11_focus: None,
             maximized: MaximizeState::None,
@@ -2275,7 +2284,7 @@ impl RubixState {
         &self,
         output: &smithay::output::Output,
     ) -> Option<std::time::Duration> {
-        if !self.config.decoration.any_effect {
+        if !self.config.decoration.any_effect && !self.border_fx.any_live() {
             return None;
         }
         let mut fastest: Option<u32> = None;
@@ -2304,7 +2313,11 @@ impl RubixState {
             // `covered` is known at draw time -- a cheap wakeup with no
             // resulting damage, not a correctness problem.
             let style = crate::decoration::style_for_window(self, *id, 0.0);
-            if style.effect == crate::config::BorderEffect::None {
+            // A fade or sweep samples at the fx rate whatever the effect does.
+            if self.border_fx.is_live(*id) {
+                fastest = Some(fastest.map_or(crate::border_fx::FX_HZ as u32, |f| f.max(crate::border_fx::FX_HZ as u32)));
+            }
+            if !style.effect_animates() {
                 continue;
             }
             fastest = Some(fastest.map_or(style.effect_fps, |f| f.max(style.effect_fps)));
@@ -2321,6 +2334,7 @@ impl RubixState {
         // on every subsequent idle frame and the list never gets rebuilt.
         self.active_ghosts.clear();
         self.active_scales.clear();
+        self.step_border_fx();
         let pulse_live = self.step_feedback_pulse(Instant::now());
         let lines_live = self.step_line_tweens() | self.step_bar() | self.step_stack_anims();
         if self.animations.is_empty() { return pulse_live || lines_live; }

@@ -55,7 +55,7 @@ const CAPTURE_INTERVAL: Duration = Duration::from_millis(33);
 /// timer updates frames in place); removed by either thread on teardown
 /// (`Session.Close` on the zbus thread, or `StartStream` itself if the
 /// session raced closed underneath it).
-type ActiveCaptures = Arc<Mutex<HashMap<OwnedObjectPath, (CaptureTarget, capture::FrameSlot)>>>;
+pub(crate) type ActiveCaptures = Arc<Mutex<HashMap<OwnedObjectPath, (CaptureTarget, capture::FrameSlot)>>>;
 
 /// A window or monitor the compositor can offer as a capture source. Plain
 /// `Send` data -- this is what crosses the calloop/zbus thread boundary, never
@@ -566,6 +566,8 @@ pub fn init_portal(event_loop: &EventLoop<'static, RubixState>) {
                             .lock()
                             .unwrap()
                             .insert(session_handle, (target, slot));
+                        data.screencast_captures = Some(active_captures_for_loop.clone());
+                        data.refresh_sharing();
                         arm_capture_timer(&loop_handle, &active_captures_for_timer, &timer_armed);
                     } else {
                         // Session vanished (raced with Close) between the
@@ -616,6 +618,9 @@ fn arm_capture_timer(
     let mut caches: HashMap<OwnedObjectPath, Option<capture::OffscreenCache>> = HashMap::new();
     let timer = Timer::from_duration(CAPTURE_INTERVAL);
     match handle.insert_source(timer, move |_, _, data: &mut RubixState| {
+        // Every tick, so a session closed on the zbus thread drops its share
+        // border within one capture interval.
+        data.refresh_sharing();
         if active.lock().unwrap().is_empty() {
             armed_in_timer.set(false);
             return TimeoutAction::Drop;

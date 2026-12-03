@@ -32,6 +32,7 @@ mod learn_rows;
 mod learn_runtime;
 mod learn_scene;
 mod cursor;
+mod border_fx;
 mod decoration;
 mod device_profile;
 mod devices;
