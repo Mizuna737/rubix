@@ -144,6 +144,28 @@ Within each group, windows are arranged in a **binary split tree** (similar to i
 - **Animation direction** encodes spatial meaning — sliding left means "moving right in the grid"
 - Frame pacing tied to monitor refresh rate via Smithay's `DrmBackend`
 
+### Border effects
+
+Borders can carry time-dependent light, all off by default and configured in
+`[decoration]` (see `config/default/decoration.toml`; implementation in
+`src/border_fx.rs` and the ring shader in `src/decoration.rs`):
+
+- **Focus crossfade** (`focus_fade_ms`) blends the losing window to its inactive
+  look and the gaining window to its active one; an interrupted fade continues
+  from where it is.
+- **Settling effects** (`effect_settle_ms`) let an effect run for a while after
+  focus changes, then ease out to the steady border so a quiet screen is idle.
+- **Focus sweep** (`[decoration.focus_sweep]`) sends a one-shot light round the
+  new window's border, entering on the side that faces the previous window. This
+  is the same principle as the slide animations: motion encodes where focus came
+  from, so the eye can follow it without hunting.
+- **Screen-share border** (`[decoration.sharing]`) marks windows the ScreenCast
+  portal is capturing, from cast start to stop.
+- **Dashes** is an effect (marching ants) usable anywhere an effect is.
+
+Fullscreen windows never get a border, and nothing animated is scheduled once
+its animation has finished: fades and sweeps tick at 60 Hz only while live.
+
 ---
 
 ## Input Handling

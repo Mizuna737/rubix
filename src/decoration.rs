@@ -92,6 +92,13 @@ uniform vec4 rubix_effect_color;
 uniform float rubix_effect;
 uniform float rubix_time;
 uniform float rubix_depth;
+// Dashes: length and gap in logical pixels. Zero when the effect is not Dashes.
+uniform vec2 rubix_dash;
+// Focus sweep: entry (0..1 around the perimeter), eased progress, tail length as
+// a fraction of the perimeter, mode (0 off, 1 single head, 2 split).
+uniform vec4 rubix_sweep;
+// Sweep colour in the destination's space; alpha is the overall fade.
+uniform vec4 rubix_sweep_color;
 
 float roundRectSdf(vec2 p, vec2 halfSize, float r) {
     vec2 q = abs(p) - (halfSize - vec2(r));
@@ -190,6 +197,56 @@ float perimeterCoord(vec2 centred, vec2 winHalf, float r) {
     return t / (4.0 * quarter);
 }
 
+// Total perimeter of the window's rounded rectangle, in pixels.
+float perimeterLength(vec2 winHalf, float r) {
+    vec2 inner = winHalf - vec2(r);
+    return 4.0 * max(inner.x + inner.y + r * (TAU * 0.25), 1.0 / 65536.0);
+}
+
+// Marching ants: 1.0 on a dash, 0.0 in a gap, antialiased along the path.
+//
+// The period is nudged so a whole number of dashes fits the perimeter. Left at
+// the configured value the pattern would be cut off where the coordinate wraps,
+// leaving one stray short dash or gap at the right edge's midpoint.
+float dashMask(float p, vec2 winHalf, float r) {
+    float perim = perimeterLength(winHalf, r);
+    float period0 = max(rubix_dash.x + rubix_dash.y, 1.0);
+    float scale = perim / (max(floor(perim / period0 + 0.5), 1.0) * period0);
+    float period = period0 * scale;
+    float len = rubix_dash.x * scale;
+    // `rubix_time` counts periods, so a speed of 1.0 drifts one period a second.
+    float s = mod(p * perim - rubix_time * period, period);
+    float onNow = smoothstep(-0.5, 0.5, s) * (1.0 - smoothstep(len - 0.5, len + 0.5, s));
+    float s2 = s - period;
+    float onWrapped = smoothstep(-0.5, 0.5, s2) * (1.0 - smoothstep(len - 0.5, len + 0.5, s2));
+    float m = max(onNow, onWrapped);
+    // A gap under a pixel (a settling dash pattern closing up) fades out instead
+    // of aliasing into a dotted line.
+    return mix(1.0, m, clamp(rubix_dash.y, 0.0, 1.0));
+}
+
+// One head's tail: brightest at the head, dying off over `rubix_sweep.z`, and
+// only along ground the head has already covered.
+float sweepTail(float behind, float travelled) {
+    if (behind > rubix_sweep.z || behind > travelled) {
+        return 0.0;
+    }
+    float x = 1.0 - behind / rubix_sweep.z;
+    return x * x;
+}
+
+// Sweep brightness at perimeter coordinate `p`. Mirrors `sweep_intensity` in
+// border_fx.rs, which is what the unit tests pin.
+float sweepAmount(float p) {
+    bool split = rubix_sweep.w > 1.5;
+    float travelled = clamp(rubix_sweep.y, 0.0, 1.0) * (split ? 0.5 : 1.0);
+    float amount = sweepTail(fract(rubix_sweep.x + travelled - p), travelled);
+    if (split) {
+        amount = min(amount + sweepTail(fract(p - (rubix_sweep.x - travelled)), travelled), 1.0);
+    }
+    return amount;
+}
+
 // The effect's instantaneous amount, 0.0 to 1.0. Zero for `None`, which makes
 // the mix below collapse to the ring's own colour at full alpha -- the static
 // ring is bit-identical to what it was before effects existed.
@@ -212,6 +269,11 @@ float effectAmount(vec2 centred, vec2 winHalf, float r) {
         // reads as a blink; breathing wants to sit mostly low.
         float s = 0.5 + 0.5 * sin(phase);
         return s * s;
+    }
+    if (rubix_effect > 4.5) {
+        // Dashes: the pattern is a coverage mask applied in main(); what is left
+        // to colour is the dashes themselves, at the effect's peak.
+        return 1.0;
     }
     float p = perimeterCoord(centred, winHalf, r);
     if (rubix_effect < 3.5) {
@@ -249,6 +311,10 @@ void main() {
     a += ringCoverage(centred + vec2(0.25, 0.25), winHalf, r);
     a *= 0.25;
 
+    if (rubix_effect > 4.5) {
+        a *= dashMask(perimeterCoord(centred, winHalf, r), winHalf, r);
+    }
+
     // Gated to where the ring actually puts something. `a` is exactly zero
     // across the window's interior and outside the glow, and noise added there
     // is not dithering, it is light -- the element covers the window inflated
@@ -278,7 +344,16 @@ void main() {
     float k = (rubix_effect < 0.5) ? 1.0 : mix(1.0 - rubix_depth, 1.0, m);
 
     // Premultiplied, which is what the renderer blends for.
-    gl_FragColor = vec4(c.rgb * c.a * a * k, c.a * a * k) * alpha;
+    vec4 steady = vec4(c.rgb * c.a * a * k, c.a * a * k);
+
+    // The focus sweep composites over the steady ring, limited to where the ring
+    // (or its glow) already has coverage. With no sweep `sa` is exactly zero and
+    // this is `steady` unchanged.
+    float sa = 0.0;
+    if (rubix_sweep.w > 0.5) {
+        sa = sweepAmount(perimeterCoord(centred, winHalf, r)) * rubix_sweep_color.a * a;
+    }
+    gl_FragColor = (vec4(rubix_sweep_color.rgb * sa, sa) + steady * (1.0 - sa)) * alpha;
 }
 "#;
 
@@ -306,6 +381,9 @@ struct RingInputs {
     effect: f32,
     effect_color: (f32, f32, f32, f32),
     depth: f32,
+    dash: (f32, f32),
+    sweep: (f32, f32, f32, f32),
+    sweep_color: (f32, f32, f32, f32),
     /// The quantised clock, as a tick count rather than a float.
     ///
     /// An integer is what makes the frame-to-frame `PartialEq` exact: two
@@ -354,6 +432,9 @@ fn ring_program(renderer: &mut GlesRenderer) -> Option<GlesPixelProgram> {
                         UniformName::new("rubix_effect", UniformType::_1f),
                         UniformName::new("rubix_time", UniformType::_1f),
                         UniformName::new("rubix_depth", UniformType::_1f),
+                        UniformName::new("rubix_dash", UniformType::_2f),
+                        UniformName::new("rubix_sweep", UniformType::_4f),
+                        UniformName::new("rubix_sweep_color", UniformType::_4f),
                     ],
                 ) {
                     Ok(program) => Some(program),
@@ -499,6 +580,7 @@ fn effect_code(effect: BorderEffect) -> f32 {
         BorderEffect::Breathing => 2.0,
         BorderEffect::GradientFlow => 3.0,
         BorderEffect::Comet => 4.0,
+        BorderEffect::Dashes => 5.0,
     }
 }
 
@@ -566,6 +648,29 @@ pub(crate) fn occlusion_map(state: &RubixState, output: &Output) -> HashMap<u32,
     map
 }
 
+/// The style one window would wear in one focus state, before time-dependent
+/// layers (settling, crossfade, sharing, occlusion) are applied.
+///
+/// The wallpaper-derived borders, when enabled, replace both configured
+/// colours -- the contrasting glow on the focused window, the muted border
+/// role on every other. Leaving the unfocused ring on a fixed colour would
+/// strand it as the one thing on screen not following the wallpaper, and it
+/// costs nothing to theme: focus is already marked by the chroma gap between
+/// the two roles and by the glow margin, which unfocused windows do not get.
+///
+/// Fed in as the baseline rather than painted over the result, so a rule
+/// that names a colour (a locked window's marker, say) still shows.
+pub(crate) fn base_style(state: &RubixState, id: u32, focused: bool) -> WindowStyle {
+    let locked = state.effects_locked_windows.contains(&id);
+    let theme_color = state
+        .theme_border_colors
+        .map(|(focused_color, unfocused_color)| if focused { focused_color } else { unfocused_color });
+    let stacked = state.stack_views.iter().any(|v| v.order.contains(&id));
+    state.with_window_identity(id, |app_id, title| {
+        state.config.decoration.style_for_stacked(app_id, title, focused, locked, theme_color, stacked)
+    })
+}
+
 /// The style in force for one window right now.
 ///
 /// Resolved once per window per frame and shared by the window's own surfaces
@@ -580,22 +685,45 @@ pub(crate) fn style_for_window(state: &RubixState, id: u32, covered: f32) -> Win
     let deco = &state.config.decoration;
     let locked = state.effects_locked_windows.contains(&id);
     let focused = state.focused_window_id() == Some(id);
-    // The wallpaper-derived borders, when enabled, replace both configured
-    // colours -- the contrasting glow on the focused window, the muted border
-    // role on every other. Leaving the unfocused ring on a fixed colour would
-    // strand it as the one thing on screen not following the wallpaper, and it
-    // costs nothing to theme: focus is already marked by the chroma gap between
-    // the two roles and by the glow margin, which unfocused windows do not get.
-    //
-    // Fed in as the baseline rather than painted over the result, so a rule
-    // that names a colour (a locked window's marker, say) still shows.
-    let theme_color = state
-        .theme_border_colors
-        .map(|(focused_color, unfocused_color)| if focused { focused_color } else { unfocused_color });
-    let stacked = state.stack_views.iter().any(|v| v.order.contains(&id));
-    let mut style = state.with_window_identity(id, |app_id, title| {
-        deco.style_for_stacked(app_id, title, focused, locked, theme_color, stacked)
-    });
+    let fx = &state.border_fx;
+    let sdr_white = state.sdr_white_nits;
+
+    // One state's style with its effect settled for how long the window has been
+    // in that state, so each side of a crossfade is already what it would be
+    // on its own.
+    let settled = |active: bool| {
+        let mut s = base_style(state, id, active);
+        let amp = crate::border_fx::settle_amp(fx.state_elapsed_ms(id, active), s.effect_settle_ms);
+        crate::border_fx::scale_effect(&mut s, amp, sdr_white);
+        s
+    };
+    let mut active_style = None;
+    let mut style = match fx.fade_level(id) {
+        Some(level) => {
+            let (active, inactive) = (settled(true), settled(false));
+            let blended = crate::border_fx::blend_styles(
+                &active,
+                &inactive,
+                if focused { &active } else { &inactive },
+                level,
+                sdr_white,
+            );
+            active_style = Some(active);
+            blended
+        }
+        None => settled(focused),
+    };
+    if deco.focus_sweep.enabled && fx.is_live(id) {
+        let active = active_style.unwrap_or_else(|| if focused { style.clone() } else { settled(true) });
+        style.sweep = crate::border_fx::sweep_draw(state, id, active.color, &active);
+    }
+    // Screen sharing wins over everything the window would otherwise wear, and is
+    // applied after settling so the indicator never fades itself out.
+    if state.window_is_shared(id)
+        && let Some(sharing) = &deco.sharing
+    {
+        sharing.style.apply(&mut style);
+    }
     // `min`, not assignment: a window a rule already made more transparent
     // stays that way, and being covered can only ever fade it further. That
     // keeps the interaction monotone, so no rule can be surprised into becoming
@@ -614,6 +742,7 @@ pub(crate) fn style_for_window(state: &RubixState, id: u32, covered: f32) -> Win
     // repaint every tick".
     if covered >= deco.obscured_threshold {
         style.effect = BorderEffect::None;
+        style.sweep = None;
     }
     // Applied last so it wins over everything: a translucent window cannot take
     // direct primary-plane scanout, which is the path a fullscreen window
@@ -680,8 +809,9 @@ where
         return None;
     }
     let glow = style.glow_margin as i32;
-    // Nothing to draw: no ring and no glow, or fully transparent.
-    if (width <= 0 && glow <= 0) || style.color.a() <= 0.0 {
+    // Nothing to draw: no ring and no glow, or fully transparent with no sweep
+    // travelling over it.
+    if (width <= 0 && glow <= 0) || (style.color.a() <= 0.0 && style.sweep.is_none()) {
         return None;
     }
     let program = ring_program(renderer.gles_renderer())?;
@@ -705,6 +835,9 @@ where
     // phase rather than drifting apart per-CRTC.
     let (effect_id, tick) = match style.effect {
         BorderEffect::None => (0.0_f32, 0_i64),
+        // A static dash pattern needs no clock, and keeping it at zero keeps the
+        // cached ring from being rebuilt every tick.
+        effect if !style.effect_animates() => (effect_code(effect), 0_i64),
         effect => {
             let fps = style.effect_fps.max(1) as f64;
             let elapsed = state.start_time.elapsed().as_secs_f64();
@@ -718,6 +851,27 @@ where
     // The corner radius the ring follows is the window's own, so the two stay
     // concentric; the shader adds the border width for the outer curve.
     let radius = deco.corner_radius as f32;
+
+    let dash = if style.effect == BorderEffect::Dashes {
+        (style.dash_length, style.dash_gap)
+    } else {
+        (0.0, 0.0)
+    };
+    let (sweep, sweep_color) = match &style.sweep {
+        Some(sw) => {
+            let rgb = if hdr {
+                let nits = sw.nits.unwrap_or(state.sdr_white_nits * 2.0);
+                crate::hdr_shaders::srgb_at_luminance(sw.color, nits)
+            } else {
+                sw.color
+            };
+            (
+                (sw.entry, sw.progress, sw.length, if sw.split { 2.0 } else { 1.0 }),
+                (rgb.r(), rgb.g(), rgb.b(), sw.fade),
+            )
+        }
+        None => ((0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
+    };
 
     let inputs = RingInputs {
         area,
@@ -737,6 +891,9 @@ where
             effect_color.a(),
         ),
         depth: style.effect_depth,
+        dash,
+        sweep,
+        sweep_color,
         tick,
     };
 
@@ -762,6 +919,9 @@ where
                 inputs.tick as f32 / style.effect_fps.max(1) as f32 * style.effect_speed,
             ),
             Uniform::new("rubix_depth", inputs.depth),
+            Uniform::new("rubix_dash", inputs.dash),
+            Uniform::new("rubix_sweep", inputs.sweep),
+            Uniform::new("rubix_sweep_color", inputs.sweep_color),
         ];
         // An animated tick or a colour change keeps the ring's footprint, so the element
         // keeps its `Id` and only reports new damage; a footprint change makes a fresh
@@ -829,6 +989,11 @@ mod tests {
             effect_luminance_nits: None,
             effect_depth: 0.6,
             effect_fps: 24,
+            effect_settle_ms: 0,
+            dash_length: 12.0,
+            dash_gap: 8.0,
+            focus_fade_ms: 0,
+            sweep: None,
         }
     }
 
@@ -850,9 +1015,12 @@ mod tests {
             effect: 1.0,
             effect_color: (0.5, 0.5, 0.5, 1.0),
             depth: 0.6,
+            dash: (12.0, 8.0),
+            sweep: (0.0, 0.5, 0.15, 2.0),
+            sweep_color: (1.0, 1.0, 1.0, 1.0),
             tick: 5,
         };
-        let mutations: [(&str, fn(&mut RingInputs)); 11] = [
+        let mutations: [(&str, fn(&mut RingInputs)); 14] = [
             ("area", |i| i.area = rect(1, 0, 100, 100)),
             ("color", |i| i.color = (0.9, 0.2, 0.3, 1.0)),
             ("radius", |i| i.radius = 9.0),
@@ -863,6 +1031,9 @@ mod tests {
             ("effect", |i| i.effect = 2.0),
             ("effect_color", |i| i.effect_color = (0.1, 0.1, 0.1, 1.0)),
             ("depth", |i| i.depth = 0.1),
+            ("dash", |i| i.dash = (13.0, 8.0)),
+            ("sweep", |i| i.sweep = (0.0, 0.6, 0.15, 2.0)),
+            ("sweep_color", |i| i.sweep_color = (1.0, 1.0, 1.0, 0.5)),
             ("tick", |i| i.tick = 6),
         ];
         for (name, mutate) in mutations {
@@ -1003,6 +1174,9 @@ mod tests {
             ("rubix_effect", "uniform float rubix_effect;"),
             ("rubix_time", "uniform float rubix_time;"),
             ("rubix_depth", "uniform float rubix_depth;"),
+            ("rubix_dash", "uniform vec2 rubix_dash;"),
+            ("rubix_sweep", "uniform vec4 rubix_sweep;"),
+            ("rubix_sweep_color", "uniform vec4 rubix_sweep_color;"),
         ] {
             assert!(
                 BORDER_RING.contains(decl),
@@ -1145,12 +1319,13 @@ mod tests {
     // the Rust side and the GLSL silently disagree about which effect plays.
     #[test]
     fn effect_codes_match_the_shader_bands() {
-        let bands: [(BorderEffect, f32); 5] = [
+        let bands: [(BorderEffect, f32); 6] = [
             (BorderEffect::None, 0.5),
             (BorderEffect::Pulse, 1.5),
             (BorderEffect::Breathing, 2.5),
             (BorderEffect::GradientFlow, 3.5),
-            (BorderEffect::Comet, f32::INFINITY),
+            (BorderEffect::Comet, 4.5),
+            (BorderEffect::Dashes, f32::INFINITY),
         ];
         for (effect, upper_bound) in bands {
             let code = effect_code(effect);
@@ -1190,6 +1365,9 @@ mod tests {
             effect: id_a,
             effect_color: (0.0, 0.0, 0.0, 1.0),
             depth: 0.0,
+            dash: (0.0, 0.0),
+            sweep: (0.0, 0.0, 0.0, 0.0),
+            sweep_color: (0.0, 0.0, 0.0, 0.0),
             tick: tick_a,
         };
         let b = RingInputs { effect: id_b, tick: tick_b, ..a };

@@ -560,6 +560,9 @@ pub enum BorderEffect {
     GradientFlow,
     /// A bright head chasing a decaying tail around the perimeter.
     Comet,
+    /// Marching ants: dashes of `dash_length` separated by `dash_gap`, drifting
+    /// clockwise along the border path. Gaps are transparent.
+    Dashes,
 }
 
 /// How one screen edge takes part in the cap.
@@ -3174,6 +3177,30 @@ pub struct WindowStyle {
     /// to this, so a 24 fps effect rebuilds (and damages) 24 times a second
     /// on a 165 Hz panel instead of 165. Clamped to [1, 240].
     pub effect_fps: u32,
+    /// How long the effect runs after the window enters this state before it
+    /// eases out to the steady border, in milliseconds. `0` loops forever.
+    pub effect_settle_ms: u32,
+    /// Dash length in logical pixels (`BorderEffect::Dashes`).
+    pub dash_length: f32,
+    /// Gap between dashes in logical pixels (`BorderEffect::Dashes`).
+    pub dash_gap: f32,
+    /// Crossfade time between the active and inactive look on a focus change,
+    /// in milliseconds. `0` switches instantly.
+    pub focus_fade_ms: u32,
+    /// A focus sweep in flight over this window, filled in per frame.
+    pub sweep: Option<crate::border_fx::SweepDraw>,
+}
+
+impl WindowStyle {
+    /// Whether the effect changes over time. A `Dashes` ring at the minimum speed
+    /// (what `effect_speed = 0` clamps to) is static, so it asks for no ticks.
+    pub fn effect_animates(&self) -> bool {
+        match self.effect {
+            BorderEffect::None => false,
+            BorderEffect::Dashes => self.effect_speed > crate::border_fx::STATIC_SPEED,
+            _ => true,
+        }
+    }
 }
 
 impl Default for DecorationConfig {
@@ -3241,6 +3268,49 @@ pub struct DecorationConfig {
     /// config that never asked for an effect pays a single bool test rather
     /// than a walk over every window resolving styles.
     pub any_effect: bool,
+    /// `[decoration.sharing]`: the look of a window being screen-shared.
+    /// `None` (table absent) is off.
+    pub sharing: Option<SharingConfig>,
+    pub focus_sweep: FocusSweepConfig,
+}
+
+/// Resolved `[decoration.sharing]`.
+pub struct SharingConfig {
+    pub style: StyleOverride,
+    /// Also dress every window on an output that is being captured whole.
+    pub include_monitor_shares: bool,
+}
+
+/// How the focus sweep travels.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SweepStyle {
+    /// Two heads leave the entry point in opposite directions and meet on the far side.
+    #[default]
+    Split,
+    /// One head goes clockwise all the way round.
+    Single,
+}
+
+/// Resolved `[decoration.focus_sweep]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FocusSweepConfig {
+    pub enabled: bool,
+    pub style: SweepStyle,
+    pub duration_ms: u32,
+    /// Tail length as a fraction of the perimeter.
+    pub length: f32,
+    /// `None` follows the window's active colour.
+    pub color: Option<Color32F>,
+    /// `None` picks a level above the border's own.
+    pub nits: Option<f32>,
+    pub easing: Easing,
+    pub min_interval_ms: u32,
+}
+
+impl Default for FocusSweepConfig {
+    fn default() -> Self {
+        resolve_focus_sweep(RawFocusSweep::default())
+    }
 }
 
 /// A conditional override. `app_id`/`title` are case-insensitive substring
@@ -3287,10 +3357,14 @@ pub struct StyleOverride {
     pub effect_luminance_nits: Option<Option<f32>>,
     pub effect_depth: Option<f32>,
     pub effect_fps: Option<u32>,
+    pub effect_settle_ms: Option<u32>,
+    pub dash_length: Option<f32>,
+    pub dash_gap: Option<f32>,
+    pub focus_fade_ms: Option<u32>,
 }
 
 impl StyleOverride {
-    fn apply(&self, style: &mut WindowStyle) {
+    pub(crate) fn apply(&self, style: &mut WindowStyle) {
         if let Some(color) = self.color {
             style.color = color;
         }
@@ -3329,6 +3403,18 @@ impl StyleOverride {
         }
         if let Some(fps) = self.effect_fps {
             style.effect_fps = fps;
+        }
+        if let Some(ms) = self.effect_settle_ms {
+            style.effect_settle_ms = ms;
+        }
+        if let Some(length) = self.dash_length {
+            style.dash_length = length;
+        }
+        if let Some(gap) = self.dash_gap {
+            style.dash_gap = gap;
+        }
+        if let Some(ms) = self.focus_fade_ms {
+            style.focus_fade_ms = ms;
         }
     }
 }
@@ -3669,6 +3755,18 @@ struct RawDecoration {
     effect_depth: f32,
     #[serde(default = "default_effect_fps")]
     effect_fps: u32,
+    #[serde(default)]
+    effect_settle_ms: u32,
+    #[serde(default = "default_dash_length")]
+    dash_length: f32,
+    #[serde(default = "default_dash_gap")]
+    dash_gap: f32,
+    #[serde(default)]
+    focus_fade_ms: u32,
+    #[serde(default)]
+    sharing: Option<RawSharing>,
+    #[serde(default)]
+    focus_sweep: RawFocusSweep,
     // Stacked-group overrides, layered over the resolved active/inactive style
     // for windows in a stacked group. All optional: unset falls back to the
     // non-stacked value, so an untouched config looks the same.
@@ -3716,6 +3814,14 @@ struct RawDecoration {
     stacked_effect_depth: Option<f32>,
     #[serde(default)]
     stacked_effect_fps: Option<u32>,
+    #[serde(default)]
+    stacked_effect_settle_ms: Option<u32>,
+    #[serde(default)]
+    stacked_dash_length: Option<f32>,
+    #[serde(default)]
+    stacked_dash_gap: Option<f32>,
+    #[serde(default)]
+    stacked_focus_fade_ms: Option<u32>,
     // Singular to match the `[[decoration.rule]]` array-of-tables header
     // exactly, same convention as `[[output]]`.
     #[serde(default)]
@@ -3756,6 +3862,12 @@ impl Default for RawDecoration {
             inactive_effect_luminance_nits: None,
             effect_depth: default_effect_depth(),
             effect_fps: default_effect_fps(),
+            effect_settle_ms: 0,
+            dash_length: default_dash_length(),
+            dash_gap: default_dash_gap(),
+            focus_fade_ms: 0,
+            sharing: None,
+            focus_sweep: RawFocusSweep::default(),
             stacked_active_color: None,
             stacked_active_luminance_nits: None,
             stacked_active_glow_margin: None,
@@ -3778,6 +3890,10 @@ impl Default for RawDecoration {
             stacked_effect_speed: None,
             stacked_effect_depth: None,
             stacked_effect_fps: None,
+            stacked_effect_settle_ms: None,
+            stacked_dash_length: None,
+            stacked_dash_gap: None,
+            stacked_focus_fade_ms: None,
             rule: Vec::new(),
         }
     }
@@ -3835,6 +3951,99 @@ struct RawBorderRule {
     effect_depth: Option<f32>,
     #[serde(default)]
     effect_fps: Option<u32>,
+    #[serde(default)]
+    effect_settle_ms: Option<u32>,
+    #[serde(default)]
+    dash_length: Option<f32>,
+    #[serde(default)]
+    dash_gap: Option<f32>,
+    #[serde(default)]
+    focus_fade_ms: Option<u32>,
+}
+
+/// `[decoration.sharing]`: one stateless set of keys, applied over whatever the
+/// window would otherwise wear.
+#[derive(Deserialize, Default)]
+struct RawSharing {
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    luminance_nits: Option<f32>,
+    #[serde(default)]
+    glow_margin: Option<u32>,
+    #[serde(default)]
+    glow_falloff: Option<f32>,
+    #[serde(default)]
+    effect: Option<BorderEffect>,
+    #[serde(default)]
+    effect_speed: Option<f32>,
+    #[serde(default)]
+    effect_luminance_nits: Option<f32>,
+    #[serde(default)]
+    effect_depth: Option<f32>,
+    #[serde(default)]
+    effect_fps: Option<u32>,
+    #[serde(default)]
+    dash_length: Option<f32>,
+    #[serde(default)]
+    dash_gap: Option<f32>,
+    #[serde(default)]
+    include_monitor_shares: bool,
+}
+
+#[derive(Deserialize)]
+struct RawFocusSweep {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    style: SweepStyle,
+    #[serde(default = "default_sweep_duration_ms")]
+    duration_ms: u32,
+    #[serde(default = "default_sweep_length")]
+    length: f32,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    nits: Option<f32>,
+    #[serde(default = "default_sweep_easing")]
+    easing: Easing,
+    #[serde(default)]
+    min_interval_ms: u32,
+}
+
+impl Default for RawFocusSweep {
+    fn default() -> Self {
+        RawFocusSweep {
+            enabled: false,
+            style: SweepStyle::default(),
+            duration_ms: default_sweep_duration_ms(),
+            length: default_sweep_length(),
+            color: None,
+            nits: None,
+            easing: default_sweep_easing(),
+            min_interval_ms: 0,
+        }
+    }
+}
+
+fn default_sweep_duration_ms() -> u32 {
+    450
+}
+
+fn default_sweep_length() -> f32 {
+    0.15
+}
+
+fn default_sweep_easing() -> Easing {
+    Easing::EaseOut
+}
+
+fn default_dash_length() -> f32 {
+    12.0
+}
+
+fn default_dash_gap() -> f32 {
+    8.0
 }
 
 fn default_border_width() -> u32 {
@@ -3982,6 +4191,34 @@ fn resolve_effect_depth(v: f32) -> f32 {
 
 fn resolve_effect_fps(v: u32) -> u32 {
     v.clamp(1, 240)
+}
+
+/// Dashes shorter than a pixel alias into noise; a zero gap is a solid ring.
+fn resolve_dash_length(v: f32) -> f32 {
+    if v.is_nan() { default_dash_length() } else { v.clamp(1.0, 1000.0) }
+}
+
+fn resolve_dash_gap(v: f32) -> f32 {
+    if v.is_nan() { default_dash_gap() } else { v.clamp(0.0, 1000.0) }
+}
+
+fn resolve_focus_sweep(raw: RawFocusSweep) -> FocusSweepConfig {
+    FocusSweepConfig {
+        enabled: raw.enabled,
+        style: raw.style,
+        duration_ms: raw.duration_ms.clamp(1, 10_000),
+        length: if raw.length.is_nan() { default_sweep_length() } else { raw.length.clamp(0.02, 0.5) },
+        color: raw.color.as_deref().and_then(|c| {
+            let parsed = parse_color(c);
+            if parsed.is_none() {
+                note_config_problem(format!("unparseable focus_sweep color {c:?}; following the active color"));
+            }
+            parsed
+        }),
+        nits: resolve_luminance(raw.nits),
+        easing: raw.easing,
+        min_interval_ms: raw.min_interval_ms,
+    }
 }
 
 /// A resolved `[bar]` from the table's body (no `[bar]` header), for tests in
@@ -4513,7 +4750,8 @@ fn resolve_color(text: &str, fallback: Color32F) -> Color32F {
 }
 
 /// A `StyleOverride` from raw values: `nits` is [border, effect] luminance, `flags` is
-/// [backdrop_tonemap, backdrop_blur, refract], `effect_knobs` is (speed, depth, fps).
+/// [backdrop_tonemap, backdrop_blur, refract], `effect_knobs` is (speed, depth, fps) and
+/// `timing` is (settle_ms, dash_length, dash_gap, focus_fade_ms).
 fn resolved_style(
     color: Option<Color32F>,
     nits: [Option<f32>; 2],
@@ -4523,6 +4761,7 @@ fn resolved_style(
     flags: [Option<bool>; 3],
     effect: Option<BorderEffect>,
     effect_knobs: (Option<f32>, Option<f32>, Option<u32>),
+    timing: (Option<u32>, Option<f32>, Option<f32>, Option<u32>),
 ) -> StyleOverride {
     StyleOverride {
         color,
@@ -4538,6 +4777,10 @@ fn resolved_style(
         effect_luminance_nits: nits[1].map(|n| resolve_luminance(Some(n))),
         effect_depth: effect_knobs.1.map(resolve_effect_depth),
         effect_fps: effect_knobs.2.map(resolve_effect_fps),
+        effect_settle_ms: timing.0,
+        dash_length: timing.1.map(resolve_dash_length),
+        dash_gap: timing.2.map(resolve_dash_gap),
+        focus_fade_ms: timing.3,
     }
 }
 
@@ -4562,6 +4805,7 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
                     [r.active_backdrop_tonemap, r.active_backdrop_blur, r.active_refract],
                     r.active_effect,
                     (r.effect_speed, r.effect_depth, r.effect_fps),
+                    (r.effect_settle_ms, r.dash_length, r.dash_gap, r.focus_fade_ms),
                 ),
                 inactive: resolved_style(
                     color(r.inactive_color, inactive_fallback),
@@ -4572,6 +4816,7 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
                     [r.inactive_backdrop_tonemap, r.inactive_backdrop_blur, r.inactive_refract],
                     r.inactive_effect,
                     (r.effect_speed, r.effect_depth, r.effect_fps),
+                    (r.effect_settle_ms, r.dash_length, r.dash_gap, r.focus_fade_ms),
                 ),
                 app_id: r.app_id,
                 title: r.title,
@@ -4589,6 +4834,7 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
         [raw.stacked_active_backdrop_tonemap, raw.stacked_active_backdrop_blur, raw.stacked_active_refract],
         raw.stacked_active_effect,
         (raw.stacked_effect_speed, raw.stacked_effect_depth, raw.stacked_effect_fps),
+        (raw.stacked_effect_settle_ms, raw.stacked_dash_length, raw.stacked_dash_gap, raw.stacked_focus_fade_ms),
     );
     let stacked_inactive = resolved_style(
         raw.stacked_inactive_color.as_deref().map(|c| resolve_color(c, inactive_fallback)),
@@ -4599,9 +4845,26 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
         [raw.stacked_inactive_backdrop_tonemap, raw.stacked_inactive_backdrop_blur, raw.stacked_inactive_refract],
         raw.stacked_inactive_effect,
         (raw.stacked_effect_speed, raw.stacked_effect_depth, raw.stacked_effect_fps),
+        (raw.stacked_effect_settle_ms, raw.stacked_dash_length, raw.stacked_dash_gap, raw.stacked_focus_fade_ms),
     );
 
+    let sharing = raw.sharing.map(|s| SharingConfig {
+        style: resolved_style(
+            s.color.as_deref().map(|c| resolve_color(c, active_fallback)),
+            [s.luminance_nits, s.effect_luminance_nits],
+            s.glow_margin,
+            s.glow_falloff,
+            None,
+            [None, None, None],
+            s.effect,
+            (s.effect_speed, s.effect_depth, s.effect_fps),
+            (None, s.dash_length, s.dash_gap, None),
+        ),
+        include_monitor_shares: s.include_monitor_shares,
+    });
+
     let any_effect = raw.active_effect != BorderEffect::None
+        || sharing.as_ref().is_some_and(|s| s.style.effect.is_some_and(|e| e != BorderEffect::None))
         || stacked_active.effect.is_some_and(|e| e != BorderEffect::None)
         || stacked_inactive.effect.is_some_and(|e| e != BorderEffect::None)
         || raw.inactive_effect != BorderEffect::None
@@ -4627,6 +4890,11 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
             effect_luminance_nits: resolve_luminance(raw.active_effect_luminance_nits),
             effect_depth: resolve_effect_depth(raw.effect_depth),
             effect_fps: resolve_effect_fps(raw.effect_fps),
+            effect_settle_ms: raw.effect_settle_ms,
+            dash_length: resolve_dash_length(raw.dash_length),
+            dash_gap: resolve_dash_gap(raw.dash_gap),
+            focus_fade_ms: raw.focus_fade_ms,
+            sweep: None,
         },
         inactive: WindowStyle {
             color: resolve_color(&raw.inactive_color, inactive_fallback),
@@ -4642,6 +4910,11 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
             effect_luminance_nits: resolve_luminance(raw.inactive_effect_luminance_nits),
             effect_depth: resolve_effect_depth(raw.effect_depth),
             effect_fps: resolve_effect_fps(raw.effect_fps),
+            effect_settle_ms: raw.effect_settle_ms,
+            dash_length: resolve_dash_length(raw.dash_length),
+            dash_gap: resolve_dash_gap(raw.dash_gap),
+            focus_fade_ms: raw.focus_fade_ms,
+            sweep: None,
         },
         rules,
         stacked_active,
@@ -4659,6 +4932,8 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
         refract_facet_size: raw.refract_facet_size.clamp(4.0, 2000.0),
         refract_dispersion: raw.refract_dispersion.clamp(0.0, 1.0),
         any_effect,
+        sharing,
+        focus_sweep: resolve_focus_sweep(raw.focus_sweep),
     }
 }
 

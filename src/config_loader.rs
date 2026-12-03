@@ -307,6 +307,10 @@ const RULE_SCHEMA: &[(&str, Schema)] = &[
     ("inactive_effect_luminance_nits", Schema::Leaf),
     ("effect_depth", Schema::Leaf),
     ("effect_fps", Schema::Leaf),
+    ("effect_settle_ms", Schema::Leaf),
+    ("dash_length", Schema::Leaf),
+    ("dash_gap", Schema::Leaf),
+    ("focus_fade_ms", Schema::Leaf),
 ];
 
 const WINDOW_RULE_SCHEMA: &[(&str, Schema)] = &[
@@ -382,7 +386,43 @@ const DECORATION_SCHEMA: &[(&str, Schema)] = &[
     ("stacked_effect_speed", Schema::Leaf),
     ("stacked_effect_depth", Schema::Leaf),
     ("stacked_effect_fps", Schema::Leaf),
+    ("effect_settle_ms", Schema::Leaf),
+    ("dash_length", Schema::Leaf),
+    ("dash_gap", Schema::Leaf),
+    ("focus_fade_ms", Schema::Leaf),
+    ("stacked_effect_settle_ms", Schema::Leaf),
+    ("stacked_dash_length", Schema::Leaf),
+    ("stacked_dash_gap", Schema::Leaf),
+    ("stacked_focus_fade_ms", Schema::Leaf),
+    ("sharing", Schema::Table(SHARING_SCHEMA)),
+    ("focus_sweep", Schema::Table(FOCUS_SWEEP_SCHEMA)),
     ("rule", Schema::ArrayOfTables(RULE_SCHEMA)),
+];
+
+const SHARING_SCHEMA: &[(&str, Schema)] = &[
+    ("color", Schema::Leaf),
+    ("luminance_nits", Schema::Leaf),
+    ("glow_margin", Schema::Leaf),
+    ("glow_falloff", Schema::Leaf),
+    ("effect", Schema::Leaf),
+    ("effect_speed", Schema::Leaf),
+    ("effect_luminance_nits", Schema::Leaf),
+    ("effect_depth", Schema::Leaf),
+    ("effect_fps", Schema::Leaf),
+    ("dash_length", Schema::Leaf),
+    ("dash_gap", Schema::Leaf),
+    ("include_monitor_shares", Schema::Leaf),
+];
+
+const FOCUS_SWEEP_SCHEMA: &[(&str, Schema)] = &[
+    ("enabled", Schema::Leaf),
+    ("style", Schema::Leaf),
+    ("duration_ms", Schema::Leaf),
+    ("length", Schema::Leaf),
+    ("color", Schema::Leaf),
+    ("nits", Schema::Leaf),
+    ("easing", Schema::Leaf),
+    ("min_interval_ms", Schema::Leaf),
 ];
 
 const WALLPAPER_SCHEMA: &[(&str, Schema)] = &[
