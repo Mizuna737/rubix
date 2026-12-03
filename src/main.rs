@@ -5,6 +5,7 @@ mod watchdog;
 mod bar;
 mod bar_audio;
 mod bar_custom;
+mod bar_rings;
 mod bar_geometry;
 mod bar_icons;
 mod bar_layers;

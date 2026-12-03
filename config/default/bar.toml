@@ -415,3 +415,41 @@ status_interval_s = 30
 # takes precedence over emphasis; when several classes are reported, "stale"
 # wins over the others.
 # classes = { warning = "#f9e2af", critical = "#f38ba8", stale = "#6c7086" }
+# An image drawn left of the text (above it on a vertical edge), as tall as a
+# line of text. SVG, PNG or JPEG; a leading ~ expands. By default it is
+# recolored to the module's text color (its shape is kept, its own colors are
+# not), so it follows the theme, emphasis and class colors. icon_color picks a
+# fixed color instead ("#cba6f7"), or "original" to keep the file's colors. A
+# missing or unreadable file logs one warning and draws nothing.
+# icon = "~/.config/rubix/mark.svg"
+# icon_color = "original"
+
+# ---- Rings modules ----
+# Each [bar.rings.<name>] draws concentric progress rings, Activity-rings
+# style, in one square widget as tall as the bar. List it as "rings.<name>".
+# Each [[bar.rings.<name>.ring]] is one ring, outermost first, fed by its own
+# command exactly like a custom module (same JSON lines; the ring fills
+# clockwise from 12 o'clock to "percentage", and stays full above 100). Behind
+# it sits a dim full-circle track in the same color. The tooltip is the
+# commands' tooltips, one per line.
+# Module-level keys: size/min_size/max_size (as for any module), icon and
+# icon_color (drawn in the middle, as under custom modules; the module's text
+# color unless set), ring_width (default 2.5 px), ring_gap (default 1 px), and
+# on_click, on_click_right, on_click_middle, on_scroll_up, on_scroll_down.
+# Per-ring keys: exec (required), color (default: the bar's accent), nits and
+# nits_track (HDR peak luminance of the arc, as level_bar_nits), emphasis_above
+# and emphasis_color (as under [bar.cpu]), and classes (a class color replaces
+# the ring's color; "stale" wins).
+# [bar.rings.claude]
+# icon = "~/.config/rubix/claudeMark.svg"
+# on_click_right = "xdg-open https://claude.ai/settings/usage"
+# [[bar.rings.claude.ring]]
+# exec = "~/Scripts/claudeUsageBar.py --window five_hour"
+# color = "#cba6f7"
+# emphasis_above = 80
+# classes = { stale = "#6c7086" }
+# [[bar.rings.claude.ring]]
+# exec = "~/Scripts/claudeUsageBar.py --window seven_day"
+# color = "#89b4fa"
+# emphasis_above = 80
+# classes = { stale = "#6c7086" }

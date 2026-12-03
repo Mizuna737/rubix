@@ -22,6 +22,13 @@ use crate::state::RubixState;
 /// Module lists name an instance as `custom.<name>`, matching its
 /// `[bar.custom.<name>]` table.
 pub(crate) const CUSTOM_PREFIX: &str = "custom.";
+/// Module lists name a rings module as `rings.<name>`, matching `[bar.rings.<name>]`.
+pub(crate) const RINGS_PREFIX: &str = "rings.";
+
+/// The feed instance behind ring `index` of rings module `name`.
+pub(crate) fn ring_instance(name: &str, index: usize) -> String {
+    format!("{RINGS_PREFIX}{name}.{index}")
+}
 
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -256,6 +263,14 @@ pub(crate) fn wanted_instances(state: &RubixState) -> BTreeMap<String, String> {
             }
             let slots = cfg.modules.for_edge(side);
             for name in slots.start.iter().chain(&slots.center).chain(&slots.end) {
+                if let Some(rings_name) = name.strip_prefix(RINGS_PREFIX) {
+                    if let Some(rings) = state.config.bar.module_configs.rings.get(rings_name) {
+                        for (i, ring) in rings.rings.iter().enumerate() {
+                            wanted.insert(ring_instance(rings_name, i), ring.exec.clone());
+                        }
+                    }
+                    continue;
+                }
                 let Some(instance) = name.strip_prefix(CUSTOM_PREFIX) else { continue };
                 if let Some(custom) = state.config.bar.module_configs.custom.get(instance) {
                     wanted.insert(instance.to_owned(), custom.exec.clone());

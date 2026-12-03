@@ -21,3 +21,9 @@ fn best_pixmap_falls_back_to_the_largest_and_skips_bad_sizes() {
     assert_eq!(best_pixmap(&[(0, 0)], 16), None);
     assert_eq!(best_pixmap(&[], 16), None);
 }
+
+#[test]
+fn tint_keeps_coverage_and_swaps_color() {
+    // One half-covered premultiplied black pixel becomes half-covered premultiplied red.
+    assert_eq!(tint(vec![0, 0, 0, 128], [255, 0, 0, 255]), vec![128, 0, 0, 128]);
+}

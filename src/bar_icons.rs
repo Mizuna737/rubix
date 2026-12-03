@@ -23,6 +23,9 @@ use smithay::utils::Transform;
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum IconSource {
     File(PathBuf),
+    /// A file whose coverage is kept and whose color is replaced by `rgba` (straight alpha), so a
+    /// monochrome icon follows the theme.
+    Tinted { path: PathBuf, rgba: [u8; 4] },
     /// Straight (non-premultiplied) RGBA.
     Raw { width: u32, height: u32, rgba: Vec<u8> },
 }
@@ -64,6 +67,15 @@ impl Textures {
 
 thread_local! {
     static TEXTURES: RefCell<Textures> = RefCell::new(Textures::default());
+    /// Keys whose file already failed to load, so each is reported once.
+    static WARNED: RefCell<std::collections::HashSet<u64>> = RefCell::new(Default::default());
+}
+
+fn warn_once(key: u64, source: Option<&IconSource>) {
+    let Some(IconSource::File(path) | IconSource::Tinted { path, .. }) = source else { return };
+    if WARNED.with_borrow_mut(|w| w.insert(key)) {
+        tracing::warn!("bar icon {} could not be loaded; drawing nothing", path.display());
+    }
 }
 
 /// Stores `source` and returns the key an `ItemKind::Icon` names it by. The
@@ -96,7 +108,12 @@ pub(crate) fn texture(key: u64, px: u32) -> Option<MemoryRenderBuffer> {
         if let Some(hit) = cache.get((key, px)) {
             return hit;
         }
-        let buffer = source(key).and_then(|s| rasterize(&s, px)).map(|bgra| {
+        let src = source(key);
+        let bgra = src.as_deref().and_then(|s| rasterize(s, px));
+        if bgra.is_none() {
+            warn_once(key, src.as_deref());
+        }
+        let buffer = bgra.map(|bgra| {
             MemoryRenderBuffer::from_memory(
                 MemoryBuffer::from_slice(&bgra, Fourcc::Argb8888, (px as i32, px as i32)),
                 1,
@@ -112,7 +129,7 @@ pub(crate) fn texture(key: u64, px: u32) -> Option<MemoryRenderBuffer> {
 /// Premultiplied Argb8888 (little-endian B, G, R, A) pixels, `px` square.
 fn rasterize(source: &IconSource, px: u32) -> Option<Vec<u8>> {
     let premultiplied_rgba = match source {
-        IconSource::File(path) => {
+        IconSource::File(path) | IconSource::Tinted { path, .. } => {
             let data = std::fs::read(path).ok()?;
             let svg = path
                 .extension()
@@ -130,7 +147,23 @@ fn rasterize(source: &IconSource, px: u32) -> Option<Vec<u8>> {
             fit(premultiply(img), px)
         }
     };
+    let premultiplied_rgba = match source {
+        IconSource::Tinted { rgba, .. } => tint(premultiplied_rgba, *rgba),
+        _ => premultiplied_rgba,
+    };
     Some(rgba_to_argb8888(&premultiplied_rgba))
+}
+
+/// Replaces the color of premultiplied pixels with `color`, keeping their coverage.
+pub(crate) fn tint(mut premultiplied: Vec<u8>, color: [u8; 4]) -> Vec<u8> {
+    for p in premultiplied.chunks_exact_mut(4) {
+        let a = p[3] as u32 * color[3] as u32 / 255;
+        for i in 0..3 {
+            p[i] = (color[i] as u32 * a / 255) as u8;
+        }
+        p[3] = a as u8;
+    }
+    premultiplied
 }
 
 fn rasterize_svg(data: &[u8], px: u32) -> Option<Vec<u8>> {

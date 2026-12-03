@@ -806,12 +806,54 @@ pub struct BarCustomConfig {
     pub on_click_middle: Option<String>,
     pub on_scroll_up: Option<String>,
     pub on_scroll_down: Option<String>,
+    /// Image drawn left of the text (SVG, PNG or JPEG); `~` expands.
+    pub icon: Option<String>,
+    pub icon_color: BarIconColor,
     pub level_bar: bool,
     pub level_bar_nits: Option<f32>,
     pub level_bar_nits_track: bool,
     pub emphasis_above: Option<f32>,
     pub emphasis_color: Option<Color32F>,
     /// Text and level-bar color per `class` the command reports.
+    pub classes: std::collections::BTreeMap<String, Color32F>,
+}
+
+/// How a bar icon is colored: `Text` follows the module's text color (so theme and emphasis
+/// apply), `Fixed` is one color, `Original` keeps the file's own colors.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BarIconColor {
+    #[default]
+    Text,
+    Fixed(Color32F),
+    Original,
+}
+
+/// One `[bar.rings.<name>]` module: concentric progress rings, outermost first,
+/// each fed by its own custom-style command. Listed in module lists as `rings.<name>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarRingsConfig {
+    pub rings: Vec<BarRingConfig>,
+    /// Image drawn in the middle (SVG, PNG or JPEG); `~` expands.
+    pub icon: Option<String>,
+    pub icon_color: BarIconColor,
+    pub ring_width: f32,
+    pub ring_gap: f32,
+    pub on_click: Option<String>,
+    pub on_click_right: Option<String>,
+    pub on_click_middle: Option<String>,
+    pub on_scroll_up: Option<String>,
+    pub on_scroll_down: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarRingConfig {
+    pub exec: String,
+    /// `None` uses the bar's accent.
+    pub color: Option<Color32F>,
+    pub nits: Option<f32>,
+    pub nits_track: bool,
+    pub emphasis_above: Option<f32>,
+    pub emphasis_color: Option<Color32F>,
     pub classes: std::collections::BTreeMap<String, Color32F>,
 }
 
@@ -874,6 +916,7 @@ pub struct BarModuleConfigs {
     pub lengths: std::collections::BTreeMap<String, ModuleLength>,
     pub menus: BarModuleMenus,
     pub custom: std::collections::BTreeMap<String, BarCustomConfig>,
+    pub rings: std::collections::BTreeMap<String, BarRingsConfig>,
 }
 
 /// Everything about the cap on one output.
@@ -2044,6 +2087,8 @@ struct RawBarCustom {
     min_size: Option<f32>,
     max_size: Option<f32>,
     exec: Option<String>,
+    icon: Option<String>,
+    icon_color: Option<String>,
     on_click: Option<String>,
     on_click_right: Option<String>,
     on_click_middle: Option<String>,
@@ -2052,6 +2097,34 @@ struct RawBarCustom {
     level_bar: Option<bool>,
     level_bar_nits: Option<f32>,
     level_bar_nits_track: Option<bool>,
+    emphasis_above: Option<f32>,
+    emphasis_color: Option<String>,
+    classes: Option<HashMap<String, String>>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarRings {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
+    icon: Option<String>,
+    icon_color: Option<String>,
+    ring_width: Option<f32>,
+    ring_gap: Option<f32>,
+    on_click: Option<String>,
+    on_click_right: Option<String>,
+    on_click_middle: Option<String>,
+    on_scroll_up: Option<String>,
+    on_scroll_down: Option<String>,
+    ring: Option<Vec<RawBarRing>>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarRing {
+    exec: Option<String>,
+    color: Option<String>,
+    nits: Option<f32>,
+    nits_track: Option<bool>,
     emphasis_above: Option<f32>,
     emphasis_color: Option<String>,
     classes: Option<HashMap<String, String>>,
@@ -2247,6 +2320,8 @@ struct RawBar {
     layers: Option<RawBarLayers>,
     #[serde(default)]
     custom: HashMap<String, RawBarCustom>,
+    #[serde(default)]
+    rings: HashMap<String, RawBarRings>,
     // Singular to match the `[bar.output."<name>"]` header, same convention as
     // `[[output]]`.
     #[serde(default)]
@@ -3927,12 +4002,12 @@ fn resolve_bar(raw: RawBar) -> BarConfig {
             (name, resolved)
         })
         .collect();
-    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.volume, &raw.network, &raw.tray, &raw.layers, &raw.custom);
+    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.volume, &raw.network, &raw.tray, &raw.layers, &raw.custom, &raw.rings);
     let mut defaults = defaults;
     let mut outputs: HashMap<String, BarOutputConfig> = outputs;
-    prune_undefined_custom(&mut defaults.modules, &module_configs.custom, "");
+    prune_undefined_custom(&mut defaults.modules, &module_configs, "");
     for (name, cfg) in outputs.iter_mut() {
-        prune_undefined_custom(&mut cfg.modules, &module_configs.custom, &format!(" for output {name}"));
+        prune_undefined_custom(&mut cfg.modules, &module_configs, &format!(" for output {name}"));
     }
     BarConfig { enabled: raw.enabled, defaults, outputs, module_configs }
 }
@@ -3950,6 +4025,7 @@ fn resolve_bar_module_configs(
     tray: &Option<RawBarTray>,
     layers: &Option<RawBarLayers>,
     custom: &HashMap<String, RawBarCustom>,
+    rings: &HashMap<String, RawBarRings>,
 ) -> BarModuleConfigs {
     let (network_cfg, network_menu) = resolve_bar_network(network);
     let interval = |ms: Option<u64>| ms.unwrap_or(DEFAULT_MODULE_INTERVAL_MS).max(100);
@@ -3964,6 +4040,14 @@ fn resolve_bar_module_configs(
     let emphasis_above = |v: Option<f32>| v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
     let emphasis_color = |name: &str, text: &Option<String>| {
         parse_color_or_note(text.as_deref(), |t| format!("unparseable bar {name} emphasis_color {t:?}; using the accent"))
+    };
+    let icon_color = |name: &str, text: &Option<String>| match text.as_deref() {
+        None => BarIconColor::Text,
+        Some("original") => BarIconColor::Original,
+        Some(t) => parse_color(t).map(BarIconColor::Fixed).unwrap_or_else(|| {
+            note_config_problem(format!("unparseable bar {name} icon_color {t:?}; using the text color"));
+            BarIconColor::Text
+        }),
     };
     let mut custom_out = std::collections::BTreeMap::new();
     for (name, raw) in custom {
@@ -3990,12 +4074,63 @@ fn resolve_bar_module_configs(
                 on_click_middle: raw.on_click_middle.clone().filter(|c| !c.trim().is_empty()),
                 on_scroll_up: raw.on_scroll_up.clone().filter(|c| !c.trim().is_empty()),
                 on_scroll_down: raw.on_scroll_down.clone().filter(|c| !c.trim().is_empty()),
+                icon: raw.icon.clone().filter(|c| !c.trim().is_empty()),
+                icon_color: icon_color(&format!("custom.{name}"), &raw.icon_color),
                 level_bar: raw.level_bar.unwrap_or(false),
                 level_bar_nits: resolve_luminance(raw.level_bar_nits),
                 level_bar_nits_track: raw.level_bar_nits_track.unwrap_or(true),
                 emphasis_above: emphasis_above(raw.emphasis_above),
                 emphasis_color: emphasis_color(&format!("custom.{name}"), &raw.emphasis_color),
                 classes,
+            },
+        );
+    }
+    let clean = |v: &Option<String>| v.clone().filter(|c| !c.trim().is_empty());
+    let mut rings_out = std::collections::BTreeMap::new();
+    for (name, raw) in rings {
+        let mut ring_cfgs = Vec::new();
+        for raw_ring in raw.ring.iter().flatten() {
+            let exec = raw_ring.exec.clone().unwrap_or_default();
+            if exec.trim().is_empty() {
+                note_config_problem(format!("a ring in bar.rings.{name} has no exec; skipping it"));
+                continue;
+            }
+            let mut classes = std::collections::BTreeMap::new();
+            for (class, text) in raw_ring.classes.iter().flatten() {
+                match parse_color(text) {
+                    Some(c) => {
+                        classes.insert(class.clone(), c);
+                    }
+                    None => note_config_problem(format!("unparseable color {text:?} for class {class:?} in bar.rings.{name}; skipping it")),
+                }
+            }
+            ring_cfgs.push(BarRingConfig {
+                exec,
+                color: parse_color_or_note(raw_ring.color.as_deref(), |t| format!("unparseable color {t:?} in bar.rings.{name}; using the accent")),
+                nits: resolve_luminance(raw_ring.nits),
+                nits_track: raw_ring.nits_track.unwrap_or(false),
+                emphasis_above: emphasis_above(raw_ring.emphasis_above),
+                emphasis_color: emphasis_color(&format!("rings.{name}"), &raw_ring.emphasis_color),
+                classes,
+            });
+        }
+        if ring_cfgs.is_empty() {
+            note_config_problem(format!("bar.rings.{name} has no [[bar.rings.{name}.ring]] with an exec; ignoring it"));
+            continue;
+        }
+        rings_out.insert(
+            name.clone(),
+            BarRingsConfig {
+                rings: ring_cfgs,
+                icon: clean(&raw.icon),
+                icon_color: icon_color(&format!("rings.{name}"), &raw.icon_color),
+                ring_width: raw.ring_width.filter(|v| v.is_finite()).unwrap_or(2.5).max(0.5),
+                ring_gap: raw.ring_gap.filter(|v| v.is_finite()).unwrap_or(1.0).max(0.0),
+                on_click: clean(&raw.on_click),
+                on_click_right: clean(&raw.on_click_right),
+                on_click_middle: clean(&raw.on_click_middle),
+                on_scroll_up: clean(&raw.on_scroll_up),
+                on_scroll_down: clean(&raw.on_scroll_down),
             },
         );
     }
@@ -4032,11 +4167,18 @@ fn resolve_bar_module_configs(
             lengths.insert(name, l);
         }
     }
+    for (name, raw) in rings {
+        let (name, l) = length(format!("rings.{name}"), raw.size, raw.min_size, raw.max_size);
+        if l != ModuleLength::default() {
+            lengths.insert(name, l);
+        }
+    }
     BarModuleConfigs {
         lengths,
         network: network_cfg,
         menus,
         custom: custom_out,
+        rings: rings_out,
         minimap: BarMinimapConfig {
             max_depth: minimap.max_depth,
             cell_width: size(minimap.cell_width, 8.0),
@@ -4178,7 +4320,9 @@ fn resolve_bar_slots(raw: Option<&RawBarSlots>, default: BarSlots, edge: &str, s
             .iter()
             .filter(|n| {
                 let known = crate::bar_modules::KNOWN_MODULES.contains(&n.as_str())
-                    || n.strip_prefix(crate::bar_custom::CUSTOM_PREFIX).is_some_and(|r| !r.is_empty());
+                    || [crate::bar_custom::CUSTOM_PREFIX, crate::bar_custom::RINGS_PREFIX]
+                        .iter()
+                        .any(|p| n.strip_prefix(p).is_some_and(|r| !r.is_empty()));
                 if !known {
                     note_config_problem(format!("bar{scope}: unknown module {n:?} in {edge}; skipping it"));
                 }
@@ -4190,15 +4334,20 @@ fn resolve_bar_slots(raw: Option<&RawBarSlots>, default: BarSlots, edge: &str, s
     BarSlots { start: keep(&raw.start), center: keep(&raw.center), end: keep(&raw.end) }
 }
 
-/// Drops `custom.<name>` references that no `[bar.custom.<name>]` defines.
-fn prune_undefined_custom(lists: &mut BarModuleLists, custom: &std::collections::BTreeMap<String, BarCustomConfig>, scope: &str) {
+/// Drops `custom.<name>` and `rings.<name>` references that no table defines.
+fn prune_undefined_custom(lists: &mut BarModuleLists, configs: &BarModuleConfigs, scope: &str) {
     for slots in [&mut lists.top, &mut lists.bottom, &mut lists.left, &mut lists.right] {
         for names in [&mut slots.start, &mut slots.center, &mut slots.end] {
             names.retain(|n| {
-                let Some(instance) = n.strip_prefix(crate::bar_custom::CUSTOM_PREFIX) else { return true };
-                let defined = custom.contains_key(instance);
+                let (table, defined) = if let Some(i) = n.strip_prefix(crate::bar_custom::CUSTOM_PREFIX) {
+                    (format!("[bar.custom.{i}] table with an exec"), configs.custom.contains_key(i))
+                } else if let Some(i) = n.strip_prefix(crate::bar_custom::RINGS_PREFIX) {
+                    (format!("[bar.rings.{i}] table with a ring"), configs.rings.contains_key(i))
+                } else {
+                    return true;
+                };
                 if !defined {
-                    note_config_problem(format!("bar{scope}: {n:?} has no [bar.custom.{instance}] table with an exec; skipping it"));
+                    note_config_problem(format!("bar{scope}: {n:?} has no {table}; skipping it"));
                 }
                 defined
             });

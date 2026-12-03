@@ -552,6 +552,8 @@ const BAR_CUSTOM_SCHEMA: &[(&str, Schema)] = &[
     ("min_size", Schema::Leaf),
     ("max_size", Schema::Leaf),
     ("exec", Schema::Leaf),
+    ("icon", Schema::Leaf),
+    ("icon_color", Schema::Leaf),
     ("on_click", Schema::Leaf),
     ("on_click_right", Schema::Leaf),
     ("on_click_middle", Schema::Leaf),
@@ -560,6 +562,32 @@ const BAR_CUSTOM_SCHEMA: &[(&str, Schema)] = &[
     ("level_bar", Schema::Leaf),
     ("level_bar_nits", Schema::Leaf),
     ("level_bar_nits_track", Schema::Leaf),
+    ("emphasis_above", Schema::Leaf),
+    ("emphasis_color", Schema::Leaf),
+    ("classes", Schema::Leaf),
+];
+
+const BAR_RINGS_SCHEMA: &[(&str, Schema)] = &[
+    ("size", Schema::Leaf),
+    ("min_size", Schema::Leaf),
+    ("max_size", Schema::Leaf),
+    ("icon", Schema::Leaf),
+    ("icon_color", Schema::Leaf),
+    ("ring_width", Schema::Leaf),
+    ("ring_gap", Schema::Leaf),
+    ("on_click", Schema::Leaf),
+    ("on_click_right", Schema::Leaf),
+    ("on_click_middle", Schema::Leaf),
+    ("on_scroll_up", Schema::Leaf),
+    ("on_scroll_down", Schema::Leaf),
+    ("ring", Schema::ArrayOfTables(BAR_RING_SCHEMA)),
+];
+
+const BAR_RING_SCHEMA: &[(&str, Schema)] = &[
+    ("exec", Schema::Leaf),
+    ("color", Schema::Leaf),
+    ("nits", Schema::Leaf),
+    ("nits_track", Schema::Leaf),
     ("emphasis_above", Schema::Leaf),
     ("emphasis_color", Schema::Leaf),
     ("classes", Schema::Leaf),
@@ -640,6 +668,7 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("tray", Schema::Table(BAR_TRAY_SCHEMA)),
     ("layers", Schema::Table(BAR_LAYERS_SCHEMA)),
     ("custom", Schema::Keyed(BAR_CUSTOM_SCHEMA)),
+    ("rings", Schema::Keyed(BAR_RINGS_SCHEMA)),
     // Keyed by connector name, so the keys cannot be listed.
     ("output", Schema::FreeForm),
 ];

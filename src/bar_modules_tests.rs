@@ -151,6 +151,7 @@ fn configs() -> BarModuleConfigs {
         lengths: Default::default(),
         menus: Default::default(),
         custom: Default::default(),
+        rings: Default::default(),
     }
 }
 

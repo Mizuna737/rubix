@@ -117,6 +117,10 @@ pub(crate) trait BarModule {
     fn custom_instance(&self) -> Option<&str> {
         None
     }
+    /// Every custom-command instance this module shows, when it shows more than one.
+    fn custom_instances(&self) -> Vec<String> {
+        self.custom_instance().map(str::to_owned).into_iter().collect()
+    }
     /// True for modules fed by the audio backend: the runtime re-ticks them
     /// whenever it publishes.
     fn uses_audio(&self) -> bool {
@@ -163,10 +167,14 @@ pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn
         "tray" if crate::greeter_mode() => None,
         "tray" => Some(Box::new(crate::bar_tray::TrayModule::new(cfg.tray.clone()))),
         "layers" => Some(Box::new(crate::bar_layers::LayersModule::new(cfg.layers.clone()))),
+        _ if name.starts_with(crate::bar_custom::RINGS_PREFIX) => {
+            let rings_name = &name[crate::bar_custom::RINGS_PREFIX.len()..];
+            Some(Box::new(crate::bar_rings::RingsModule::new(rings_name, cfg.rings.get(rings_name)?.clone())))
+        }
         _ => {
             let instance = name.strip_prefix(crate::bar_custom::CUSTOM_PREFIX)?;
             let custom = cfg.custom.get(instance)?;
-            Some(Box::new(CustomModule { instance: instance.to_owned(), cfg: custom.clone(), output: CustomOutput::default() }))
+            Some(Box::new(CustomModule { instance: instance.to_owned(), icon: custom.icon.as_deref().map(expand_icon_path), cfg: custom.clone(), output: CustomOutput::default() }))
         }
     }
 }
@@ -421,6 +429,8 @@ pub(crate) fn fill_template(format: &str, values: &[(&str, String)]) -> String {
 const KEY_TEXT: u64 = 1;
 pub(crate) const KEY_TRACK: u64 = 2;
 pub(crate) const KEY_FILL: u64 = 3;
+const KEY_ICON: u64 = 4;
+const ICON_GAP: f32 = 4.0;
 const LEVEL_BAR_HEIGHT: f32 = 2.0;
 const LEVEL_BAR_MARGIN: f32 = 3.0;
 
@@ -460,18 +470,18 @@ impl LevelBarGlow {
 /// When a level-bar module's value crosses a threshold, its text and bar take
 /// a different color.
 #[derive(Clone, Copy)]
-struct Emphasis {
+pub(crate) struct Emphasis {
     above: Option<f32>,
     color: Option<Rgba>,
 }
 
 impl Emphasis {
-    fn new(above: Option<f32>, color: Option<smithay::backend::renderer::Color32F>) -> Self {
+    pub(crate) fn new(above: Option<f32>, color: Option<smithay::backend::renderer::Color32F>) -> Self {
         Self { above, color: color.map(color32_to_rgba) }
     }
 
     /// The emphasis color if `percent` is above the threshold.
-    fn color_at(self, percent: Option<f32>, ctx: &ModuleContext) -> Option<Rgba> {
+    pub(crate) fn color_at(self, percent: Option<f32>, ctx: &ModuleContext) -> Option<Rgba> {
         let (above, percent) = (self.above?, percent?);
         (percent > above).then(|| self.color.unwrap_or(ctx.palette.accent))
     }
@@ -479,6 +489,34 @@ impl Emphasis {
 
 pub(crate) fn color32_to_rgba(c: smithay::backend::renderer::Color32F) -> Rgba {
     [c.r(), c.g(), c.b(), c.a()]
+}
+
+/// The color for the reported class; `stale` outranks the others.
+pub(crate) fn class_color(
+    reported: &[String],
+    colors: &std::collections::BTreeMap<String, smithay::backend::renderer::Color32F>,
+) -> Option<Rgba> {
+    let stale = reported.iter().find(|c| *c == "stale");
+    stale.into_iter().chain(reported.iter()).find_map(|c| colors.get(c)).map(|c| color32_to_rgba(*c))
+}
+
+pub(crate) fn expand_icon_path(path: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(crate::bar_custom::expand_tilde(path, &std::env::var("HOME").unwrap_or_default()))
+}
+
+/// Draws the icon at `path` in `rect` (square). `text_tint` is the module's current text color,
+/// used unless `color` says otherwise.
+pub(crate) fn push_icon(scene: &mut BarScene, key: u64, rect: LocalRect, path: &std::path::Path, color: crate::config::BarIconColor, text_tint: Rgba) {
+    use crate::bar_icons::{register, IconSource};
+    use crate::config::BarIconColor;
+    let source = match color {
+        BarIconColor::Original => IconSource::File(path.to_owned()),
+        BarIconColor::Text | BarIconColor::Fixed(_) => {
+            let c = if let BarIconColor::Fixed(c) = color { color32_to_rgba(c) } else { text_tint };
+            IconSource::Tinted { path: path.to_owned(), rgba: c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8) }
+        }
+    };
+    scene.push(key, rect, ItemKind::Icon { image: register(source), size: rect.w });
 }
 
 /// How a level-bar module is drawn, shared by cpu, memory and custom modules.
@@ -953,6 +991,7 @@ impl BarModule for VolumeModule {
 struct CustomModule {
     instance: String,
     cfg: BarCustomConfig,
+    icon: Option<std::path::PathBuf>,
     /// The last output the command printed.
     output: CustomOutput,
 }
@@ -960,13 +999,16 @@ struct CustomModule {
 impl CustomModule {
     /// The `classes` color for the reported class; `stale` outranks the others.
     fn class_color(&self) -> Option<Rgba> {
-        let classes = &self.output.classes;
-        let stale = classes.iter().find(|c| *c == "stale");
-        stale
-            .into_iter()
-            .chain(classes.iter())
-            .find_map(|c| self.cfg.classes.get(c))
-            .map(|c| color32_to_rgba(*c))
+        class_color(&self.output.classes, &self.cfg.classes)
+    }
+
+    /// Room the icon takes along the bar's axis, with its gap to the text.
+    fn icon_room(&self, ctx: &ModuleContext) -> f32 {
+        if self.icon.is_none() {
+            return 0.0;
+        }
+        let side = ctx.text.measure("0", ctx.font).1;
+        side + if self.output.text.is_empty() { 0.0 } else { ICON_GAP }
     }
 
     fn look(&self) -> PercentLook {
@@ -991,11 +1033,28 @@ impl BarModule for CustomModule {
     }
 
     fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {
-        percent_request(ctx, edge, &self.output.text, self.cfg.level_bar)
+        self.icon_room(ctx) + percent_request(ctx, edge, &self.output.text, self.cfg.level_bar)
     }
 
     fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene {
-        percent_scene(ctx, edge, length, self.output.text.clone(), self.output.percentage, &self.look())
+        let look = self.look();
+        let room = self.icon_room(ctx);
+        let mut scene = percent_scene(ctx, edge, (length - room).max(0.0), self.output.text.clone(), self.output.percentage, &look);
+        let Some(path) = &self.icon else { return scene };
+        let side = ctx.text.measure("0", ctx.font).1;
+        let tint = look.override_color.or_else(|| look.emphasis.color_at(self.output.percentage, ctx)).unwrap_or(ctx.palette.text);
+        let rect = match edge.orientation {
+            Orientation::Horizontal => {
+                scene.translate(room, 0.0);
+                LocalRect::new(0.0, (edge.thickness - side) / 2.0, side, side)
+            }
+            Orientation::Vertical => {
+                scene.translate(0.0, room);
+                LocalRect::new((edge.thickness - side) / 2.0, 0.0, side, side)
+            }
+        };
+        push_icon(&mut scene, KEY_ICON, rect, path, self.cfg.icon_color, tint);
+        scene
     }
 
     fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {

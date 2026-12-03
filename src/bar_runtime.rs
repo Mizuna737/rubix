@@ -329,7 +329,7 @@ impl BarRuntime {
         }
 
         for placed in &mut bar.modules {
-            let feed = placed.module.custom_instance().map(|n| ctx.custom.version(n)).or_else(|| placed.module.uses_audio().then(crate::bar_audio::version))
+            let feed = feed_version(&*placed.module, &ctx).or_else(|| placed.module.uses_audio().then(crate::bar_audio::version))
                 .or_else(|| placed.module.uses_status().then(crate::bar_status::version));
             if let Some(version) = feed.filter(|v| *v != placed.custom_version) {
                 placed.custom_version = version;
@@ -772,7 +772,7 @@ fn build_modules(setup: &Setup, ctx: &ModuleContext) -> Vec<PlacedModule> {
                 let Some(mut module) = build_module(name, &setup.configs) else { continue };
                 module.tick(ctx);
                 let next_tick = module.next_tick(ctx);
-                let custom_version = module.custom_instance().map(|n| ctx.custom.version(n)).or_else(|| module.uses_audio().then(crate::bar_audio::version)).or_else(|| module.uses_status().then(crate::bar_status::version)).unwrap_or(0);
+                let custom_version = feed_version(&*module, ctx).or_else(|| module.uses_audio().then(crate::bar_audio::version)).or_else(|| module.uses_status().then(crate::bar_status::version)).unwrap_or(0);
                 out.push(PlacedModule { side, slot, module, next_tick, tween: SceneTween::default(), custom_version, origin: (0.0, 0.0), edge: None, length: setup.configs.lengths.get(name.as_str()).copied().unwrap_or_default() });
             }
         }
@@ -893,3 +893,9 @@ fn module_scene(placed: &PlacedModule, ctx: &ModuleContext, edge: &EdgeInfo, con
 #[cfg(test)]
 #[path = "bar_runtime_tests.rs"]
 mod tests;
+
+/// The summed feed versions of a module's custom instances (each only grows), or `None` when it has none.
+fn feed_version(module: &dyn BarModule, ctx: &ModuleContext) -> Option<u64> {
+    let instances = module.custom_instances();
+    (!instances.is_empty()).then(|| instances.iter().map(|n| ctx.custom.version(n)).sum())
+}

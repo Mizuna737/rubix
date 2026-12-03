@@ -1732,6 +1732,34 @@ fn bar_parses_every_knob() {
 }
 
 #[test]
+fn bar_rings_parse_in_order_and_prune_when_empty() {
+    let cfg = bar_config(
+        r##"
+        [bar]
+        enabled = true
+        [bar.modules.top]
+        end = ["rings.usage", "rings.empty"]
+        [bar.rings.usage]
+        icon = "~/mark.svg"
+        icon_color = "original"
+        [[bar.rings.usage.ring]]
+        exec = "outer"
+        color = "#ff0000"
+        [[bar.rings.usage.ring]]
+        exec = "inner"
+        [bar.rings.empty]
+        ring_width = 3
+        "##,
+    );
+    let rings = &cfg.bar.module_configs.rings;
+    let usage = &rings["usage"];
+    assert_eq!(usage.rings.iter().map(|r| r.exec.as_str()).collect::<Vec<_>>(), ["outer", "inner"]);
+    assert_eq!(usage.icon_color, BarIconColor::Original);
+    assert!(!rings.contains_key("empty"));
+    assert_eq!(cfg.bar.defaults.modules.top.end, ["rings.usage"]);
+}
+
+#[test]
 fn bar_output_override_inherits_unset_keys() {
     let cfg = bar_config(
         r#"
