@@ -99,6 +99,31 @@ pub(crate) enum ModuleAction {
     OpenMap,
 }
 
+/// Where text sits in room wider than itself, along the bar: `Start` toward the
+/// edge's start, `End` toward its end, so a trailing unit stays put.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TextAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+/// Offset of text `text_w` wide inside `room`.
+pub(crate) fn align_offset(room: f32, text_w: f32, align: TextAlign) -> f32 {
+    let slack = (room - text_w).max(0.0);
+    match align {
+        TextAlign::Start => 0.0,
+        TextAlign::Center => slack / 2.0,
+        TextAlign::End => slack,
+    }
+}
+
+/// The text area's width: the text, but at least `min_chars` digit widths.
+pub(crate) fn reserved_width(text_w: f32, min_chars: u32, digit_w: f32) -> f32 {
+    text_w.max(min_chars as f32 * digit_w)
+}
+
 pub(crate) trait BarModule {
     /// Called once at creation and again whenever `next_tick` comes due:
     /// refresh whatever the module samples.
@@ -131,6 +156,9 @@ pub(crate) trait BarModule {
     fn uses_status(&self) -> bool {
         false
     }
+    /// Which side of its room the module's text sits on when the room is wider
+    /// than the text. Called once at creation, from the module's slot.
+    fn set_text_align(&mut self, _align: TextAlign) {}
     /// Extent along the bar's axis, logical px.
     fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32;
     /// The module's scene in local coordinates (x right, y down) inside
@@ -174,7 +202,7 @@ pub(crate) fn build_module(name: &str, cfg: &BarModuleConfigs) -> Option<Box<dyn
         _ => {
             let instance = name.strip_prefix(crate::bar_custom::CUSTOM_PREFIX)?;
             let custom = cfg.custom.get(instance)?;
-            Some(Box::new(CustomModule { instance: instance.to_owned(), icon: custom.icon.as_deref().map(expand_icon_path), cfg: custom.clone(), output: CustomOutput::default() }))
+            Some(Box::new(CustomModule { instance: instance.to_owned(), icon: custom.icon.as_deref().map(expand_icon_path), cfg: custom.clone(), output: CustomOutput::default(), align: TextAlign::Start }))
         }
     }
 }
@@ -539,6 +567,7 @@ fn percent_scene(
     text: String,
     percent: Option<f32>,
     look: &PercentLook,
+    align: TextAlign,
 ) -> BarScene {
     let (level_bar, glow) = (look.level_bar, look.glow);
     let tint = look.override_color.or_else(|| look.emphasis.color_at(percent, ctx));
@@ -546,7 +575,7 @@ fn percent_scene(
     let mut scene = BarScene::default();
     let size = ctx.text.measure(&text, ctx.font);
     let (x, y) = match edge.orientation {
-        Orientation::Horizontal => (0.0, (edge.thickness - size.1) / 2.0),
+        Orientation::Horizontal => (align_offset(length, size.0, align), (edge.thickness - size.1) / 2.0),
         Orientation::Vertical => ((edge.thickness - size.0) / 2.0, (length - size.1) / 2.0),
     };
     if !text.is_empty() {
@@ -575,10 +604,12 @@ fn percent_scene(
     scene
 }
 
-fn percent_request(ctx: &ModuleContext, edge: &EdgeInfo, text: &str, level_bar: bool) -> f32 {
+/// Vertical text is centered across the bar and its length is its height, so
+/// `min_chars` only matters horizontally.
+fn percent_request(ctx: &ModuleContext, edge: &EdgeInfo, text: &str, level_bar: bool, min_chars: u32) -> f32 {
     let (w, h) = ctx.text.measure(text, ctx.font);
     match edge.orientation {
-        Orientation::Horizontal => w,
+        Orientation::Horizontal => reserved_width(w, min_chars, ctx.text.measure("0", ctx.font).0),
         Orientation::Vertical if level_bar => h + 1.0 + LEVEL_BAR_HEIGHT,
         Orientation::Vertical => h,
     }
@@ -654,11 +685,12 @@ struct CpuModule {
     prev: Option<CpuTimes>,
     usage: f32,
     due: Option<Instant>,
+    align: TextAlign,
 }
 
 impl CpuModule {
     fn new(cfg: BarCpuConfig, menu: Vec<BarMenuEntry>) -> Self {
-        Self { cfg, menu, prev: None, usage: 0.0, due: None }
+        Self { cfg, menu, prev: None, usage: 0.0, due: None, align: TextAlign::Start }
     }
 
     fn label(&self, orientation: Orientation) -> String {
@@ -671,6 +703,10 @@ impl CpuModule {
 }
 
 impl BarModule for CpuModule {
+    fn set_text_align(&mut self, align: TextAlign) {
+        self.align = align;
+    }
+
     fn tick(&mut self, ctx: &ModuleContext) {
         let cur = std::fs::read_to_string("/proc/stat").ok().as_deref().and_then(parse_cpu_stat);
         if let (Some(prev), Some(cur)) = (self.prev, cur) {
@@ -684,11 +720,11 @@ impl BarModule for CpuModule {
     }
 
     fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {
-        percent_request(ctx, edge, &self.label(edge.orientation), self.cfg.level_bar)
+        percent_request(ctx, edge, &self.label(edge.orientation), self.cfg.level_bar, self.cfg.min_chars)
     }
 
     fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene {
-        percent_scene(ctx, edge, length, self.label(edge.orientation), Some(self.usage), &PercentLook { level_bar: self.cfg.level_bar, glow: LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track), emphasis: Emphasis::new(self.cfg.emphasis_above, self.cfg.emphasis_color), override_color: None })
+        percent_scene(ctx, edge, length, self.label(edge.orientation), Some(self.usage), &PercentLook { level_bar: self.cfg.level_bar, glow: LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track), emphasis: Emphasis::new(self.cfg.emphasis_above, self.cfg.emphasis_color), override_color: None }, self.align)
     }
 
     fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
@@ -711,11 +747,12 @@ struct MemoryModule {
     menu: Vec<BarMenuEntry>,
     info: Option<MemInfo>,
     due: Option<Instant>,
+    align: TextAlign,
 }
 
 impl MemoryModule {
     fn new(cfg: BarMemoryConfig, menu: Vec<BarMenuEntry>) -> Self {
-        Self { cfg, menu, info: None, due: None }
+        Self { cfg, menu, info: None, due: None, align: TextAlign::Start }
     }
 
     fn percent(&self) -> f32 {
@@ -738,6 +775,10 @@ impl MemoryModule {
 }
 
 impl BarModule for MemoryModule {
+    fn set_text_align(&mut self, align: TextAlign) {
+        self.align = align;
+    }
+
     fn tick(&mut self, ctx: &ModuleContext) {
         self.info = std::fs::read_to_string("/proc/meminfo")
             .ok()
@@ -748,11 +789,11 @@ impl BarModule for MemoryModule {
     }
 
     fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {
-        percent_request(ctx, edge, &self.label(edge.orientation), self.cfg.level_bar)
+        percent_request(ctx, edge, &self.label(edge.orientation), self.cfg.level_bar, self.cfg.min_chars)
     }
 
     fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene {
-        percent_scene(ctx, edge, length, self.label(edge.orientation), Some(self.percent()), &PercentLook { level_bar: self.cfg.level_bar, glow: LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track), emphasis: Emphasis::new(self.cfg.emphasis_above, self.cfg.emphasis_color), override_color: None })
+        percent_scene(ctx, edge, length, self.label(edge.orientation), Some(self.percent()), &PercentLook { level_bar: self.cfg.level_bar, glow: LevelBarGlow::new(self.cfg.level_bar_nits, self.cfg.level_bar_nits_track), emphasis: Emphasis::new(self.cfg.emphasis_above, self.cfg.emphasis_color), override_color: None }, self.align)
     }
 
     fn next_tick(&self, _ctx: &ModuleContext) -> Option<Instant> {
@@ -994,6 +1035,7 @@ struct CustomModule {
     icon: Option<std::path::PathBuf>,
     /// The last output the command printed.
     output: CustomOutput,
+    align: TextAlign,
 }
 
 impl CustomModule {
@@ -1022,6 +1064,10 @@ impl CustomModule {
 }
 
 impl BarModule for CustomModule {
+    fn set_text_align(&mut self, align: TextAlign) {
+        self.align = align;
+    }
+
     fn tick(&mut self, ctx: &ModuleContext) {
         if let Some(output) = ctx.custom.latest(&self.instance) {
             self.output = output.clone();
@@ -1033,20 +1079,23 @@ impl BarModule for CustomModule {
     }
 
     fn size_request(&self, ctx: &ModuleContext, edge: &EdgeInfo) -> f32 {
-        self.icon_room(ctx) + percent_request(ctx, edge, &self.output.text, self.cfg.level_bar)
+        self.icon_room(ctx) + percent_request(ctx, edge, &self.output.text, self.cfg.level_bar, self.cfg.min_chars)
     }
 
     fn scene(&self, ctx: &ModuleContext, edge: &EdgeInfo, length: f32) -> BarScene {
         let look = self.look();
         let room = self.icon_room(ctx);
-        let mut scene = percent_scene(ctx, edge, (length - room).max(0.0), self.output.text.clone(), self.output.percentage, &look);
+        let area = (length - room).max(0.0);
+        let mut scene = percent_scene(ctx, edge, area, self.output.text.clone(), self.output.percentage, &look, self.align);
         let Some(path) = &self.icon else { return scene };
         let side = ctx.text.measure("0", ctx.font).1;
         let tint = look.override_color.or_else(|| look.emphasis.color_at(self.output.percentage, ctx)).unwrap_or(ctx.palette.text);
         let rect = match edge.orientation {
             Orientation::Horizontal => {
                 scene.translate(room, 0.0);
-                LocalRect::new(0.0, (edge.thickness - side) / 2.0, side, side)
+                // The icon rides the text's leading side when the text is pushed toward the end.
+                let lead = align_offset(area, ctx.text.measure(&self.output.text, ctx.font).0, self.align);
+                LocalRect::new(lead, (edge.thickness - side) / 2.0, side, side)
             }
             Orientation::Vertical => {
                 scene.translate(0.0, room);

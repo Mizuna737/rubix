@@ -675,6 +675,7 @@ pub struct BarLayersConfig {
 pub struct BarCpuConfig {
     pub interval_ms: u64,
     pub format: String,
+    pub min_chars: u32,
     pub level_bar: bool,
     pub level_bar_nits: Option<f32>,
     pub level_bar_nits_track: bool,
@@ -686,12 +687,18 @@ pub struct BarCpuConfig {
 pub struct BarMemoryConfig {
     pub interval_ms: u64,
     pub format: String,
+    pub min_chars: u32,
     pub level_bar: bool,
     pub level_bar_nits: Option<f32>,
     pub level_bar_nits_track: bool,
     pub emphasis_above: Option<f32>,
     pub emphasis_color: Option<Color32F>,
 }
+
+/// Widest default cpu text: the gear, a space and "100%".
+const DEFAULT_CPU_MIN_CHARS: u32 = 6;
+/// Widest default memory text: the square, a space and "99.9G".
+const DEFAULT_MEMORY_MIN_CHARS: u32 = 7;
 
 /// A module's optional `size`, `min_size` and `max_size`: lengths along the
 /// edge in logical px, applied to its size request by the runtime.
@@ -809,6 +816,8 @@ pub struct BarCustomConfig {
     /// Image drawn left of the text (SVG, PNG or JPEG); `~` expands.
     pub icon: Option<String>,
     pub icon_color: BarIconColor,
+    /// Text area at least this many digit widths; 0 leaves it to the text.
+    pub min_chars: u32,
     pub level_bar: bool,
     pub level_bar_nits: Option<f32>,
     pub level_bar_nits_track: bool,
@@ -2070,6 +2079,7 @@ struct RawBarCpu {
     size: Option<f32>,
     min_size: Option<f32>,
     max_size: Option<f32>,
+    min_chars: Option<u32>,
     interval_ms: Option<u64>,
     format: Option<String>,
     level_bar: Option<bool>,
@@ -2086,6 +2096,7 @@ struct RawBarCustom {
     size: Option<f32>,
     min_size: Option<f32>,
     max_size: Option<f32>,
+    min_chars: Option<u32>,
     exec: Option<String>,
     icon: Option<String>,
     icon_color: Option<String>,
@@ -2135,6 +2146,7 @@ struct RawBarMemory {
     size: Option<f32>,
     min_size: Option<f32>,
     max_size: Option<f32>,
+    min_chars: Option<u32>,
     interval_ms: Option<u64>,
     format: Option<String>,
     level_bar: Option<bool>,
@@ -4076,6 +4088,7 @@ fn resolve_bar_module_configs(
                 on_scroll_down: raw.on_scroll_down.clone().filter(|c| !c.trim().is_empty()),
                 icon: raw.icon.clone().filter(|c| !c.trim().is_empty()),
                 icon_color: icon_color(&format!("custom.{name}"), &raw.icon_color),
+                min_chars: raw.min_chars.unwrap_or(0),
                 level_bar: raw.level_bar.unwrap_or(false),
                 level_bar_nits: resolve_luminance(raw.level_bar_nits),
                 level_bar_nits_track: raw.level_bar_nits_track.unwrap_or(true),
@@ -4205,6 +4218,7 @@ fn resolve_bar_module_configs(
         cpu: BarCpuConfig {
             interval_ms: interval(cpu.interval_ms),
             format: cpu.format.unwrap_or_else(|| "\u{2699} {usage}%".to_string()),
+            min_chars: cpu.min_chars.unwrap_or(DEFAULT_CPU_MIN_CHARS),
             level_bar: cpu.level_bar.unwrap_or(true),
             level_bar_nits: resolve_luminance(cpu.level_bar_nits),
             level_bar_nits_track: cpu.level_bar_nits_track.unwrap_or(true),
@@ -4247,6 +4261,7 @@ fn resolve_bar_module_configs(
         memory: BarMemoryConfig {
             interval_ms: interval(memory.interval_ms),
             format: memory.format.unwrap_or_else(|| "\u{25A6} {used}G".to_string()),
+            min_chars: memory.min_chars.unwrap_or(DEFAULT_MEMORY_MIN_CHARS),
             level_bar: memory.level_bar.unwrap_or(true),
             level_bar_nits: resolve_luminance(memory.level_bar_nits),
             level_bar_nits_track: memory.level_bar_nits_track.unwrap_or(true),

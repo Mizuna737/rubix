@@ -13,7 +13,7 @@ use crate::bar_geometry::{edge_rect, CapEdges, EdgeSide};
 use crate::config::BarEdgeMode;
 use crate::bar_layout::{layout_slots, Orientation};
 use crate::bar_modules::{
-    build_module, BarModule, BarPalette, EdgeInfo, ModuleAction, ModuleContext, ModuleEvent, TextMetrics, WallTime,
+    build_module, BarModule, BarPalette, EdgeInfo, ModuleAction, ModuleContext, ModuleEvent, TextAlign, TextMetrics, WallTime,
 };
 use crate::bar_popup::{layout_menu, menu_scene, tooltip_scene, PopupColors, PopupLayer, TOOLTIP_DELAY};
 use crate::bar_scene::{AnimHint, BarScene, Drawn, FontStyle, ItemKind, LocalRect, Rgba, SceneTween, opaque};
@@ -770,6 +770,11 @@ fn build_modules(setup: &Setup, ctx: &ModuleContext) -> Vec<PlacedModule> {
         for (slot, names) in slots_in_order(slots) {
             for name in names {
                 let Some(mut module) = build_module(name, &setup.configs) else { continue };
+                module.set_text_align(match slot {
+                    Slot::Start => TextAlign::Start,
+                    Slot::Center => TextAlign::Center,
+                    Slot::End => TextAlign::End,
+                });
                 module.tick(ctx);
                 let next_tick = module.next_tick(ctx);
                 let custom_version = feed_version(&*module, ctx).or_else(|| module.uses_audio().then(crate::bar_audio::version)).or_else(|| module.uses_status().then(crate::bar_status::version)).unwrap_or(0);

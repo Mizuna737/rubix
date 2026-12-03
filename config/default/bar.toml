@@ -130,6 +130,21 @@ edge_padding = 10
 # of cpu, memory and custom modules stretch to the length they are given.
 # Example: [bar.volume] size = 160
 
+# ---- Steady text width ----
+# cpu, memory and [bar.custom.<name>] modules take min_chars: the text area is
+# at least that many widths of the digit 0 in the bar font (so it follows font
+# size and output scale), keeping neighbors from shifting as the number grows
+# from "9%" to "100%". The final length is the text, min_chars and min_size,
+# whichever is widest, then held to max_size (size still fixes it outright).
+# Spare room goes before the text on the end slot (the text's end stays put),
+# after it on the start slot, and on both sides on the center slot. A custom
+# module's icon stays attached to the text's leading side. min_chars counts the
+# whole formatted text, symbols included, and only applies on horizontal edges;
+# 0 turns it off. Defaults: cpu 6 ("\u2699 100%"), memory 7 ("\u25A6 99.9G"),
+# custom 0. clock, volume (its percent already reserves "100%"), network (rates
+# reserve their widest form), minimap, tray and layers need none.
+# Example: [bar.cpu] min_chars = 8
+
 # ---- Menu entries ----
 # Every built-in module (clock, cpu, memory, volume, minimap, network) takes
 # [[bar.<module>.menu]] entries, shown in its right-click menu after the
@@ -432,7 +447,7 @@ status_interval_s = 30
 # clockwise from 12 o'clock to "percentage", and stays full above 100). Behind
 # it sits a dim full-circle track in the same color. The tooltip is the
 # commands' tooltips, one per line.
-# Module-level keys: size/min_size/max_size (as for any module), icon and
+# Module-level keys: size/min_size/max_size/min_chars (as for any module; min_chars as for cpu), icon and
 # icon_color (drawn in the middle, as under custom modules; the module's text
 # color unless set), ring_width (default 2.5 px), ring_gap (default 1 px), and
 # on_click, on_click_right, on_click_middle, on_scroll_up, on_scroll_down.

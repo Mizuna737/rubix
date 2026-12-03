@@ -141,8 +141,8 @@ fn ctx<'a>(wall: &'a WallTime, font: &'a FontStyle) -> ModuleContext<'a> {
 fn configs() -> BarModuleConfigs {
     BarModuleConfigs {
         clock: BarClockConfig { format: "%H:%M".into() },
-        cpu: BarCpuConfig { interval_ms: 2000, format: "cpu {usage}%".into(), level_bar: true, level_bar_nits: None, level_bar_nits_track: true, emphasis_above: None, emphasis_color: None },
-        memory: BarMemoryConfig { interval_ms: 2000, format: "{used}G".into(), level_bar: false, level_bar_nits: None, level_bar_nits_track: true, emphasis_above: None, emphasis_color: None },
+        cpu: BarCpuConfig { interval_ms: 2000, format: "cpu {usage}%".into(), min_chars: 0, level_bar: true, level_bar_nits: None, level_bar_nits_track: true, emphasis_above: None, emphasis_color: None },
+        memory: BarMemoryConfig { interval_ms: 2000, format: "{used}G".into(), min_chars: 0, level_bar: false, level_bar_nits: None, level_bar_nits_track: true, emphasis_above: None, emphasis_color: None },
         minimap: crate::config::BarMinimapConfig { max_depth: None, cell_width: 8.0, cell_height: 4.0, cell_gap: 2.0, band_nits: Some(400.0), focus_nits: Some(600.0), glow: true, focus_color: crate::config::BarPaletteColor::Glow, on_screen_opacity: 0.7, offscreen_opacity: 0.5, reverse_scroll: false },
         layers: crate::config::BarLayersConfig { show_when_empty: false, empty_label: "base".into(), separator: " ".into(), labels: Default::default(), colors: Default::default() },
         volume: crate::config::BarVolumeConfig { step: 5.0, max_volume: 100.0, show_percent: true, muted_color: None, level_bar_nits: None, level_bar_nits_track: true },
@@ -229,12 +229,12 @@ fn level_bar_fill_width_follows_the_percentage() {
     let font = FontStyle { family: None, size: 10.0 };
     let c = ctx(&wall, &font);
     let edge = EdgeInfo { orientation: Orientation::Horizontal, thickness: 30.0 };
-    let scene = percent_scene(&c, &edge, 80.0, "x".into(), Some(25.0), &plain_look(true));
+    let scene = percent_scene(&c, &edge, 80.0, "x".into(), Some(25.0), &plain_look(true), TextAlign::Start);
     let fill = scene.items.iter().find(|i| i.key == KEY_FILL).unwrap();
     let track = scene.items.iter().find(|i| i.key == KEY_TRACK).unwrap();
     assert_eq!(fill.rect.w, 20.0);
     assert_eq!(track.rect.w, 80.0);
-    assert!(percent_scene(&c, &edge, 80.0, "x".into(), Some(25.0), &plain_look(false)).items.iter().all(|i| i.key == KEY_TEXT));
+    assert!(percent_scene(&c, &edge, 80.0, "x".into(), Some(25.0), &plain_look(false), TextAlign::Start).items.iter().all(|i| i.key == KEY_TEXT));
 }
 
 #[test]
@@ -254,4 +254,19 @@ fn live_proc_files_parse() {
     if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
         assert!(parse_meminfo(&s).is_some());
     }
+}
+
+#[test]
+fn reserved_width_takes_the_wider_of_text_and_min_chars() {
+    assert_eq!(reserved_width(10.0, 4, 8.0), 32.0);
+    assert_eq!(reserved_width(40.0, 4, 8.0), 40.0);
+    assert_eq!(reserved_width(10.0, 0, 8.0), 10.0);
+}
+
+#[test]
+fn align_offset_pushes_text_toward_its_side() {
+    assert_eq!(align_offset(32.0, 16.0, TextAlign::Start), 0.0);
+    assert_eq!(align_offset(32.0, 16.0, TextAlign::Center), 8.0);
+    assert_eq!(align_offset(32.0, 16.0, TextAlign::End), 16.0);
+    assert_eq!(align_offset(10.0, 16.0, TextAlign::End), 0.0);
 }
