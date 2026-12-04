@@ -441,7 +441,8 @@ const IDLE_SCHEMA: &[(&str, Schema)] = &[
     ("screen_off_seconds", Schema::Leaf),
     ("inhibit_when_fullscreen", Schema::Leaf),
 ];
-const FULLSCREEN_SCHEMA: &[(&str, Schema)] = &[("overlay_above", Schema::Leaf), ("above_namespaces", Schema::Leaf)];
+const FULLSCREEN_SCHEMA: &[(&str, Schema)] =
+    &[("overlay_above", Schema::Leaf), ("above_namespaces", Schema::Leaf), ("sdr_mode", Schema::Leaf)];
 const LOCK_SCHEMA: &[(&str, Schema)] = &[("color", Schema::Leaf), ("command", Schema::Leaf)];
 const LAYOUT_SCHEMA: &[(&str, Schema)] =
     &[("visible_columns", Schema::Leaf), ("outer_gap", Schema::Leaf), ("inner_gap", Schema::Leaf)];

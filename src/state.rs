@@ -1860,13 +1860,15 @@ impl RubixState {
         };
         // Args are passed directly, never through `sh -c`, so a config value
         // echoed back into the message cannot turn into a shell command.
-        let spawned = std::process::Command::new("notify-send")
+        let mut notify = std::process::Command::new("notify-send");
+        notify
             .arg("--app-name=rubix")
             .arg("--urgency=normal")
             .arg("--icon=dialog-warning")
             .arg(summary)
-            .arg(body)
-            .spawn();
+            .arg(body);
+        crate::detach_stdio(&mut notify);
+        let spawned = notify.spawn();
         match spawned {
             Ok(mut child) => {
                 // Nothing in the compositor handles SIGCHLD, so an unreaped
@@ -4038,7 +4040,10 @@ fn write_theme_file(path: &std::path::Path, json: &serde_json::Value) -> std::io
 /// session. `on_change` is user config and may be slow or simply wrong --
 /// none of that may ever reach the render loop.
 fn spawn_detached_shell(command: &str) {
-    match std::process::Command::new("sh").arg("-c").arg(command).spawn() {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c").arg(command);
+    crate::detach_stdio(&mut cmd);
+    match cmd.spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();

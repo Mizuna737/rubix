@@ -131,7 +131,7 @@ pub fn note_untagged_fullscreen(surface: &WlSurface, output_name: &str) {
     }
     tracing::warn!(
         "fullscreen surface on HDR-capable output {output_name} committed NO color-management \
-         image description -- treating as SDR and dropping the connector out of HDR. Rubix \
+         image description -- treating as SDR (with [fullscreen] sdr_mode = \"SwitchToSdr\" the connector also drops out of HDR). Rubix \
          advertises WindowsScrgb and WindowsBt2100, so a client that believes it is producing \
          HDR had a way to say so and did not use it -- most likely it never bound \
          wp_color_manager_v1."

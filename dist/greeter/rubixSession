@@ -26,12 +26,16 @@ rm -f "$switchFile" "$restartFile"
 # ~/Scripts/rubixRestart.sh touches restartFile before quitting Rubix: start it
 # again inside this same login session instead of ending it. A restart is
 # never locked; the user is already in.
-"$HOME/Projects/rubix/target/release/rubix" "$@" 2>&1 | tee "$logDir/session.log"
-status=${PIPESTATUS[0]}
+#
+# Output goes straight to the log file, not through a pipe: a descendant that
+# outlives rubix (a game launcher's logger) would hold a pipe open and keep this
+# script waiting for EOF, so rubix never relaunched.
+"$HOME/Projects/rubix/target/release/rubix" "$@" >"$logDir/session.log" 2>&1
+status=$?
 while [[ -f $restartFile ]]; do
     rm -f "$restartFile"
-    "$HOME/Projects/rubix/target/release/rubix" 2>&1 | tee -a "$logDir/session.log"
-    status=${PIPESTATUS[0]}
+    "$HOME/Projects/rubix/target/release/rubix" >>"$logDir/session.log" 2>&1
+    status=$?
 done
 (( status != 0 )) && cp "$logDir/session.log" "$logDir/crashes/session-$(date +%Y%m%d-%H%M%S).log"
 systemctl --user stop rubix-session.target 2>/dev/null

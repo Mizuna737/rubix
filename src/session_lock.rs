@@ -313,6 +313,7 @@ impl RubixState {
             cmd.env("DISPLAY", format!(":{n}"));
         }
         cmd.envs(self.theme_env.iter().cloned());
+        crate::detach_stdio(&mut cmd);
         let started = std::time::Instant::now();
         match cmd.spawn() {
             Ok(mut child) => {

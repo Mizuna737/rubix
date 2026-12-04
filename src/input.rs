@@ -1410,6 +1410,7 @@ impl RubixState {
         // Newly launched apps pick up the current wallpaper theme
         // this way; see `RubixState::theme_env`.
         cmd.envs(self.theme_env.iter().cloned());
+        crate::detach_stdio(&mut cmd);
         match cmd.spawn() {
             Ok(mut child) => {
                 // Nothing in the compositor handles SIGCHLD, so a child
