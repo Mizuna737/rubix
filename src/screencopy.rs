@@ -17,11 +17,15 @@
 //! path serves both the winit `GlesRenderer` and the udev `MultiRenderer`.
 //!
 //! Scope (v1): full-output and region SHM capture. `overlay_cursor` is honoured.
-//! Linux-dmabuf buffers are not advertised (SHM only); multi-output assumes the
-//! single output sits at the origin (see the multi-monitor sprint item).
+//! Linux-dmabuf buffers are not advertised (SHM only). Every element is built
+//! output-local by `compose_output_elements`, so outputs at any position (and
+//! rotated ones) capture their own content; the region is output-local logical.
 
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use smithay::{
     backend::{
@@ -44,7 +48,7 @@ use smithay::{
             Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
         },
     },
-    utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Transform},
+    utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Size, Transform},
     wayland::shm::{with_buffer_contents, with_buffer_contents_mut},
 };
 
@@ -57,8 +61,10 @@ pub struct PendingScreencopy {
     pub frame: ZwlrScreencopyFrameV1,
     pub buffer: WlBuffer,
     pub output: Output,
-    /// Capture rect in output-local physical pixels.
+    /// Capture rect in the output's buffer coordinates (after `transform`).
     pub region: Rectangle<i32, Physical>,
+    /// Transform the offscreen is rendered with (the output's, on udev).
+    pub transform: Transform,
     pub overlay_cursor: bool,
     pub with_damage: bool,
 }
@@ -68,6 +74,7 @@ pub struct PendingScreencopy {
 pub struct ScreencopyFrameState {
     output: Option<Output>,
     region: Rectangle<i32, Physical>,
+    transform: Transform,
     overlay_cursor: bool,
     used: Mutex<bool>,
 }
@@ -92,7 +99,7 @@ impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for RubixState {
 
 impl Dispatch<ZwlrScreencopyManagerV1, ()> for RubixState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
         _manager: &ZwlrScreencopyManagerV1,
         request: zwlr_screencopy_manager_v1::Request,
@@ -106,7 +113,10 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for RubixState {
                 frame,
                 overlay_cursor,
                 output,
-            } => create_frame(frame, overlay_cursor != 0, &output, None, data_init),
+            } => {
+                let native = state.udev_handle.is_some();
+                create_frame(frame, overlay_cursor != 0, &output, None, native, data_init)
+            }
             Request::CaptureOutputRegion {
                 frame,
                 overlay_cursor,
@@ -122,7 +132,8 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for RubixState {
                     Point::from((x, y)),
                     (width.max(0), height.max(0)).into(),
                 );
-                create_frame(frame, overlay_cursor != 0, &output, Some(region), data_init)
+                let native = state.udev_handle.is_some();
+                create_frame(frame, overlay_cursor != 0, &output, Some(region), native, data_init)
             }
             Request::Destroy => {}
             _ => {}
@@ -137,6 +148,7 @@ fn create_frame(
     overlay_cursor: bool,
     wl_output: &WlOutput,
     region: Option<Rectangle<i32, Physical>>,
+    native: bool,
     data_init: &mut DataInit<'_, RubixState>,
 ) {
     let output = Output::from_resource(wl_output);
@@ -155,6 +167,7 @@ fn create_frame(
             ScreencopyFrameState {
                 output: None,
                 region: Rectangle::default(),
+                transform: Transform::Normal,
                 overlay_cursor,
                 used: Mutex::new(true),
             },
@@ -167,6 +180,14 @@ fn create_frame(
         Some(r) => r.intersection(full).unwrap_or(full),
         None => full,
     };
+    // wlr-screencopy frames are in the output's buffer (native, unrotated)
+    // orientation; clients such as grim apply the wl_output transform
+    // themselves. Sending the already-rotated picture made them rotate it a
+    // second time (the rotated strip came out as a squeezed sliver). winit's
+    // output transform is a window quirk, not a panel rotation, so it keeps
+    // the logical orientation.
+    let transform = if native { output.current_transform() } else { Transform::Normal };
+    let capture = buffer_region(transform, capture, full.size);
 
     let width = capture.size.w as u32;
     let height = capture.size.h as u32;
@@ -177,6 +198,7 @@ fn create_frame(
         ScreencopyFrameState {
             output: Some(output),
             region: capture,
+            transform,
             overlay_cursor,
             used: Mutex::new(false),
         },
@@ -254,6 +276,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameState> for RubixState {
             buffer,
             output,
             region: data.region,
+            transform: data.transform,
             overlay_cursor: data.overlay_cursor,
             with_damage,
         });
@@ -375,51 +398,147 @@ where
     R: crate::rounding::GlesAccess,
 {
     let mode = output.current_mode().ok_or("output has no mode")?;
-    let phys = output.current_transform().transform_size(mode.size);
-    let scale = 1.0_f64;
+    let logical = output.current_transform().transform_size(mode.size);
+    let phys = pending.transform.invert().transform_size(logical);
 
     let elements = build_elements(state, renderer, output, pending.overlay_cursor);
 
-    // Offscreen sized to the whole output; render Normal (the winit display's
-    // Flipped180 is a window quirk, not the content) then read back the sub-rect.
-    let buffer_size = smithay::utils::Size::<i32, BufferCoord>::from((phys.w, phys.h));
-    let mut target = renderer
-        .create_buffer(Fourcc::Xrgb8888, buffer_size)
-        .map_err(|e| format!("create_buffer: {e:?}"))?;
-    {
-        let mut fb = renderer
-            .bind(&mut target)
-            .map_err(|e| format!("bind: {e:?}"))?;
-        let mut damage_tracker = OutputDamageTracker::new(phys, scale, Transform::Normal);
-        damage_tracker
-            .render_output(renderer, &mut fb, 0, &elements, [0.1, 0.1, 0.1, 1.0])
-            .map_err(|e| format!("render_output: {e:?}"))?;
+    // Offscreen sized to the whole output in buffer orientation, rendered with
+    // the capture transform; then read back the sub-rect (see `create_frame`).
+    let region = Rectangle::<i32, BufferCoord>::new(
+        Point::from((pending.region.loc.x, pending.region.loc.y)),
+        (pending.region.size.w, pending.region.size.h).into(),
+    );
+    let key = output.name();
+    let mut cache = SCREENCOPY_CACHE.with(|c| c.borrow_mut().remove(&key));
+    let result = render_to_cpu(
+        renderer,
+        &mut cache,
+        phys,
+        pending.transform,
+        &elements,
+        [0.1, 0.1, 0.1, 1.0],
+        region,
+        false,
+        "screencopy",
+        |src, mapping_flipped| {
+            // Normalize to top-down ourselves and report no inversion, rather than
+            // depend on the client honouring the `y_invert` flag (grim does not
+            // reliably here). See `source_row` for the orientation semantics.
+            write_shm(&pending.buffer, src, pending.region.size.w, pending.region.size.h, mapping_flipped)
+        },
+    );
+    if let Some(cache) = cache {
+        SCREENCOPY_CACHE.with(|c| c.borrow_mut().insert(key, cache));
+    }
+    result?;
+    // Always false: we already delivered top-down pixels above.
+    Ok(false)
+}
 
-        let region = Rectangle::<i32, BufferCoord>::new(
-            Point::from((pending.region.loc.x, pending.region.loc.y)),
-            (pending.region.size.w, pending.region.size.h).into(),
-        );
+thread_local! {
+    /// Per-output offscreen + damage tracker reused across screencopy requests
+    /// (loop thread only; the renderbuffer is not `Send`).
+    static SCREENCOPY_CACHE: RefCell<HashMap<String, OffscreenCache>> = RefCell::new(HashMap::new());
+}
+
+/// A persistent offscreen renderbuffer and its damage tracker. Reusing both
+/// across captures avoids a GL allocation per capture and lets the tracker
+/// redraw only what changed (age 1) once the first full frame is in.
+pub(crate) struct OffscreenCache {
+    size: Size<i32, Physical>,
+    transform: Transform,
+    /// GL context the renderbuffer name belongs to; a recovered renderer gets a new one.
+    context_id: smithay::backend::renderer::ContextId<smithay::backend::renderer::gles::GlesTexture>,
+    buffer: GlesRenderbuffer,
+    tracker: OutputDamageTracker,
+    rendered: bool,
+}
+
+/// Render `elements` into the cached offscreen (created or recreated on a size
+/// change; the first render into a fresh one is always a full redraw), read
+/// back `region`, and hand the mapped bytes plus `Mapping::flipped()` to
+/// `consume`. With `skip_if_undamaged`, an unchanged frame returns `Ok(None)`
+/// without a readback. A failed render drops the cache so the next call starts
+/// from a clean full frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_to_cpu<R, T>(
+    renderer: &mut R,
+    cache: &mut Option<OffscreenCache>,
+    phys: Size<i32, Physical>,
+    transform: Transform,
+    elements: &[RubixRenderElement<R>],
+    clear: [f32; 4],
+    region: Rectangle<i32, BufferCoord>,
+    skip_if_undamaged: bool,
+    path: &str,
+    consume: impl FnOnce(&[u8], bool) -> Result<T, String>,
+) -> Result<Option<T>, String>
+where
+    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesRenderbuffer> + Bind<GlesRenderbuffer>,
+    R::TextureId: Texture + Clone + Send + 'static,
+    RubixRenderElement<R>: RenderElement<R>,
+    R: crate::rounding::GlesAccess,
+{
+    let context_id = crate::rounding::GlesAccess::gles_renderer(renderer).context_id();
+    if cache
+        .as_ref()
+        .is_none_or(|c| c.size != phys || c.transform != transform || c.context_id != context_id)
+    {
+        let buffer = renderer
+            .create_buffer(Fourcc::Xrgb8888, Size::<i32, BufferCoord>::from((phys.w, phys.h)))
+            .map_err(|e| format!("create_buffer: {e:?}"))?;
+        *cache = Some(OffscreenCache {
+            size: phys,
+            transform,
+            context_id,
+            buffer,
+            tracker: OutputDamageTracker::new(phys, 1.0, transform),
+            rendered: false,
+        });
+    }
+    let c = cache.as_mut().expect("cache populated above");
+    let age = usize::from(c.rendered);
+    let result = (|| {
+        let mut fb = renderer.bind(&mut c.buffer).map_err(|e| format!("bind: {e:?}"))?;
+        let damaged = c
+            .tracker
+            .render_output(renderer, &mut fb, age, elements, clear)
+            .map_err(|e| format!("render_output: {e:?}"))?
+            .damage
+            .is_some();
+        c.rendered = true;
+        if !damaged && skip_if_undamaged {
+            return Ok(None);
+        }
         let mapping = renderer
             .copy_framebuffer(&fb, region, Fourcc::Xrgb8888)
             .map_err(|e| format!("copy_framebuffer: {e:?}"))?;
-        // Normalize to top-down ourselves and report no inversion, rather than
-        // depend on the client honouring the `y_invert` flag (grim does not
-        // reliably here). See `source_row` for the orientation semantics.
-        let mapping_flipped = mapping.flipped();
-        log_readback_orientation("screencopy", mapping_flipped);
-        let src = renderer
-            .map_texture(&mapping)
-            .map_err(|e| format!("map_texture: {e:?}"))?;
-
-        write_shm(&pending.buffer, src, pending.region.size.w, pending.region.size.h, mapping_flipped)?;
-        // Always false: we already delivered top-down pixels above.
-        Ok(false)
+        let flipped = mapping.flipped();
+        log_readback_orientation(path, flipped);
+        let src = renderer.map_texture(&mapping).map_err(|e| format!("map_texture: {e:?}"))?;
+        consume(src, flipped).map(Some)
+    })();
+    if result.is_err() {
+        *cache = None;
     }
+    result
 }
 
 /// Copy the tightly-packed BGRX source into the client SHM buffer, honouring the
 /// client's (possibly padded) stride. When `flip` is set the source is bottom-up
 /// (GL readback), so rows are written in reverse to produce top-down output.
+/// Map a rect in output-logical coordinates (inside `logical`) to the buffer
+/// coordinates of a framebuffer rendered with `transform`. Same mapping the DRM
+/// compositor uses to place elements on a rotated CRTC.
+fn buffer_region(
+    transform: Transform,
+    region: Rectangle<i32, Physical>,
+    logical: Size<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    transform.invert().transform_rect_in(region, &logical)
+}
+
 fn write_shm(
     buffer: &WlBuffer,
     src: &[u8],
@@ -453,7 +572,8 @@ fn write_shm(
 /// Build the output's render element list, top-to-bottom: cursor (optional) ->
 /// overlay -> top -> tiled windows -> bottom -> background. Mirrors the backend
 /// render paths' z-order, minus the rotation ghosts (irrelevant to a still
-/// capture). Assumes a single output at the origin.
+/// capture). Output-local for any output position; the cursor is drawn only on
+/// the output the pointer is over.
 fn build_elements<R>(
     state: &RubixState,
     renderer: &mut R,
@@ -494,20 +614,31 @@ where
             wrap: crate::compose::WrapMode::Sdr { tonemap },
             include_wallpaper: true,
             cursor: if overlay_cursor {
-                crate::compose::CursorMode::Global
+                crate::compose::CursorMode::OutputLocal
             } else {
                 crate::compose::CursorMode::Hidden
             },
             suppress_chrome: false,
+            include_tweens: false,
         },
-        Vec::new(),
-        Vec::new(),
     )
 }
 
 #[cfg(test)]
 mod orientation_tests {
-    use super::source_row;
+    use super::{buffer_region, source_row};
+    use smithay::utils::{Rectangle, Size, Transform};
+
+    #[test]
+    fn rotated_output_frames_are_in_native_buffer_orientation() {
+        // The strip: native 400x1280 panel shown as 1280x400.
+        let logical = Size::from((1280, 400));
+        let full = Rectangle::from_size(logical);
+        for t in [Transform::_90, Transform::_270] {
+            assert_eq!(buffer_region(t, full, logical), Rectangle::from_size(Size::from((400, 1280))));
+        }
+        assert_eq!(buffer_region(Transform::Normal, full, logical), full);
+    }
 
     // smithay: flipped() is "flipped on the y-axis compared to the LOWER LEFT
     // being (0, 0)". So true == already top-down == copy straight through.

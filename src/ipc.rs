@@ -11,6 +11,7 @@
 //! or kills the event loop. All serde/protocol code lives in this module --
 //! `model/grid.rs` only exposes plain-data accessors.
 
+use std::os::fd::AsRawFd;
 use std::{
     cell::{Cell, RefCell},
     io::{ErrorKind, Read, Write},
@@ -23,7 +24,6 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use smithay::reexports::calloop::{generic::Generic, EventLoop, Interest, Mode, PostAction};
-use smithay::wayland::seat::WaylandFocus;
 
 use crate::{
     input::NavAction,
@@ -41,6 +41,9 @@ pub(crate) struct ClientEntry {
     // snapshot stream, the chord echo, both, or neither. See
     // `broadcast_chord`'s doc comment for why this is gated at all.
     chords_subscribed: Rc<Cell<bool>>,
+    // Third opt-in: the discrete state events of `IpcEvent`, for addons.
+    events_subscribed: Rc<Cell<bool>>,
+    input: Rc<RefCell<crate::input_ipc::InputSub>>,
 }
 
 /// Shared client registry: accept-loop inserts, per-client read callbacks
@@ -52,10 +55,14 @@ pub(crate) type ClientRegistry = Rc<RefCell<Vec<ClientEntry>>>;
 /// mirroring the `Display` source in `state.rs::init_wayland_listener`).
 struct ClientIo {
     id: u64,
+    /// Peer pid from SO_PEERCRED; None when the kernel would not say.
+    pid: Option<u32>,
     stream: UnixStream,
     buf: Vec<u8>,
     subscribed: Rc<Cell<bool>>,
     chords_subscribed: Rc<Cell<bool>>,
+    events_subscribed: Rc<Cell<bool>>,
+    input: Rc<RefCell<crate::input_ipc::InputSub>>,
     registry: ClientRegistry,
 }
 
@@ -131,11 +138,84 @@ enum Request {
     //     socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/rubix.sock"
     // Replies `Reply::Ok`.
     NotifyActivity,
+    // Logical input devices as the registry sees them (ids, matched profile,
+    // evdev nodes); what `printf '{"type":"list_devices"}\n' | socat - ...`
+    // answers with `Reply::Devices`. See src/devices.rs.
+    ListDevices,
+    // Defined binding layers and their state; answers with `Reply::Layers`.
+    // The set currently on is also in every state snapshot (`active_layers`),
+    // which `subscribe` pushes whenever it changes. Toggle one with
+    //   {"type":"action","action":{"ToggleLayer":"game"}}   (or EnableLayer/DisableLayer)
+    ListLayers,
+    // Opt in to `Reply::Event` lines (see `IpcEvent`): layers changed, binding
+    // fired, device added/removed. Independent of `subscribe`. Replies `Reply::Ok`.
+    SubscribeEvents,
+    // The bindings in force for one logical device (its id from `list_devices`;
+    // omit or null for none), in the current layer state; replies `Reply::Bindings`.
+    GetBindings { device: Option<u32> },
+    // The last solved theme, as `theme_changed` publishes it (null until one is
+    // solved or when `[theme]` is off); replies `Reply::Theme`.
+    GetTheme,
+    // The peripheral addons Rubix is connected to and their devices, controls and current
+    // values, as the device-control protocol describes them (docs/specs/device-control.md);
+    // replies `Reply::DeviceControls`. Read only: set controls with a `DeviceControl`
+    // action, or talk to the addon's own socket.
+    ListDeviceControls,
+    // rubixInput's calls (see docs/rubixInput.md, "Contract"). Every action with its
+    // parameter kind; replies `Reply::Actions`.
+    ListActions,
+    // A device's profile layout; replies `Reply::DeviceSchematic`, or an error for an unknown id.
+    GetDeviceSchematic { device: u32 },
+    // A device's profile as editable data plus where it came from; replies `Reply::DeviceProfile`.
+    GetDeviceProfile { device: u32 },
+    // Write the device's user profile file and reload profiles; replies `Reply::WriteResult`.
+    SetDeviceProfile { device: u32, profile: crate::device_profile::ProfileData, file: Option<String> },
+    // Remove the device's user profile file (built-in takes over); replies `Reply::WriteResult`.
+    DeleteDeviceProfile { device: u32 },
+    // Everything bound to one key, with where each binding lives; replies `Reply::KeyBindings`.
+    // `physical` is the key as pressed, `key` after remapping (default: `physical`), `sym` the
+    // unmodified keysym name when chords for it may be written that way, `button` a pointer button.
+    GetKeyBindings { device: Option<u32>, physical: String, key: Option<String>, sym: Option<String>, #[serde(default)] button: bool },
+    // Write one binding. `trigger` is the TOML key (a row's `trigger`); `target` its table and file
+    // when it exists (a row's `source`), else the device's default table is used and `new_file`
+    // may name a file to create. Replies `Reply::WriteResult`.
+    SetBinding { device: Option<u32>, trigger: String, actions: Vec<NavAction>, target: Option<crate::input_ipc::Target>, new_file: Option<String> },
+    // Remove one TOML key from a table. Replies `Reply::WriteResult`.
+    ClearBinding { trigger: String, target: crate::input_ipc::Target },
+    // Write a remap, modifier role or typing key (`group` Remap, Role or Typing) as raw JSON. Replies `Reply::WriteResult`.
+    SetEntry { device: Option<u32>, group: crate::learn_rows::Group, trigger: String, value: serde_json::Value, target: Option<crate::input_ipc::Target>, new_file: Option<String> },
+    // One per-key analog knob (`hold_ms` or `hysteresis`); `value: null` removes it. Replies `Reply::WriteResult`.
+    SetAnalogKnob { key: String, knob: String, value: Option<u64>, new_file: Option<String> },
+    // Swallow the next key or button press from any device and report it in `Reply::CaptureResult`.
+    CaptureNextKey { timeout_ms: Option<u64>, #[serde(default)] persistent: bool, #[serde(default)] chord: bool },
+    CancelCapture,
+    // Replace this client's live input subscription: key edges of `devices`, depth of one key.
+    SubscribeInput { #[serde(default)] devices: Vec<u32>, depth: Option<DepthWatch> },
+}
+
+#[derive(Deserialize)]
+struct DepthWatch {
+    device: Option<u32>,
+    key: String,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Reply {
+    Devices { devices: Vec<crate::devices::DeviceView> },
+    Layers { layers: Vec<LayerView> },
+    Bindings { device: Option<u32>, layers: Vec<String>, bindings: Vec<crate::input_bindings::BindingView> },
+    Theme { theme: Option<serde_json::Value> },
+    DeviceControls { addons: Vec<AddonView> },
+    Event(EventLine),
+    Actions { actions: Vec<crate::input_ipc::ActionView> },
+    DeviceSchematic(crate::input_ipc::SchematicView),
+    DeviceProfile(crate::input_ipc::DeviceProfileView),
+    KeyBindings(crate::input_ipc::KeyBindingsView),
+    WriteResult(crate::input_ipc::WriteReport),
+    CaptureArmed { timeout_ms: u64 },
+    CaptureResult(crate::input_ipc::CaptureOutcome),
+    Input(crate::input_ipc::InputEvt),
     State(StateSnapshot),
     // Struct variant (not a newtype-wrapping-a-Vec): internally-tagged
     // enums (`#[serde(tag = "type")]`) can only merge the tag into a
@@ -165,6 +245,12 @@ enum Reply {
     // physical chord it just saw, even unbound).
     Chord { chord: String, matched: bool, action: Option<NavAction> },
     Error { message: String },
+}
+
+#[derive(Serialize)]
+struct AddonView {
+    addon: String,
+    devices: Vec<rubix_device_kit::DeviceDescriptor>,
 }
 
 #[derive(Serialize)]
@@ -200,12 +286,51 @@ struct StateSnapshot {
     /// Who stamped that clock last: `"input"` (keyboard/pointer) or `"ipc"`
     /// (a `notify_activity` request).
     activity_source: ActivitySource,
+    /// Names of the binding layers currently on, highest precedence first.
+    active_layers: Vec<String>,
+    /// An ext-session-lock locker (e.g. swaylock) holds the session.
+    locked: bool,
+}
+
+/// A discrete state change pushed to `subscribe_events` clients as
+/// `{"type":"event","event":"<name>", ...}`.
+#[derive(Clone, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub(crate) enum IpcEvent {
+    /// The set of active binding layers changed; `layers` is highest precedence first.
+    LayersChanged { layers: Vec<String> },
+    /// A gesture or analog binding fired. `device` is the logical device id when
+    /// known; `gesture` is Tap, LongTap, DoubleTap, Press@N, Release@N or Hold@N.
+    BindingFired { device: Option<u32>, key: String, gesture: String, actions: Vec<NavAction> },
+    DeviceAdded { device: crate::devices::DeviceView },
+    DeviceRemoved { id: u32 },
+}
+
+#[derive(Serialize)]
+pub(crate) struct EventLine {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(flatten)]
+    event: IpcEvent,
+}
+
+#[derive(Serialize)]
+pub(crate) struct LayerView {
+    pub(crate) name: String,
+    pub(crate) priority: i32,
+    pub(crate) passthrough: bool,
+    pub(crate) active: bool,
+    /// Whether the layer's `when` matches right now (always false with no `when`).
+    pub(crate) automatic: bool,
+    /// A manual choice overriding `automatic`, until the condition next changes.
+    pub(crate) manual: Option<bool>,
 }
 
 #[derive(Serialize)]
 struct OutputPowerView {
     name: String,
     on: bool,
+    primary: bool,
 }
 
 #[derive(Serialize)]
@@ -238,11 +363,7 @@ struct WindowView {
 /// the window the user is really typing into.
 fn keyboard_focused_id(state: &RubixState) -> Option<u32> {
     let surface = state.seat.get_keyboard()?.current_focus()?.surface()?;
-    state
-        .windows
-        .iter()
-        .find(|(_, window)| window.wl_surface().is_some_and(|s| s.as_ref() == &surface))
-        .map(|(id, _)| *id)
+    state.window_id_for_surface(&surface)
 }
 
 fn build_snapshot(state: &RubixState) -> StateSnapshot {
@@ -261,6 +382,8 @@ fn build_snapshot(state: &RubixState) -> StateSnapshot {
             fullscreen_active: !state.fullscreen_windows.is_empty(),
             activity_idle_ms: state.last_activity.elapsed().as_millis() as u64,
             activity_source: state.last_activity_source,
+            active_layers: state.active_layer_names(),
+            locked: state.session_lock.is_locked(),
         };
     };
     let columns = monitor
@@ -293,6 +416,8 @@ fn build_snapshot(state: &RubixState) -> StateSnapshot {
         fullscreen_active: !state.fullscreen_windows.is_empty(),
         activity_idle_ms: state.last_activity.elapsed().as_millis() as u64,
         activity_source: state.last_activity_source,
+        active_layers: state.active_layer_names(),
+        locked: state.session_lock.is_locked(),
     }
 }
 
@@ -328,6 +453,18 @@ fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
     lines
 }
 
+fn error_reply(message: String) -> Reply {
+    Reply::Error { message }
+}
+
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // Safety: `cred` and `len` are valid for the call and `len` matches the buffer size.
+    let rc = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
+    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
 fn write_reply(stream: &mut UnixStream, reply: &Reply) -> std::io::Result<()> {
     let Ok(mut line) = serde_json::to_string(reply) else {
         return Ok(());
@@ -347,6 +484,9 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
                 data.dispatch_nav(action);
                 Reply::Ok
             }
+            Ok(Request::FocusWindow { .. }) if data.session_lock.is_locked() => {
+                Reply::Error { message: "session is locked".into() }
+            }
             Ok(Request::FocusWindow { id }) => {
                 if data.focus_window_by_id(id) {
                     Reply::Ok
@@ -358,6 +498,27 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
                 client.subscribed.set(true);
                 Reply::State(build_snapshot(data))
             }
+            Ok(Request::ListDevices) => Reply::Devices {
+                devices: data.devices.all().iter().map(crate::devices::DeviceView::from).collect(),
+            },
+            Ok(Request::ListLayers) => Reply::Layers { layers: data.layer_views() },
+            Ok(Request::SubscribeEvents) => {
+                client.events_subscribed.set(true);
+                data.ipc_events_wanted = true;
+                Reply::Ok
+            }
+            Ok(Request::GetBindings { device }) => {
+                let facts = crate::input_bindings::device_facts(&data.devices, device);
+                Reply::Bindings {
+                    device,
+                    layers: data.active_layer_names(),
+                    bindings: data.config.bindings.binding_views(&data.config.keybinds, facts.as_ref()),
+                }
+            }
+            Ok(Request::ListDeviceControls) => Reply::DeviceControls {
+                addons: data.device_controls.snapshot().into_iter().map(|(addon, devices)| AddonView { addon, devices }).collect(),
+            },
+            Ok(Request::GetTheme) => Reply::Theme { theme: data.last_theme_json.clone() },
             Ok(Request::SubscribeChords) => {
                 client.chords_subscribed.set(true);
                 Reply::Ok
@@ -370,13 +531,16 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
                 data.notify_activity(crate::state::ActivitySource::Ipc);
                 Reply::Ok
             }
-            Ok(Request::ScreenStatus) => Reply::ScreenStatus {
-                outputs: data
-                    .output_power_status()
-                    .into_iter()
-                    .map(|(name, off)| OutputPowerView { name, on: !off })
-                    .collect(),
-            },
+            Ok(Request::ScreenStatus) => {
+                let primary = data.primary_output_name();
+                Reply::ScreenStatus {
+                    outputs: data
+                        .output_power_status()
+                        .into_iter()
+                        .map(|(name, off)| OutputPowerView { primary: primary.as_deref() == Some(name.as_str()), name, on: !off })
+                        .collect(),
+                }
+            }
             Ok(Request::SetWallpaper { path, output }) => {
                 match data.wallpaper.set(output.as_deref(), std::path::Path::new(&path)) {
                     Ok(()) => {
@@ -413,6 +577,47 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
                     },
                 }
             }
+            Ok(Request::ListActions) => Reply::Actions { actions: crate::input_ipc::action_catalog() },
+            Ok(Request::GetDeviceSchematic { device }) => data.ipc_schematic(device).map_or_else(error_reply, Reply::DeviceSchematic),
+            Ok(Request::GetDeviceProfile { device }) => data.ipc_device_profile(device).map_or_else(error_reply, Reply::DeviceProfile),
+            Ok(Request::SetDeviceProfile { device, profile, file }) => {
+                data.ipc_set_device_profile(device, profile, file.as_deref()).map_or_else(error_reply, Reply::WriteResult)
+            }
+            Ok(Request::DeleteDeviceProfile { device }) => data.ipc_delete_device_profile(device).map_or_else(error_reply, Reply::WriteResult),
+            Ok(Request::GetKeyBindings { device, physical, key, sym, button }) => data
+                .ipc_key_bindings(device, &physical, key.as_deref(), sym.as_deref(), button)
+                .map_or_else(error_reply, Reply::KeyBindings),
+            Ok(Request::SetBinding { device, trigger, actions, target, new_file }) => {
+                data.ipc_set_binding(device, &trigger, &actions, target, new_file.as_deref()).map_or_else(error_reply, Reply::WriteResult)
+            }
+            Ok(Request::ClearBinding { trigger, target }) => data.ipc_clear_binding(&trigger, &target).map_or_else(error_reply, Reply::WriteResult),
+            Ok(Request::SetEntry { device, group, trigger, value, target, new_file }) => {
+                data.ipc_set_entry(device, group, &trigger, value, target, new_file.as_deref()).map_or_else(error_reply, Reply::WriteResult)
+            }
+            Ok(Request::SetAnalogKnob { key, knob, value, new_file }) => {
+                data.ipc_set_analog_knob(&key, &knob, value, new_file.as_deref()).map_or_else(error_reply, Reply::WriteResult)
+            }
+            Ok(Request::CaptureNextKey { timeout_ms, persistent, chord }) => data.capture_arm(client.id, client.pid, timeout_ms, persistent, chord).map_or_else(error_reply, |timeout_ms| Reply::CaptureArmed { timeout_ms }),
+            Ok(Request::CancelCapture) => {
+                data.capture_cancel(client.id);
+                Reply::Ok
+            }
+            Ok(Request::SubscribeInput { devices, depth }) => {
+                let depth = match depth.map(|w| crate::evdev_keys::key_code(&w.key).map(|code| (w.device.unwrap_or(0), code)).ok_or(w.key)) {
+                    Some(Err(key)) => {
+                        let reply = Reply::Error { message: format!("unknown key '{key}'") };
+                        if write_reply(&mut client.stream, &reply).is_err() {
+                            return false;
+                        }
+                        continue;
+                    }
+                    Some(Ok(pair)) => Some(pair),
+                    None => None,
+                };
+                let mut sub = client.input.borrow_mut();
+                *sub = crate::input_ipc::InputSub::new(devices.into_iter().collect(), depth);
+                Reply::Ok
+            }
             Err(e) => Reply::Error { message: e.to_string() },
         };
         if write_reply(&mut client.stream, &reply).is_err() {
@@ -420,6 +625,16 @@ fn handle_lines(client: &mut ClientIo, data: &mut RubixState) -> bool {
         }
     }
     true
+}
+
+/// Write `reply` as one line to every client `wanted` selects, dropping the ones whose
+/// socket fails.
+fn send_to(clients: &mut Vec<ClientEntry>, wanted: impl Fn(&ClientEntry) -> bool, reply: &Reply) {
+    let Ok(mut line) = serde_json::to_string(reply) else {
+        return;
+    };
+    line.push('\n');
+    clients.retain_mut(|client| !wanted(client) || client.write_stream.write_all(line.as_bytes()).is_ok());
 }
 
 /// Broadcast one freshly-built snapshot to every subscribed client. Called
@@ -432,17 +647,7 @@ pub(crate) fn broadcast_snapshot(state: &RubixState, registry: &ClientRegistry) 
     if !clients.iter().any(|c| c.subscribed.get()) {
         return;
     }
-    let snapshot = build_snapshot(state);
-    let Ok(mut line) = serde_json::to_string(&Reply::State(snapshot)) else {
-        return;
-    };
-    line.push('\n');
-    clients.retain_mut(|client| {
-        if !client.subscribed.get() {
-            return true;
-        }
-        client.write_stream.write_all(line.as_bytes()).is_ok()
-    });
+    send_to(&mut clients, |c| c.subscribed.get(), &Reply::State(build_snapshot(state)));
 }
 
 /// Push the freshly solved theme to every subscriber, out of band from the
@@ -453,17 +658,7 @@ pub(crate) fn broadcast_theme_changed(registry: &ClientRegistry, theme: &serde_j
     if !clients.iter().any(|c| c.subscribed.get()) {
         return;
     }
-    let reply = Reply::ThemeChanged { theme: theme.clone() };
-    let Ok(mut line) = serde_json::to_string(&reply) else {
-        return;
-    };
-    line.push('\n');
-    clients.retain_mut(|client| {
-        if !client.subscribed.get() {
-            return true;
-        }
-        client.write_stream.write_all(line.as_bytes()).is_ok()
-    });
+    send_to(&mut clients, |c| c.subscribed.get(), &Reply::ThemeChanged { theme: theme.clone() });
 }
 
 /// Push one resolved chord to every `subscribe_chords` client, out of band
@@ -478,15 +673,68 @@ pub(crate) fn broadcast_chord(registry: &ClientRegistry, chord: &str, action: Op
         return;
     }
     let reply = Reply::Chord { chord: chord.to_string(), matched: action.is_some(), action: action.cloned() };
-    let Ok(mut line) = serde_json::to_string(&reply) else {
+    send_to(&mut clients, |c| c.chords_subscribed.get(), &reply);
+}
+
+/// Whether any client is subscribed to state events.
+pub(crate) fn events_wanted(registry: &ClientRegistry) -> bool {
+    registry.borrow().iter().any(|c| c.events_subscribed.get())
+}
+
+/// Push queued state events to every `subscribe_events` client, one line each,
+/// in order. Called once per loop cycle with `RubixState::pending_ipc_events`.
+pub(crate) fn broadcast_events(registry: &ClientRegistry, events: Vec<IpcEvent>) {
+    let mut clients = registry.borrow_mut();
+    if !clients.iter().any(|c| c.events_subscribed.get()) {
         return;
-    };
-    line.push('\n');
+    }
+    for event in events {
+        send_to(&mut clients, |c| c.events_subscribed.get(), &Reply::Event(EventLine { kind: "event", event }));
+    }
+}
+
+/// Deliver a capture outcome to the client that armed it.
+pub(crate) fn send_capture_results(registry: &ClientRegistry, results: Vec<(u64, crate::input_ipc::CaptureOutcome)>) {
+    let mut clients = registry.borrow_mut();
+    for (id, outcome) in results {
+        let reply = Reply::CaptureResult(outcome);
+        let Ok(mut line) = serde_json::to_string(&reply) else { continue };
+        line.push('\n');
+        clients.retain_mut(|c| c.id != id || c.write_stream.write_all(line.as_bytes()).is_ok());
+    }
+}
+
+/// What `subscribe_input` clients want right now: key-edge devices and depth keys, for
+/// `RubixState::input_ipc` to pre-filter on.
+pub(crate) fn input_watch(registry: &ClientRegistry) -> (std::collections::HashSet<u32>, std::collections::HashSet<(u32, u16)>) {
+    let mut devices = std::collections::HashSet::new();
+    let mut depth = std::collections::HashSet::new();
+    for client in registry.borrow().iter() {
+        let sub = client.input.borrow();
+        devices.extend(sub.devices.iter().copied());
+        depth.extend(sub.depth);
+    }
+    (devices, depth)
+}
+
+/// Route queued input lines to each `subscribe_input` client (see `InputSub::route`), and send
+/// any depth sample the rate limit held back that is now due. Called every loop cycle.
+pub(crate) fn broadcast_input(registry: &ClientRegistry, events: Vec<crate::input_ipc::InputEvt>) {
+    let mut clients = registry.borrow_mut();
+    if !clients.iter().any(|c| c.input.borrow().active()) {
+        return;
+    }
+    let now = std::time::Instant::now();
     clients.retain_mut(|client| {
-        if !client.chords_subscribed.get() {
-            return true;
-        }
-        client.write_stream.write_all(line.as_bytes()).is_ok()
+        let mut sub = client.input.borrow_mut();
+        let mut lines: Vec<_> = events.iter().filter_map(|e| sub.route(e, now)).collect();
+        lines.extend(sub.flush(now));
+        drop(sub);
+        lines.into_iter().all(|evt| {
+            let Ok(mut line) = serde_json::to_string(&Reply::Input(evt)) else { return true };
+            line.push('\n');
+            client.write_stream.write_all(line.as_bytes()).is_ok()
+        })
     });
 }
 
@@ -502,17 +750,7 @@ pub(crate) fn broadcast_config_errors(registry: &ClientRegistry, messages: &[Str
     if !clients.iter().any(|c| c.subscribed.get()) {
         return;
     }
-    let reply = Reply::ConfigError { messages: messages.to_vec() };
-    let Ok(mut line) = serde_json::to_string(&reply) else {
-        return;
-    };
-    line.push('\n');
-    clients.retain_mut(|client| {
-        if !client.subscribed.get() {
-            return true;
-        }
-        client.write_stream.write_all(line.as_bytes()).is_ok()
-    });
+    send_to(&mut clients, |c| c.subscribed.get(), &Reply::ConfigError { messages: messages.to_vec() });
 }
 
 /// Read every available byte off `client`'s socket without blocking. Returns
@@ -607,18 +845,25 @@ pub fn init_ipc(
                         next_id.set(id + 1);
                         let subscribed = Rc::new(Cell::new(false));
                         let chords_subscribed = Rc::new(Cell::new(false));
+                        let events_subscribed = Rc::new(Cell::new(false));
+                        let input = Rc::new(RefCell::new(crate::input_ipc::InputSub::default()));
                         registry_for_accept.borrow_mut().push(ClientEntry {
                             id,
                             write_stream,
                             subscribed: subscribed.clone(),
                             chords_subscribed: chords_subscribed.clone(),
+                            events_subscribed: events_subscribed.clone(),
+                            input: input.clone(),
                         });
                         let client_io = ClientIo {
                             id,
+                            pid: peer_pid(&stream),
                             stream,
                             buf: Vec::new(),
                             subscribed,
                             chords_subscribed,
+                            events_subscribed,
+                            input,
                             registry: registry_for_accept.clone(),
                         };
                         let insert = accept_handle.insert_source(
@@ -630,6 +875,7 @@ pub fn init_ipc(
                                 let eof = read_available(client);
                                 let ok = handle_lines(client, data);
                                 if eof || !ok {
+                                    data.capture_client_gone(client.id);
                                     client.registry.borrow_mut().retain(|c| c.id != client.id);
                                     return Ok(PostAction::Remove);
                                 }
@@ -684,6 +930,17 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn input_requests_and_replies_use_the_documented_shapes() {
+        let line = r#"{"type":"set_binding","device":1,"trigger":"1:Tap","actions":["ToggleMap",{"Spawn":"kitty"}],"target":null,"new_file":null}"#;
+        assert!(matches!(serde_json::from_str::<Request>(line), Ok(Request::SetBinding { .. })));
+        let line = r#"{"type":"subscribe_input","devices":[1],"depth":{"device":1,"key":"1"}}"#;
+        assert!(matches!(serde_json::from_str::<Request>(line), Ok(Request::SubscribeInput { .. })));
+        let evt = crate::input_ipc::InputEvt::Depth { device: Some(1), key: "1".into(), code: 2, depth: 7 };
+        let json = serde_json::to_string(&Reply::Input(evt)).unwrap();
+        assert!(json.contains(r#""type":"input""#) && json.contains(r#""event":"depth""#), "{json}");
     }
 
     #[test]

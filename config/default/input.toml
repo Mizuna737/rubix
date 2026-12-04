@@ -28,6 +28,317 @@ focus_follows_mouse = false
 # visible area on any output (e.g. rotated off-screen under the cube).
 mouse_follows_focus = false
 
+# Key remaps: change which key a device's key is, before XKB, so clients and the
+# keybinds below see the remapped key (and a remapped modifier is a real one).
+# Names are evdev key names without the KEY_ prefix, case-insensitive: capslock,
+# leftalt, grave, f13. Resolution is one step, never chained. Per key, a
+# [remap.device."vendor:product"] table (hex ids) wins over a
+# [remap.device."name:<substring>"] table, which wins over [remap.global]; a
+# device entry mapping a key to itself opts that device out of a global remap.
+# Hot reloadable; a key held across a reload is still released as the key that
+# was pressed. Shipped empty.
+#
+# [remap.global]
+# capslock = "grave"
+#
+# [remap.device."1532:0244"]
+# leftalt = "leftshift"
+
+# Per-device keybinds: a [keybinds.device."<selector>"] table binds keys from
+# one device only, using exactly the chord syntax and values of [keybinds]
+# below. Selectors: "vendor:product" (hex), "name:<substring>" (case-insensitive),
+# or a device profile's display name (see devices/). For one trigger the most
+# specific matching table wins (vendor:product, then name:, then profile name),
+# and any device table beats the global [keybinds]. Chords are matched on the
+# key after [remap], so these bind the key a client would see.
+#
+# [keybinds.device."1532:0244"]
+# "Alt+h" = "FocusWindowRight"
+#
+# A binding may also be a table carrying a description (for a later cheat sheet
+# and learn UI): { action = "StackNext", description = "next in stack" }; action
+# takes the same value forms as a bare binding (name, { Spawn = "cmd" }, list).
+#
+# Gestures (opt in, per key): a key becomes a gesture key by being bound with a
+# ":Gesture" suffix, or by being declared a virtual modifier. Gesture keys are
+# named by evdev key name, as in [remap] (f17, capslock, leftmeta), not by keysym.
+#   "F17:Tap"        released within long_tap_ms, nothing else pressed meanwhile
+#   "F17:LongTap"    released after long_tap_ms, nothing else pressed meanwhile
+#   "F17:DoubleTap"  two taps, the second pressed within double_tap_ms of the first
+# Hold is a virtual modifier: declare which keys act as which named modifier,
+#   [modifiers]
+#   "F17" = "M5"
+# and use the name like Super/Alt in any chord or gesture trigger, e.g.
+# "M5+Super+x" or "M5+F18:Tap". Any other input while the key is down (a key, a
+# click, a scroll, a drag) makes it a hold: that input sees M5 active, and the
+# key's own tap/long-tap/double-tap do not fire. Virtual modifiers combine with
+# each other and with real ones; like real modifiers they must match exactly
+# ("Alt+x" does not fire while M5 is held). A name is letters, digits and
+# underscores, and may not be Super/Alt/Ctrl/Shift or their aliases; several keys
+# may share one name. [modifiers] roles apply to every device; a
+# [modifiers.device."<selector>"] table (same selectors and precedence as the
+# keybind tables) gives one device its own roles, winning over the global table
+# for the keys it lists. A name declared only in a device table is usable in any
+# binding.
+#
+#   [modifiers.device."name:tartarus"]
+#   "f13" = "M5"
+#
+# A role can also hold a real modifier at the seat, so the key is a real Super
+# (or Alt/Ctrl/Shift) for keyboard chords, pointer bindings and the client:
+#   [modifiers]
+#   "5" = { name = "M5", also = "Super" }
+# The real modifier goes down with the first other input while the key is held
+# (not on a bare tap) and up when the key is released, on a config reload or on
+# a layer change. A binding may be written either way while it is held:
+# "M5+Return" or "Super+Return" both fire.
+#
+# Analog depth (batch 8): a device that reports key depth as ABS axes (an analog
+# keypad's addon exposes them on a uinput device) is read by Rubix directly,
+# since libinput ignores axis-only devices. The device's profile (see devices/)
+# maps each axis to a key with an [[axis]] entry; the axis range is scaled to
+# 0..100 depth. Bind actuation points with a Press@N / Release@N suffix, in any
+# keybinds table, layer or device table, with the usual modifiers and values:
+#   "1:Press@30"    = "FocusWindowLeft"       fires once when depth rises to 30
+#   "1:Press@70"    = { Spawn = "notify-send deep" }   a second point on the same key
+#   "1:Release@30"  = "FocusWindowRight"      fires once when depth falls below 30
+#   "M5+1:Press@50" = ["StackNext", "FocusWindowRight"]  virtual modifiers work; lists fall through
+# A fast press that passes several points fires them lowest first; a release
+# fires highest first. Hysteresis keeps jitter from repeating a fire: Press@N
+# fires again only after depth has fallen below N minus hysteresis; Release@N
+# only after depth has risen to N plus hysteresis. A passthrough layer suppresses
+# analog bindings below it like any other binding. A device's analog key is
+# independent of its digital one: "1:Press@30" and "1:Tap" are separate triggers.
+# Depth-qualified gestures (batch 9): Tap, LongTap and DoubleTap take an @N suffix
+# (1..100) on a key that has an axis. The deepest depth reached during the press
+# picks the binding: the highest N not above it, else the plain one.
+#   "1:Tap"         = "StackNext"             light press (and the fallback)
+#   "1:Tap@40"      = "StackPrev"             peak reached 40 or more
+#   "1:Tap@80"      = "ToggleMaximize"        peak reached 80 or more
+#   "1:LongTap@60"  = "ToggleStack"           held past long_tap_ms, peak 60+
+#   "1:DoubleTap@50" = "Quit"                 both taps reached 50 (the shallower counts)
+# Keys without an axis ignore @N bindings (learn mode marks them).
+# Hold at depth: "KEY:Hold@N" (N 1..100) fires once per press when depth has
+# stayed at or above N for hold_ms. A sensor that saturates at 100 reads a quick
+# firm tap and a deliberate deep push alike; dwell time tells them apart.
+#   "w:Hold@95"     = "MoveFocusedWindowUp"   deep push held for hold_ms
+# Dipping below N minus hysteresis restarts the dwell; jitter just under N does
+# not. When it fires the press is spent: that key's Tap, LongTap and DoubleTap
+# (and their @N forms) do not also fire on release. Press@N / Release@N points
+# on the same key are independent. With several Hold@N on one key only the
+# deepest one the key is dwelling at can fire (a shallower one waits for it),
+# once per press.
+#   [analog]
+#   hysteresis = 5                 percent of travel (default 5)
+#   hold_ms = 150                  dwell for Hold@N, milliseconds (default 150)
+#   [analog.key."1"]
+#   hysteresis = 10                this key only
+#   hold_ms = 250                  this key only
+# Needs read access to the device node, which Rubix gets through the session
+# (logind/seatd) like libinput does; under the nested winit backend it opens
+# /dev/input/eventN directly.
+#
+# Device profile mapping, in ~/.config/rubix/devices/<anything>.toml:
+#   ids = ["1209:7a11"]
+#   name = "Analog Test"
+#   [[axis]]
+#   code = 0        # evdev ABS code (0 = ABS_X)
+#   key = "1"       # the profile key whose depth it carries
+# tools/analogTestDevice.py makes a fake device that ramps an axis.
+
+# Pointer bindings use the same tables, values and modifiers (real and virtual):
+# the last token names a pointer trigger instead of a key.
+#   ScrollUp ScrollDown ScrollLeft ScrollRight
+#       One action per wheel notch (high-resolution wheels accumulate to a full
+#       notch; finger and continuous scrolling counts one notch per
+#       [gestures] scroll_distance). A bound direction is consumed; unbound
+#       directions, and scrolling with other modifiers, reach the client as usual.
+#   LeftClick RightClick MiddleClick SideClick ExtraClick (Middle, Side and
+#   Extra also work bare), or a raw evdev button name such as btn_forward
+#       Fires on press, on the window under the pointer (which takes focus
+#       first); the matching release is consumed too. A bare LeftClick would
+#       take every left click, so give it a modifier. Bare "Left" and "Right"
+#       always mean the arrow keys, hence the Click suffix. When a click and a
+#       drag are bound to the same button and modifiers, the drag wins whenever a
+#       window is under the pointer.
+#   LeftDrag RightDrag MiddleDrag SideDrag ExtraDrag
+#       Press over a window to start dragging it; the value must be SwapWindow
+#       or MoveWindow (a list may fall through, but needs one of them). A ghost
+#       outline follows the pointer and the drop target is highlighted. Drop
+#       on another window: SwapWindow trades places with it, MoveWindow joins its
+#       group. Drop on an empty group (a visible column with nothing in it): the
+#       window moves there. Escape, or a drop on nothing or on the window's own
+#       spot, cancels. Only windows in the grid drag (not fullscreen ones), and
+#       moves stay within one monitor (swaps may cross monitors).
+#   "M5+ScrollDown" = "StackNextWrapping"
+#   "Super+Middle"  = "ToggleMaximize"
+#   "M5+LeftDrag"   = "SwapWindow"
+# Over a bar module a pointer binding only applies while a real or virtual
+# modifier is held; plain clicks and scrolls there keep their module behavior.
+# While a menu, the map or another drag owns the pointer, nothing here fires.
+# With none bound, pointer input is untouched. The actions StackNextWrapping and
+# StackPrevWrapping step through a stack like StackNext/StackPrev but wrap around
+# at either end; they do not apply to an unstacked group, so a list falls through.
+#
+# A key only waits for what it is bound to: a tap fires on release with no
+# delay unless the key also has a ":DoubleTap" binding, in which case it waits
+# out double_tap_ms (another input arriving first settles it as a tap at once).
+# Long tap is decided at release. Keys with no gesture binding and no modifier
+# role are never delayed or swallowed, and plain press bindings fire on press as
+# before. A gesture key is always consumed (never forwarded to clients), also
+# when no binding applies to what was done with it (say, a long press with only
+# ":Tap" bound -- except that a press held past long_tap_ms with no ":LongTap"
+# bound counts as a tap): it is Rubix's key. Its plain "F17" binding is never
+# consulted, and a config that binds one is warned about at load.
+# Thresholds, in milliseconds, with per-key overrides; picked up on the key's
+# next press. A config reload drops gestures in flight: held virtual modifiers
+# are released, a tap waiting on a double-tap window does not fire, and a key
+# still physically down stays consumed until released.
+#
+# [gestures]
+# long_tap_ms = 250
+# double_tap_ms = 200
+# [gestures.key."f17"]
+# long_tap_ms = 400
+# [gestures.device."1532:0244"]      # same selectors as [keybinds.device."..."]
+# long_tap_ms = 220                  # per field: key override, then device, then global
+# scroll_distance = 30      # finger/continuous scroll that counts as one notch
+#
+# Typing keys: tap/hold that is safe on letters and numbers. A gesture key is
+# decided on release, which would delay every keystroke and kill key repeat; a
+# typing key is decided as typing allows. Opt in per key, per device:
+#   [typing]
+#   tapping_term_ms = 150   # held this long (alone) = hold      (hold keys)
+#   long_ms = 200           # held this long (alone) = alternate (long keys)
+#   streak_ms = 100         # pressed this soon after any key press = plain tap, undelayed
+#   dwell_ms = 0            # a hold key must be down this long before another key's quick press-and-release turns it into a hold (0 = at once; a value at or above the tapping term makes quick overlaps always type both keys)
+#   [typing.device."3554:fa09"]       # same selectors as [keybinds.device."..."]
+#   a = { hold = "Shift" }                          # hold key: tap types a, hold is Shift
+#   f = { hold = "Alt", tapping_term_ms = 200 }
+#   j = { hold = "Ctrl", dwell_ms = 60 }            # fast overlaps under 60ms type j and the other key
+#   x = { long = "Control+x", streak_ms = 150 }     # long key: tap types x, long press sends Ctrl+x
+#   "1" = { long = "f1", long_ms = 200 }
+#   q = {}                                          # explicitly plain (shadows another table)
+# [typing.global] applies to every device; a device table wins per key. Layers
+# take [layer.<name>.typing.global] and .device tables; a passthrough layer
+# switches every typing key below it off. Names are evdev key names. `hold` is
+# Super/Alt/Ctrl/Shift or a key name; `long` is an EmitKey chord. Pick one per key.
+# Resolution (QMK "permissive hold" with a tapping term, keyd overloadi's idle time):
+#   * a typing key pressed within streak_ms of the previous key press types
+#     at once: no delay, and a held key autorepeats (the client repeats from the
+#     held press);
+#   * otherwise its press is withheld and later keys are buffered, in order:
+#       hold key: another key pressed AND released while it is down, or held
+#         past tapping_term_ms, or any click/scroll/drag = hold (the modifier
+#         goes down before the buffered keys); released first = tap (types,
+#         then the buffered keys: a quick roll types in order);
+#       long key: a second key going down = tap, in order; held past long_ms =
+#         the alternate chord, once; released earlier = tap.
+# A withheld tap is delivered as press then release at decision time, so a
+# typing key pressed after a pause cannot autorepeat while it is still undecided
+# (it becomes a hold or an alternate instead); fast typing is covered by the
+# streak. Do not also bind a typing key as a gesture key. A reload or layer
+# change settles the undecided key as a tap and lets held modifiers go.
+#
+# [keybinds]
+# "F17:Tap" = { action = { Spawn = "rofi -show drun" }, description = "launcher" }
+# "F17:DoubleTap" = "ToggleMap"
+# "M5+Alt+h" = "MoveActiveColumnLeft"
+
+# ---- Emitting keys ---------------------------------------------------------
+# { EmitKey = "grave" } or { EmitKey = "Control+x" } types a key into the focused
+# client: Super/Alt/Ctrl/Shift, then one evdev key name (as in [remap]); press and
+# release, modifiers already held are left alone. It never re-enters the bindings.
+# { EmitKey = "enter" } on "MiddleClick" is how a wheel click becomes Enter.
+# NoOp does nothing: it binds a gesture key (or click) so the key is consumed.
+# Tip: to keep Caps Lock from ever latching, remap it to an unused key (F24) and
+# bind that key's gestures.
+
+# ---- Peripheral addon controls ----------------------------------------------
+# { DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }
+# sets a control of a peripheral addon (tartarusControl, scimitarControl, ...) through
+# the device-control protocol; see docs/specs/input-bindings.md, "Device controls". `device`
+# and `control` are the ids an addon reports (`rubixDeviceCtl list`). `value` is a literal
+# for the control's kind (true, 800, "Static", "#ff0000", { tab = "#ff0000" }) or a keyword:
+# Toggle (Toggle), Next / Prev (Choice: cycle with wrap; Range: one step, clamped),
+# Invoke (Trigger). The action is not applicable while the addon is absent or the value
+# does not fit the control, so a fallback chain moves on to its next action.
+#
+# [keybinds]
+# "t20:LongTap" = { DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }
+# "Super+F9" = { DeviceControl = { device = "corsair_mouse", control = "dpi_stage", value = "Next" } }
+# "F13" = [{ DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }, "ToggleMap"]
+
+# ---- Layers ----------------------------------------------------------------
+# A layer is a named set of bindings and remaps laid over the defaults. Its
+# tables have the same shapes as their top-level namesakes, so there is no second
+# syntax to learn:
+#
+#   [layer.<name>]                        priority = 0, passthrough = false, when = [ ... ]
+#   [layer.<name>.keybinds]               chords, "key:Tap" gestures, pointer triggers
+#   [layer.<name>.keybinds.device."<selector>"]
+#   [layer.<name>.modifiers]              virtual-modifier roles (and .device."<selector>")
+#   [layer.<name>.remap.global]           remaps (and .remap.device."<selector>")
+#
+# While a layer is on, its bindings are consulted before the defaults, for every
+# trigger kind: chords, gestures, pointer bindings and modifier roles. Inside one
+# layer a device table beats the layer's own table (same selector rules as
+# [keybinds.device]). Anything the layer does not bind falls through to the next
+# layer, then the defaults, unless the layer is `passthrough`.
+#
+# Several layers can be on at once. Precedence, highest first: `priority` (bigger
+# wins; default 0), then the layer switched on most recently, then name. Layer
+# remaps stack the same way and then the global [remap].
+#
+# passthrough = true: a key the layer does not bind goes straight to the client.
+# Lower layers and the default bindings, gestures and modifier roles are skipped
+# entirely (a pointer binding too), so nothing steals a key from, say, a game.
+# Only what the layer itself declares stays live: an escape hatch. Remaps are not
+# bindings and keep applying.
+#
+# Automatic activation: `when` lists window conditions, evaluated against the
+# focused window; the layer is on while ANY entry matches (an entry's fields must
+# ALL match). The fields are the ones [[decoration.rule]] uses: app_id and title
+# (case-insensitive substrings) and effects_locked, plus fullscreen = true|false.
+# An entry with no fields would match every window, so it is reported at load and
+# dropped; a layer with no `when` is manual only; with no focused window, no `when` matches. Re-evaluated when focus,
+# fullscreen or lock state changes, when the focused window's title or app id
+# changes (only if some layer matches on one), and on config reload.
+#
+# Manual control: the actions ToggleLayer, EnableLayer and DisableLayer take the
+# layer's name, e.g. "Super+F9" = { ToggleLayer = "game" } (also over IPC:
+# {"type":"action","action":{"ToggleLayer":"game"}}). A manual choice overrides the
+# layer's automatic result until that result next changes, then automatic takes
+# over again; a layer with no `when` simply stays as last set. Switching a layer
+# on or off drops gestures in flight, exactly like a config reload: held virtual
+# modifiers are released and nothing half-finished fires.
+#
+# IPC: `list_layers` answers with every layer's state, and each state snapshot
+# carries `active_layers` (highest precedence first), pushed to subscribers
+# whenever it changes.
+#
+# Game mode: while a fullscreen window has focus, hand the keyboard and mouse to
+# it untouched. Keys the layer binds still work, so keep an escape hatch; the
+# layer's own chords are the only thing Rubix still looks at. Pair a manual
+# toggle with it if a windowed game needs the same treatment.
+#
+# [layer.game]
+# passthrough = true
+# priority = 100
+# when = [ { fullscreen = true } ]
+# [layer.game.keybinds]
+# "Super+F9" = { action = { DisableLayer = "game" }, description = "leave game mode until focus changes" }
+# "Super+Escape" = "RemoveWindow"
+#
+# Manual-only layer that rebinds a few keys while on:
+#
+# [layer.edit]
+# [layer.edit.keybinds]
+# "Alt+h" = "MoveFocusedWindowLeft"
+# "Alt+l" = "MoveFocusedWindowRight"
+# [keybinds]
+# "Super+F8" = { ToggleLayer = "edit" }
+
 # Keybinds map a chord to a NavAction variant. The value is the *exact* Rust
 # variant name -- serde deserializes it straight into the enum, so there is no
 # translation table in code. Chord syntax: modifier tokens (Super/Alt/Ctrl/Shift,
@@ -69,6 +380,11 @@ mouse_follows_focus = false
 # Rubix; the compositor grants it keyboard focus via layer-shell keyboard
 # interactivity (see focus_interactive_layer).
 "Super+space" = { Spawn = "rofi -show drun" }
+# Lock the screen. Rubix has no built-in locker; any ext-session-lock client
+# works. If the locker crashes the screen stays locked: switch to another VT,
+# then run `swaylock` there with the session's WAYLAND_DISPLAY and
+# XDG_RUNTIME_DIR to get a prompt back.
+# "Super+Ctrl+l" = { Spawn = "swaylock -f -c 000000" }
 # Audio. Bare XF86 media keysyms (resolved case-sensitively by xkb) reach the
 # compositor via libinput on the TTY; each Spawns a pactl command against the
 # default sink/source. The waybar volume module reacts on its own via `pactl
@@ -112,3 +428,50 @@ mouse_follows_focus = false
 # regardless of whether the client actually exits -- the escape hatch for a
 # dead or unresponsive window that would otherwise sit on screen forever.
 "Super+Escape" = "RemoveWindow"
+
+# Learn overlay: press any key or button on any device to see its picture and what
+# it does (tap, long tap, double tap, hold, analog points) in the current layer
+# state, with the table and file each binding comes from. Enter assigns the
+# highlighted slot (an action from a filterable list, a fallback chain, or a script;
+# for a Remap, Modifier or Typing row, the key to remap to, a modifier name and `also`,
+# or hold/long), Delete clears it, Escape steps back or closes. Needs [bar] enabled: the bar's popup
+# layer draws it. While it is open every device belongs to it. See input-bindings.md.
+# "Super+Alt+L" = "ToggleLearn"
+
+# [learn] is the overlay's look, all of it hot reloaded; these are the defaults.
+# Colors are "surface", a theme name (foreground, accent, muted, glow) or a hex color.
+# [learn]
+# output = "Pointer"          # "Pointer": the output the pointer is on; "All"
+# width = 0.8                 # panel size, fractions of the output
+# height = 0.75
+# align_x = 0.5               # 0 left/top .. 1 right/bottom, when the panel is smaller
+# align_y = 0.5
+# padding = 20
+# corner_radius = 14
+# border_width = 1
+# picture_fraction = 0.45     # share of the panel width given to the device picture
+# key_size = 56               # largest a schematic key unit grows to, px
+# key_gap = 5
+# key_radius = 7
+# row_padding = 5
+# max_rows = 10
+# font = "monospace"          # unset: the bar's font and size
+# font_size = 13
+# title_scale = 1.3
+# backdrop_color = "#000000"
+# backdrop_opacity = 0.55
+# panel_color = "surface"
+# border_color = "muted"
+# text_color = "foreground"
+# muted_color = "muted"
+# key_color = "muted"
+# key_opacity = 0.25
+# highlight_color = "accent"  # the pressed key, the cursor row and text fields
+# highlight_opacity = 0.3     # tint of the cursor row
+# role_color = "accent"       # the Remap, Modifier and Typing labels
+# meter_color = "accent"      # live depth bar on the selected analog key
+# meter_peak_color = "foreground"  # mark for the last press's peak depth
+# meter_thickness = 8         # bar thickness, px
+# remap_label = "Remap"       # what those three groups are called
+# modifier_label = "Modifier"
+# typing_label = "Typing"

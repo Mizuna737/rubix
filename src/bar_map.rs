@@ -17,7 +17,7 @@ use crate::bar_minimap::{cell_key, palette_color, FRAME_PAD};
 use crate::bar_modules::TextMetrics;
 use crate::bar_popup::{clamp_into, place_beside, MenuItem, MenuItemKind, MenuOutside, NavKey, PopupColors, MARGIN};
 use crate::bar_status::with_user_items;
-use crate::bar_scene::{AnimHint, BarScene, FontStyle, ItemKind, LocalRect, Rgba};
+use crate::bar_scene::{with_alpha, AnimHint, BarScene, FontStyle, ItemKind, LocalRect, Rgba};
 use crate::config::{BarMapConfig, BarMapKeys, BarMenuEntry, BarMinimapConfig, SearchSource};
 use crate::map_search::{self, ResultKind, SearchResult, SearchWindow};
 use crate::state::{PointerWarp, RubixState};
@@ -40,7 +40,9 @@ const MIN_TEXT_W: f32 = 24.0;
 const ROW_PAD_X: f32 = 6.0;
 /// Smallest icon drawn; below it the icon is dropped (the tooltip names the window).
 const MIN_ICON: f32 = 4.0;
-const ELLIPSIS: &str = "\u{2026}";
+use crate::text::truncate_to;
+#[cfg(test)]
+use crate::text::ELLIPSIS;
 
 const K_PANEL: u64 = 1 << 60;
 const K_WIN: u64 = 1 << 59;
@@ -916,30 +918,6 @@ fn layout_strip(p: &LayoutParams, rect: LocalRect, dir: Dir, sel: Option<Loc>) -
 
 // ---- text ----
 
-/// `text` cut with an ellipsis so it measures no wider than `max_w`.
-pub(crate) fn truncate_to(text: &str, max_w: f32, measure: &dyn Fn(&str) -> f32) -> String {
-    if measure(text) <= max_w {
-        return text.to_owned();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let build = |n: usize| {
-        let mut s: String = chars[..n].iter().collect();
-        s.truncate(s.trim_end().len());
-        s.push_str(ELLIPSIS);
-        s
-    };
-    let (mut lo, mut hi) = (0usize, chars.len());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if measure(&build(mid)) <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    build(lo)
-}
-
 fn row_label(info: Option<&WindowInfo>) -> String {
     let non_empty = |s: &Option<String>| s.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
     info.and_then(|i| non_empty(&i.title).or_else(|| non_empty(&i.app_id))).unwrap_or_else(|| "Untitled".to_owned())
@@ -1027,26 +1005,20 @@ impl SceneParams<'_> {
     }
 }
 
-fn alpha(mut c: Rgba, a: f32) -> Rgba {
-    c[3] *= a;
-    c
-}
-
 fn cell_rect(cells: &[(u64, LocalRect)], key: u64, fallback: LocalRect) -> LocalRect {
     cells.iter().find(|(k, _)| *k == key).map_or(fallback, |(_, r)| *r)
 }
 
 fn panel_kind(panel: &PanelLayout, colors: &PopupColors, fade: f32) -> ItemKind {
     if panel.filled {
-        ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: alpha(colors.text, 0.10 * fade), nits: None }
+        ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: with_alpha(colors.text, 0.10 * fade), nits: None }
     } else {
-        ItemKind::Outline { radii: [PANEL_RADIUS; 4], color: alpha(colors.text, 0.4 * fade), width: 1.0, nits: None }
+        ItemKind::Outline { radii: [PANEL_RADIUS; 4], color: with_alpha(colors.text, 0.4 * fade), width: 1.0, nits: None }
     }
 }
 
 fn background(scene: &mut BarScene, key: u64, rect: LocalRect, colors: &PopupColors, hint: AnimHint) {
-    scene.push_hinted(key, rect, ItemKind::Shape { radii: [MAP_RADIUS; 4], color: colors.surface, nits: None }, hint);
-    scene.push_hinted(key + 1, rect, ItemKind::Outline { radii: [MAP_RADIUS; 4], color: colors.border, width: 1.0, nits: None }, hint);
+    scene.push_panel(key, rect, MAP_RADIUS, colors.surface, colors.border, hint);
 }
 
 pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
@@ -1076,7 +1048,7 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
             grid.push(
                 K_STACK | panel.key,
                 LocalRect::new(panel.rect.x - grow, panel.rect.y - grow, panel.rect.w + 2.0 * grow, panel.rect.h + 2.0 * grow),
-                ItemKind::Outline { radii: [PANEL_RADIUS + grow; 4], color: alpha(colors.accent, 0.8 * p.panel_fade(panel)), width: 1.0, nits: None },
+                ItemKind::Outline { radii: [PANEL_RADIUS + grow; 4], color: with_alpha(colors.accent, 0.8 * p.panel_fade(panel)), width: 1.0, nits: None },
             );
         }
     }
@@ -1084,7 +1056,7 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
         grid.push_hinted(
             K_GROUP_SEL,
             panel.rect,
-            ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: alpha(colors.accent, 0.35 * p.panel_fade(panel)), nits: None },
+            ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: with_alpha(colors.accent, 0.35 * p.panel_fade(panel)), nits: None },
             AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() },
         );
     }
@@ -1103,7 +1075,7 @@ pub(crate) fn map_scene(p: &SceneParams) -> BarScene {
         s.push_hinted(
             K_STRIP,
             strip.rect,
-            ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: alpha(colors.text, 0.10), nits: None },
+            ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: with_alpha(colors.text, 0.10), nits: None },
             grow(p.anchor),
         );
         let font = FontStyle { family: colors.font.family.clone(), size: colors.font.size };
@@ -1137,7 +1109,7 @@ fn search_scene(scene: &mut BarScene, panel: &SearchPanel, view: &SearchView, p:
     let snap = AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() };
     background(scene, K_SEARCH, panel.rect, colors, AnimHint::default());
     let f = panel.field;
-    scene.push_hinted(K_SEARCH + 2, f, ItemKind::Shape { radii: [ROW_RADIUS; 4], color: alpha(colors.text, 0.10), nits: None }, snap);
+    scene.push_hinted(K_SEARCH + 2, f, ItemKind::Shape { radii: [ROW_RADIUS; 4], color: with_alpha(colors.text, 0.10), nits: None }, snap);
     let line_h = p.text.measure("Ag", &colors.font).1;
     let ty = f.y + (f.h - line_h) / 2.0;
     let max_w = (f.w - 2.0 * SIDE_PAD_X - 2.0).max(1.0);
@@ -1161,7 +1133,7 @@ fn search_scene(scene: &mut BarScene, panel: &SearchPanel, view: &SearchView, p:
     }
     scene.push_hinted(K_SEARCH + 4, LocalRect::new(caret_x + 1.0, ty, 1.5, line_h), ItemKind::Shape { radii: [0.0; 4], color: colors.accent, nits: None }, snap);
     if let Some(r) = panel.rows.get(view.sel) {
-        scene.push_hinted(K_SEARCH + 5, *r, ItemKind::Shape { radii: [ROW_RADIUS; 4], color: alpha(colors.accent, 0.35), nits: None }, snap);
+        scene.push_hinted(K_SEARCH + 5, *r, ItemKind::Shape { radii: [ROW_RADIUS; 4], color: with_alpha(colors.accent, 0.35), nits: None }, snap);
     }
     let icon_size = p.cfg.icon_size.min(panel.rows.first().map_or(p.cfg.icon_size, |r| r.h - 4.0)).max(1.0);
     for (i, (result, r)) in view.results.iter().zip(&panel.rows).enumerate() {
@@ -1190,7 +1162,7 @@ fn side_panel_scene(scene: &mut BarScene, sp: &SidePanel, p: &SceneParams, hint:
         scene.push_hinted(
             K_SIDE + 2,
             LocalRect::new(r.x + 3.0, r.y, r.w - 6.0, r.h),
-            ItemKind::Shape { radii: [ROW_RADIUS; 4], color: alpha(colors.accent, 0.35), nits: None },
+            ItemKind::Shape { radii: [ROW_RADIUS; 4], color: with_alpha(colors.accent, 0.35), nits: None },
             AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() },
         );
     }
@@ -1200,7 +1172,7 @@ fn side_panel_scene(scene: &mut BarScene, sp: &SidePanel, p: &SceneParams, hint:
             scene.push(
                 key,
                 LocalRect::new(r.x + SIDE_PAD_X, r.y + r.h / 2.0, r.w - 2.0 * SIDE_PAD_X, 1.0),
-                ItemKind::Shape { radii: [0.0; 4], color: alpha(colors.border, 0.6), nits: None },
+                ItemKind::Shape { radii: [0.0; 4], color: with_alpha(colors.border, 0.6), nits: None },
             );
             continue;
         }
@@ -1232,21 +1204,21 @@ fn window_row(scene: &mut BarScene, p: &SceneParams, row: &RowLayout, fade: f32,
         scene.push(
             base | 4,
             LocalRect::new(r.x + 1.0, r.y + 1.0, (r.w - 2.0).max(1.0), (r.h - 2.0).max(1.0)),
-            ItemKind::Shape { radii: [TILE_RADIUS; 4], color: alpha(colors.text, 0.12 * fade), nits: None },
+            ItemKind::Shape { radii: [TILE_RADIUS; 4], color: with_alpha(colors.text, 0.12 * fade), nits: None },
         );
     }
     if focused {
         scene.push(
             base | 3,
             LocalRect::new(r.x, r.y + 1.0, r.w, r.h - 2.0),
-            ItemKind::Shape { radii: [ROW_RADIUS; 4], color: alpha(p.focus, 0.28 * fade), nits: p.minimap.focus_nits },
+            ItemKind::Shape { radii: [ROW_RADIUS; 4], color: with_alpha(p.focus, 0.28 * fade), nits: p.minimap.focus_nits },
         );
     }
     if p.selected == Some(row.id) {
         scene.push_hinted(
             base | 2,
             LocalRect::new(r.x, r.y + 1.0, r.w, r.h - 2.0),
-            ItemKind::Shape { radii: [ROW_RADIUS; 4], color: alpha(colors.accent, 0.35 * fade), nits: None },
+            ItemKind::Shape { radii: [ROW_RADIUS; 4], color: with_alpha(colors.accent, 0.35 * fade), nits: None },
             AnimHint { duration: Some(Duration::ZERO), ..AnimHint::default() },
         );
     }
@@ -1256,14 +1228,14 @@ fn window_row(scene: &mut BarScene, p: &SceneParams, row: &RowLayout, fade: f32,
     }
     if let Some((label, rect, font)) = plan.text {
         let color = if focused { p.focus } else { colors.text };
-        scene.push(base, rect, ItemKind::Text { text: label, font, color: alpha(color, fade) });
+        scene.push(base, rect, ItemKind::Text { text: label, font, color: with_alpha(color, fade) });
     }
     let mark = K_MARK + ((row.id as u64) << 8);
     let dot = |scene: &mut BarScene, key: u64, rect: LocalRect, color: Rgba| {
         scene.push(key, rect, ItemKind::Shape { radii: [rect.w.min(rect.h) / 2.0; 4], color, nits: None });
     };
     if closing || cut {
-        let color = alpha(if closing { CLOSE_COLOR } else { colors.accent }, fade);
+        let color = with_alpha(if closing { CLOSE_COLOR } else { colors.accent }, fade);
         for (i, (rect, kind)) in mark_strokes(r, cut, color).into_iter().enumerate() {
             scene.push(mark + i as u64, rect, kind);
         }
@@ -1272,12 +1244,12 @@ fn window_row(scene: &mut BarScene, p: &SceneParams, row: &RowLayout, fade: f32,
         let b = 14.0_f32;
         if r.w >= 2.0 * b && r.h >= 2.0 * b {
             let badge = LocalRect::new(r.x + 3.0, r.y + 3.0, b, b);
-            dot(scene, mark + 200, badge, alpha(colors.accent, 0.9 * fade));
+            dot(scene, mark + 200, badge, with_alpha(colors.accent, 0.9 * fade));
             let (tw, th) = p.text.measure("+", &colors.font);
             scene.push(
                 mark + 201,
                 LocalRect::new(badge.x + (b - tw) / 2.0, badge.y + (b - th) / 2.0, tw, th),
-                ItemKind::Text { text: "+".to_owned(), font: colors.font.clone(), color: alpha(colors.surface, fade) },
+                ItemKind::Text { text: "+".to_owned(), font: colors.font.clone(), color: with_alpha(colors.surface, fade) },
             );
         }
     }
@@ -1287,7 +1259,7 @@ fn window_row(scene: &mut BarScene, p: &SceneParams, row: &RowLayout, fade: f32,
             scene.push_hinted(
                 mark + 210,
                 btn,
-                ItemKind::Shape { radii: [btn.w / 2.0; 4], color: alpha(CLOSE_COLOR, 0.9 * fade), nits: None },
+                ItemKind::Shape { radii: [btn.w / 2.0; 4], color: with_alpha(CLOSE_COLOR, 0.9 * fade), nits: None },
                 snap,
             );
             let (tw, th) = p.text.measure("\u{d7}", &colors.font);
@@ -1309,7 +1281,7 @@ fn drag_scene(scene: &mut BarScene, d: &DragView, p: &SceneParams) {
         scene.push_hinted(
             K_DRAG,
             panel.rect,
-            ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: alpha(colors.accent, 0.25), nits: None },
+            ItemKind::Shape { radii: [PANEL_RADIUS; 4], color: with_alpha(colors.accent, 0.25), nits: None },
             snap,
         );
     }
@@ -1325,7 +1297,7 @@ fn drag_scene(scene: &mut BarScene, d: &DragView, p: &SceneParams) {
     };
     let (w, h) = (row.rect.w.clamp(60.0, 180.0), row.rect.h.clamp(20.0, 40.0));
     let ghost = LocalRect::new(d.pos.0 - w / 2.0, d.pos.1 - h / 2.0, w, h);
-    scene.push_hinted(K_DRAG + 2, ghost, ItemKind::Shape { radii: [ROW_RADIUS; 4], color: alpha(colors.accent, 0.55), nits: None }, snap);
+    scene.push_hinted(K_DRAG + 2, ghost, ItemKind::Shape { radii: [ROW_RADIUS; 4], color: with_alpha(colors.accent, 0.55), nits: None }, snap);
     let label = truncate_to(&row_label(p.windows.get(&d.id)), w - 2.0 * ROW_PAD_X, &|t| p.text.measure(t, &colors.font).0);
     let (tw, th) = p.text.measure(&label, &colors.font);
     scene.push_hinted(
@@ -1976,7 +1948,7 @@ impl RubixState {
 
     /// The model side of a map move: `move_window_to_group`, then the reveal, focus and layout
     /// the keyboard move (`move_focused_window_by_direction`) runs after it.
-    fn move_window_in_model(&mut self, output: &str, id: u32, (col, row): (usize, usize)) -> bool {
+    pub(crate) fn move_window_in_model(&mut self, output: &str, id: u32, (col, row): (usize, usize)) -> bool {
         use crate::model::{geometry::Rect, grid::RevealKind, tiling::SplitDirection};
         use crate::state::Transition;
         let Some(monitor_id) = self

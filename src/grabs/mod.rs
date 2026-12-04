@@ -6,3 +6,6 @@ pub use resize_grab::ResizeSurfaceGrab;
 
 pub mod menu_grab;
 pub use menu_grab::{MenuKeyboardGrab, MenuPointerGrab};
+
+pub mod drag_grab;
+pub use drag_grab::{WindowDragGrab, WindowDragKeyboardGrab};

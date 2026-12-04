@@ -130,6 +130,21 @@ edge_padding = 10
 # of cpu, memory and custom modules stretch to the length they are given.
 # Example: [bar.volume] size = 160
 
+# ---- Steady text width ----
+# cpu, memory and [bar.custom.<name>] modules take min_chars: the text area is
+# at least that many widths of the digit 0 in the bar font (so it follows font
+# size and output scale), keeping neighbors from shifting as the number grows
+# from "9%" to "100%". The final length is the text, min_chars and min_size,
+# whichever is widest, then held to max_size (size still fixes it outright).
+# Spare room goes before the text on the end slot (the text's end stays put),
+# after it on the start slot, and on both sides on the center slot. A custom
+# module's icon stays attached to the text's leading side. min_chars counts the
+# whole formatted text, symbols included, and only applies on horizontal edges;
+# 0 turns it off. Defaults: cpu 6 ("\u2699 100%"), memory 7 ("\u25A6 99.9G"),
+# custom 0. clock, volume (its percent already reserves "100%"), network (rates
+# reserve their widest form), minimap, tray and layers need none.
+# Example: [bar.cpu] min_chars = 8
+
 # ---- Menu entries ----
 # Every built-in module (clock, cpu, memory, volume, minimap, network) takes
 # [[bar.<module>.menu]] entries, shown in its right-click menu after the
@@ -326,6 +341,20 @@ slots = 5
 # Item ids or titles that are never shown, e.g. ["nm-applet", "Bluetooth"].
 hidden = []
 
+[bar.layers]
+# Active input layers (see input.toml), added to a modules list as "layers".
+# The module is empty, and takes no room beyond the gap between modules, while
+# no layer is active; it redraws as soon as a layer switches on or off.
+# Show empty_label instead of hiding while no layer is active.
+# show_when_empty = false
+# empty_label = "base"
+# Between the names when several layers are active.
+# separator = " "
+# Text shown for a layer instead of its name, and the color it is drawn in
+# ("foreground", "accent", "muted", "glow" or a hex color; default foreground).
+# labels = { gaming = "GAME" }
+# colors = { gaming = "accent" }
+
 [bar.network]
 # The primary interface is the default route with the lowest metric. Wired or
 # Wi-Fi, it shows a state icon, the Wi-Fi name and a signal bar on Wi-Fi (the
@@ -401,3 +430,41 @@ status_interval_s = 30
 # takes precedence over emphasis; when several classes are reported, "stale"
 # wins over the others.
 # classes = { warning = "#f9e2af", critical = "#f38ba8", stale = "#6c7086" }
+# An image drawn left of the text (above it on a vertical edge), as tall as a
+# line of text. SVG, PNG or JPEG; a leading ~ expands. By default it is
+# recolored to the module's text color (its shape is kept, its own colors are
+# not), so it follows the theme, emphasis and class colors. icon_color picks a
+# fixed color instead ("#cba6f7"), or "original" to keep the file's colors. A
+# missing or unreadable file logs one warning and draws nothing.
+# icon = "~/.config/rubix/mark.svg"
+# icon_color = "original"
+
+# ---- Rings modules ----
+# Each [bar.rings.<name>] draws concentric progress rings, Activity-rings
+# style, in one square widget as tall as the bar. List it as "rings.<name>".
+# Each [[bar.rings.<name>.ring]] is one ring, outermost first, fed by its own
+# command exactly like a custom module (same JSON lines; the ring fills
+# clockwise from 12 o'clock to "percentage", and stays full above 100). Behind
+# it sits a dim full-circle track in the same color. The tooltip is the
+# commands' tooltips, one per line.
+# Module-level keys: size/min_size/max_size/min_chars (as for any module; min_chars as for cpu), icon and
+# icon_color (drawn in the middle, as under custom modules; the module's text
+# color unless set), ring_width (default 2.5 px), ring_gap (default 1 px), and
+# on_click, on_click_right, on_click_middle, on_scroll_up, on_scroll_down.
+# Per-ring keys: exec (required), color (default: the bar's accent), nits and
+# nits_track (HDR peak luminance of the arc, as level_bar_nits), emphasis_above
+# and emphasis_color (as under [bar.cpu]), and classes (a class color replaces
+# the ring's color; "stale" wins).
+# [bar.rings.claude]
+# icon = "~/.config/rubix/claudeMark.svg"
+# on_click_right = "xdg-open https://claude.ai/settings/usage"
+# [[bar.rings.claude.ring]]
+# exec = "~/Scripts/claudeUsageBar.py --window five_hour"
+# color = "#cba6f7"
+# emphasis_above = 80
+# classes = { stale = "#6c7086" }
+# [[bar.rings.claude.ring]]
+# exec = "~/Scripts/claudeUsageBar.py --window seven_day"
+# color = "#89b4fa"
+# emphasis_above = 80
+# classes = { stale = "#6c7086" }

@@ -293,6 +293,10 @@ fn the_schema_matches_the_raw_structs() {
         ("RawBarTray", BAR_TRAY_SCHEMA),
         ("RawBarMap", BAR_MAP_SCHEMA),
         ("RawBarCustom", BAR_CUSTOM_SCHEMA),
+        ("RawBarRings", BAR_RINGS_SCHEMA),
+        ("RawBarRing", BAR_RING_SCHEMA),
+        ("RawLayer", LAYER_SCHEMA),
+        ("RawWindowMatch", LAYER_WHEN_SCHEMA),
     ];
 
     let mut problems = Vec::new();
@@ -312,4 +316,27 @@ fn the_schema_matches_the_raw_structs() {
         }
     }
     assert!(problems.is_empty(), "config schema drift:\n  {}", problems.join("\n  "));
+}
+
+#[test]
+fn border_fx_tables_and_keys_are_known_to_the_schema() {
+    let table: toml::Table = toml::from_str(
+        r#"
+        [decoration]
+        focus_fade_ms = 150
+        stacked_dash_gap = 4.0
+        [decoration.sharing]
+        include_monitor_shares = true
+        [decoration.focus_sweep]
+        enabled = true
+        min_interval_ms = 100
+        handoff = true
+        grow_ms = 250
+        [[decoration.rule]]
+        effect_settle_ms = 1000
+        "#,
+    )
+    .unwrap();
+    let problems = check_unknown_keys(&table, &Provenance::new());
+    assert!(problems.is_empty(), "{problems:?}");
 }

@@ -1,0 +1,12 @@
+[terminal]
+vt = 1
+
+[default_session]
+command = "env XDG_CONFIG_HOME=/var/lib/rubixGreeter/config __GL_SHADER_DISK_CACHE_PATH=/var/cache/rubixGreeter XDG_CACHE_HOME=/var/cache/rubixGreeter /var/lib/rubixGreeter/rubix --greeter -- regreet -c /var/lib/rubixGreeter/regreet.toml -s /var/lib/rubixGreeter/regreet.css -l /var/log/regreet/log"
+user = "greeter"
+
+# Boot straight into the Rubix session behind its lock screen (rubixLogin);
+# logging in unlocks it. The greeter above only runs after that session ends.
+[initial_session]
+command = "/usr/local/bin/rubixSession --start-locked"
+user = "@USER@"

@@ -55,7 +55,7 @@
         // Keybinds come from a `HashMap`, so insertion/iteration order is not
         // guaranteed to match between two independent parses of the same
         // text -- compare as a sorted multiset of resolved chords instead.
-        let sort_key = |k: &Keybind| (k.logo, k.alt, k.ctrl, k.shift, k.keysym);
+        let sort_key = |k: &Keybind| (k.mods.logo, k.mods.alt, k.mods.ctrl, k.mods.shift, k.keysym);
         let mut via_sorted: Vec<_> = via_loader.keybinds.iter().map(sort_key).collect();
         let mut direct_sorted: Vec<_> = direct.keybinds.iter().map(sort_key).collect();
         via_sorted.sort();
@@ -296,15 +296,38 @@
     }
 
     #[test]
+    fn stack_switch_defaults_to_flip_and_clamps_its_knobs() {
+        let cfg = Config::resolve(default_raw_config());
+        assert_eq!(cfg.stack_animation.stack_switch, StackSwitch::Flip);
+        let text = r#"
+            [layout]
+            visible_columns = 3
+
+            [animation]
+            stack_switch = "None"
+            stack_easing = "Linear"
+            stack_perspective = 0.1
+            stack_dim = 4.0
+
+            [keybinds]
+            "Alt+h" = "RotateColumnsLeft"
+        "#;
+        let raw: RawConfig = toml::from_str(text).expect("stack knobs parse");
+        let cfg = Config::resolve(raw).stack_animation;
+        assert_eq!((cfg.stack_switch, cfg.easing), (StackSwitch::None, Easing::Linear));
+        assert_eq!((cfg.perspective, cfg.dim), (1.5, 1.0));
+    }
+
+    #[test]
     fn chord_parses_modifiers_and_keysym() {
-        let kb = parse_chord("Alt+Return", vec![NavAction::MoveToNewColumnRight]).unwrap();
-        assert!(kb.alt && !kb.logo && !kb.ctrl && !kb.shift);
+        let kb = parse_chord("Alt+Return", vec![NavAction::MoveToNewColumnRight], &Default::default()).unwrap();
+        assert!(kb.mods.alt && !kb.mods.logo && !kb.mods.ctrl && !kb.mods.shift);
         assert_eq!(kb.keysym, keysym_from_name("Return", KEYSYM_NO_FLAGS).raw());
     }
 
     #[test]
     fn unknown_key_drops_the_bind() {
-        assert!(parse_chord("Alt+Nonsense", vec![NavAction::MoveToNewColumnRight]).is_none());
+        assert!(parse_chord("Alt+Nonsense", vec![NavAction::MoveToNewColumnRight], &Default::default()).is_none());
     }
 
     #[test]
@@ -1130,6 +1153,12 @@
             effect_luminance_nits: None,
             effect_depth: 0.6,
             effect_fps: 24,
+            effect_settle_ms: 0,
+            dash_length: 12.0,
+            dash_gap: 8.0,
+            focus_fade_ms: 0,
+            sweep: None,
+            handoff: None,
         };
         let before = style.clone();
         let over = StyleOverride { backdrop_blur: Some(true), ..StyleOverride::default() };
@@ -1198,7 +1227,7 @@
     #[test]
     fn a_dropped_bind_is_collected_as_a_diagnostic() {
         let _ = take_config_diagnostics();
-        assert!(parse_chord("Alt+nosuchkey", vec![NavAction::RotateColumnsLeft]).is_none());
+        assert!(parse_chord("Alt+nosuchkey", vec![NavAction::RotateColumnsLeft], &Default::default()).is_none());
         let problems = take_config_diagnostics();
         assert_eq!(problems.len(), 1, "the dropped bind must be reported");
         assert!(
@@ -1413,6 +1442,80 @@
     fn any_effect_is_true_when_the_section_default_names_one() {
         let deco = decoration_from("active_effect = \"Breathing\"\n");
         assert!(deco.any_effect);
+    }
+
+    #[test]
+    fn border_fx_keys_default_to_off() {
+        let deco = decoration_from("");
+        assert_eq!(deco.active.focus_fade_ms, 0);
+        assert_eq!(deco.active.effect_settle_ms, 0);
+        assert!(deco.sharing.is_none());
+        assert!(!deco.focus_sweep.enabled);
+        assert_eq!((deco.active.dash_length, deco.active.dash_gap), (12.0, 8.0));
+    }
+
+    #[test]
+    fn fade_settle_and_dashes_resolve_at_top_level_stacked_and_in_rules() {
+        let deco = decoration_from(
+            r#"
+            focus_fade_ms = 150
+            effect_settle_ms = 3000
+            dash_length = 6.0
+            stacked_focus_fade_ms = 0
+            stacked_dash_gap = 3.0
+            active_effect = "Dashes"
+
+            [[rule]]
+            app_id = "term"
+            effect_settle_ms = 500
+            dash_gap = 2.0
+            "#,
+        );
+        assert_eq!(deco.inactive.focus_fade_ms, 150);
+        assert_eq!(deco.active.effect_settle_ms, 3000);
+        assert_eq!(deco.active.effect, BorderEffect::Dashes);
+        assert_eq!(deco.stacked_active.focus_fade_ms, Some(0));
+        assert_eq!(deco.stacked_active.dash_gap, Some(3.0));
+        let term = deco.style_for(Some("term"), None, true, false);
+        assert_eq!((term.effect_settle_ms, term.dash_gap, term.dash_length), (500, 2.0, 6.0));
+        assert!(deco.any_effect);
+    }
+
+    #[test]
+    fn sharing_table_overrides_and_counts_as_an_effect() {
+        let deco = decoration_from(
+            r##"
+            [sharing]
+            color = "#ff8800"
+            effect = "Breathing"
+            effect_speed = 0.3
+            include_monitor_shares = true
+            "##,
+        );
+        let sharing = deco.sharing.as_ref().expect("table present");
+        assert!(sharing.include_monitor_shares);
+        let mut style = deco.style_for(None, None, false, false);
+        let before = style.clone();
+        sharing.style.apply(&mut style);
+        assert_eq!(style.effect, BorderEffect::Breathing);
+        assert_eq!(style.color, parse_color("#ff8800").unwrap());
+        assert_eq!(style.opacity, before.opacity, "unnamed fields keep what the window had");
+        assert!(deco.any_effect);
+    }
+
+    #[test]
+    fn focus_sweep_resolves_with_clamps() {
+        let deco = decoration_from(
+            "[focus_sweep]\nenabled = true\nstyle = \"Single\"\nlength = 9.0\nmin_interval_ms = 80\n",
+        );
+        let sweep = &deco.focus_sweep;
+        assert!(sweep.enabled);
+        assert_eq!(sweep.style, SweepStyle::Single);
+        assert_eq!(sweep.length, 0.5);
+        assert_eq!((sweep.duration_ms, sweep.min_interval_ms), (450, 80));
+        assert_eq!(sweep.easing, Easing::EaseOut);
+        assert!(!sweep.handoff);
+        assert_eq!(sweep.grow_ms, 300);
     }
 
     #[test]
@@ -1709,6 +1812,34 @@ fn bar_parses_every_knob() {
 }
 
 #[test]
+fn bar_rings_parse_in_order_and_prune_when_empty() {
+    let cfg = bar_config(
+        r##"
+        [bar]
+        enabled = true
+        [bar.modules.top]
+        end = ["rings.usage", "rings.empty"]
+        [bar.rings.usage]
+        icon = "~/mark.svg"
+        icon_color = "original"
+        [[bar.rings.usage.ring]]
+        exec = "outer"
+        color = "#ff0000"
+        [[bar.rings.usage.ring]]
+        exec = "inner"
+        [bar.rings.empty]
+        ring_width = 3
+        "##,
+    );
+    let rings = &cfg.bar.module_configs.rings;
+    let usage = &rings["usage"];
+    assert_eq!(usage.rings.iter().map(|r| r.exec.as_str()).collect::<Vec<_>>(), ["outer", "inner"]);
+    assert_eq!(usage.icon_color, BarIconColor::Original);
+    assert!(!rings.contains_key("empty"));
+    assert_eq!(cfg.bar.defaults.modules.top.end, ["rings.usage"]);
+}
+
+#[test]
 fn bar_output_override_inherits_unset_keys() {
     let cfg = bar_config(
         r#"
@@ -1972,3 +2103,677 @@ fn stacked_style_overrides_only_what_it_names() {
     let focused = deco.style_for_stacked(None, None, true, false, None, true);
     assert_eq!(focused, deco.style_for(None, None, true, false));
 }
+
+// ---- per-device bindings and gestures ----
+
+    fn bindings_cfg(extra: &str) -> Config {
+        let text = format!("[layout]\nvisible_columns = 3\n{extra}");
+        Config::resolve(toml::from_str(&text).expect("parses"))
+    }
+
+    fn facts(vendor: u16, product: u16, name: &'static str, profile: Option<&'static str>) -> crate::input_bindings::DeviceFacts<'static> {
+        crate::input_bindings::DeviceFacts { ident: crate::remap::DeviceIdent { vendor, product, name }, profile }
+    }
+
+    fn action_of(cfg: &Config, device: Option<&crate::input_bindings::DeviceFacts>, mods: &ModifiersState, vmask: u64, key: &str) -> Option<NavAction> {
+        let sym = keysym_from_name(key, KEYSYM_NO_FLAGS).raw();
+        cfg.bindings.find_keybind(&cfg.keybinds, device, mods, vmask, sym).map(|kb| kb.action.clone())
+    }
+
+    #[test]
+    fn a_device_binding_beats_the_global_one_and_other_devices_see_global() {
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Alt+a" = "StackNext"
+            "Alt+b" = "StackPrev"
+            [keybinds.device."1532:0244"]
+            "Alt+a" = "FocusWindowLeft"
+        "#,
+        );
+        let alt = ModifiersState { alt: true, ..Default::default() };
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let other = facts(0x046d, 0xc52b, "Some Keyboard", None);
+        assert!(matches!(action_of(&cfg, Some(&tartarus), &alt, 0, "a"), Some(NavAction::FocusWindowLeft)));
+        assert!(matches!(action_of(&cfg, Some(&other), &alt, 0, "a"), Some(NavAction::StackNext)));
+        assert!(matches!(action_of(&cfg, None, &alt, 0, "a"), Some(NavAction::StackNext)));
+        assert!(matches!(action_of(&cfg, Some(&tartarus), &alt, 0, "b"), Some(NavAction::StackPrev)), "unshadowed global still applies");
+    }
+
+    #[test]
+    fn device_selectors_rank_id_then_name_then_profile() {
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            [keybinds.device."Razer Tartarus V2"]
+            "Alt+a" = "StackNext"
+            "Alt+b" = "StackNext"
+            "Alt+c" = "StackNext"
+            [keybinds.device."name:tartarus"]
+            "Alt+a" = "StackPrev"
+            "Alt+b" = "StackPrev"
+            [keybinds.device."1532:0244"]
+            "Alt+a" = "FocusWindowLeft"
+        "#,
+        );
+        let alt = ModifiersState { alt: true, ..Default::default() };
+        let d = facts(0x1532, 0x0244, "Razer Tartarus V2", Some("Razer Tartarus V2"));
+        assert!(matches!(action_of(&cfg, Some(&d), &alt, 0, "a"), Some(NavAction::FocusWindowLeft)));
+        assert!(matches!(action_of(&cfg, Some(&d), &alt, 0, "b"), Some(NavAction::StackPrev)));
+        assert!(matches!(action_of(&cfg, Some(&d), &alt, 0, "c"), Some(NavAction::StackNext)));
+    }
+
+    #[test]
+    fn virtual_modifiers_must_match_exactly_in_chords() {
+        let cfg = bindings_cfg(
+            r#"
+            [modifiers]
+            "f17" = "M5"
+            [keybinds]
+            "M5+Alt+x" = "StackNext"
+            "Alt+x" = "StackPrev"
+        "#,
+        );
+        let alt = ModifiersState { alt: true, ..Default::default() };
+        let m5 = 1u64 << cfg.bindings.mods.bit("M5").unwrap();
+        assert!(matches!(action_of(&cfg, None, &alt, m5, "x"), Some(NavAction::StackNext)));
+        assert!(matches!(action_of(&cfg, None, &alt, 0, "x"), Some(NavAction::StackPrev)));
+    }
+
+    #[test]
+    fn bindings_take_a_description_without_disturbing_the_other_forms() {
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Alt+a" = { action = "StackNext", description = "next in stack" }
+            "Alt+b" = { action = ["StackNext", "FocusWindowRight"], description = "chain" }
+            "Alt+c" = { action = { Spawn = "kitty" } }
+            "Alt+d" = { Spawn = "kitty" }
+            "Alt+e" = ["StackNext", "FocusWindowRight"]
+            "Alt+f" = "StackNext"
+        "#,
+        );
+        assert_eq!(cfg.keybinds.len(), 6);
+        let by = |k: &str| {
+            let sym = keysym_from_name(k, KEYSYM_NO_FLAGS).raw();
+            cfg.keybinds.iter().find(|kb| kb.keysym == sym).unwrap()
+        };
+        assert_eq!(by("a").description.as_deref(), Some("next in stack"));
+        assert_eq!((by("b").chain.len(), by("c").chain.len(), by("e").chain.len()), (2, 1, 2));
+        assert!(by("d").description.is_none() && by("f").description.is_none());
+    }
+
+    #[test]
+    fn depth_qualified_gestures_resolve_by_peak_and_need_an_axis() {
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "f19:Tap" = "StackNext"
+            "f19:Tap@40" = "StackPrev"
+            "f19:Tap@70" = "Quit"
+            "f20:Tap@50" = "Quit"
+        "#,
+        );
+        let none = ModifiersState::default();
+        let code = |n: &str| crate::evdev_keys::key_code(n).unwrap();
+        let name = |id: u32| cfg.bindings.gesture_chain(id).map(|c| c[0].clone());
+        let (setup, tiers) = cfg.bindings.key_setup(None, code("f19"), &none, 0, &[], true).unwrap();
+        assert!(setup.axis && !tiers.is_empty());
+        assert!(matches!(tiers.select(crate::gesture::Gesture::Tap, 10).and_then(|(id, _)| name(id)), Some(NavAction::StackNext)));
+        assert!(matches!(tiers.select(crate::gesture::Gesture::Tap, 55).and_then(|(id, _)| name(id)), Some(NavAction::StackPrev)));
+        assert!(matches!(tiers.select(crate::gesture::Gesture::Tap, 90).and_then(|(id, _)| name(id)), Some(NavAction::Quit)));
+        let (plain, no_tiers) = cfg.bindings.key_setup(None, code("f19"), &none, 0, &[], false).unwrap();
+        assert!(no_tiers.is_empty() && !plain.axis);
+        assert!(matches!(name(plain.tap.unwrap()), Some(NavAction::StackNext)), "without an axis only the plain binding exists");
+        assert!(cfg.bindings.key_setup(None, code("f20"), &none, 0, &[], false).is_none(), "an @N-only key without an axis is not a gesture key");
+        let (only, tiers) = cfg.bindings.key_setup(None, code("f20"), &none, 0, &[], true).unwrap();
+        assert!(only.tap.is_some() && tiers.select(crate::gesture::Gesture::Tap, 20).is_none());
+        assert!(tiers.select(crate::gesture::Gesture::Tap, 50).is_some());
+    }
+
+    #[test]
+    fn gesture_bindings_resolve_with_device_precedence_and_per_key_timing() {
+        let cfg = bindings_cfg(
+            r#"
+            [gestures]
+            long_tap_ms = 300
+            [gestures.key."f19"]
+            double_tap_ms = 120
+            [modifiers]
+            "f17" = "M5"
+            [keybinds]
+            "f19:Tap" = "StackNext"
+            "f19:LongTap" = "StackPrev"
+            "M5+f19:Tap" = "FocusWindowLeft"
+            [keybinds.device."1532:0244"]
+            "f19:Tap" = "FocusWindowRight"
+            "f19:DoubleTap" = "Quit"
+        "#,
+        );
+        let none = ModifiersState::default();
+        let code = crate::evdev_keys::key_code("f19").unwrap();
+        let chain = |id: Option<u32>| id.and_then(|i| cfg.bindings.gesture_chain(i)).map(|c| c[0].clone());
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let on_device = cfg.bindings.key_cfg(Some(&tartarus), code, &none, 0).unwrap();
+        assert!(matches!(chain(on_device.tap), Some(NavAction::FocusWindowRight)));
+        assert!(matches!(chain(on_device.long_tap), Some(NavAction::StackPrev)), "falls through to global");
+        assert!(matches!(chain(on_device.double_tap), Some(NavAction::Quit)));
+        assert_eq!((on_device.long_tap_ms, on_device.double_tap_ms), (300, 120));
+        let elsewhere = cfg.bindings.key_cfg(None, code, &none, 0).unwrap();
+        assert!(matches!(chain(elsewhere.tap), Some(NavAction::StackNext)));
+        assert!(elsewhere.double_tap.is_none(), "another device's gesture does not apply");
+        let m5 = 1u64 << cfg.bindings.mods.bit("M5").unwrap();
+        let held = cfg.bindings.key_cfg(None, code, &none, m5).unwrap();
+        assert!(matches!(chain(held.tap), Some(NavAction::FocusWindowLeft)));
+        let f17 = cfg.bindings.key_cfg(None, crate::evdev_keys::key_code("f17").unwrap(), &none, 0).unwrap();
+        assert_eq!(f17.modifier, cfg.bindings.mods.bit("M5"));
+        assert!(cfg.bindings.key_cfg(None, crate::evdev_keys::key_code("a").unwrap(), &none, 0).is_none(), "plain keys are never gesture keys");
+    }
+
+    #[test]
+    fn a_bad_gesture_trigger_or_selector_drops_only_itself() {
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Alt+a" = "StackNext"
+            "f19:Hold" = "StackNext"
+            [keybinds.device."zz:yy"]
+            "Alt+b" = "StackNext"
+        "#,
+        );
+        assert_eq!(cfg.keybinds.len(), 1);
+        assert!(cfg.bindings.global_gestures.is_empty() && cfg.bindings.devices.is_empty());
+    }
+
+    fn kb_action(cfg: &Config, facts: Option<&crate::input_bindings::DeviceFacts>, key: &str) -> Option<NavAction> {
+        let sym = keysym_from_name(key, KEYSYM_NO_FLAGS).raw();
+        let alt = ModifiersState { alt: true, ..Default::default() };
+        cfg.bindings.find_keybind(&cfg.keybinds, facts, &alt, 0, sym).map(|kb| kb.chain[0].clone())
+    }
+
+    fn activate(cfg: &mut Config, names: &[&str]) {
+        let idx = names.iter().map(|n| cfg.bindings.layers().iter().position(|l| l.name == *n).unwrap()).collect();
+        cfg.bindings.set_active_layers(idx);
+    }
+
+    #[test]
+    fn layers_parse_and_beat_the_defaults_only_while_active() {
+        let mut cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Alt+a" = "StackNext"
+            "Alt+b" = "StackPrev"
+            "Alt+z" = { ToggleLayer = "edit" }
+            "Alt+y" = [{ EnableLayer = "edit" }, { DisableLayer = "game" }]
+            [layer.game]
+            passthrough = true
+            when = [ { fullscreen = true, app_id = "steam" }, { title = "Doom" } ]
+            [layer.game.keybinds]
+            "Alt+a" = "Quit"
+            [layer.edit]
+            priority = 5
+            [layer.edit.keybinds]
+            "Alt+a" = "StackPrev"
+            "Alt+c" = "Quit"
+            [layer.edit.keybinds.device."1532:0244"]
+            "Alt+a" = "FocusWindowLeft"
+        "#,
+        );
+        let sorted: Vec<&str> = cfg.bindings.layers().iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(sorted, ["edit", "game"]);
+        let game = &cfg.bindings.layers()[1];
+        assert!(game.passthrough && game.when.len() == 2);
+        assert!(matches!(kb_action(&cfg, None, "a"), Some(NavAction::StackNext)), "no layer active: defaults");
+        assert!(matches!(kb_action(&cfg, None, "z"), Some(NavAction::ToggleLayer(n)) if n == "edit"));
+        assert!(matches!(kb_action(&cfg, None, "y"), Some(NavAction::EnableLayer(n)) if n == "edit"));
+
+        activate(&mut cfg, &["edit"]);
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        assert!(matches!(kb_action(&cfg, None, "a"), Some(NavAction::StackPrev)));
+        assert!(matches!(kb_action(&cfg, Some(&tartarus), "a"), Some(NavAction::FocusWindowLeft)), "a layer's device table beats its own table");
+        assert!(matches!(kb_action(&cfg, None, "b"), Some(NavAction::StackPrev)), "unbound in the layer: the defaults still apply");
+        assert!(matches!(kb_action(&cfg, None, "c"), Some(NavAction::Quit)));
+
+        activate(&mut cfg, &["game", "edit"]);
+        assert!(matches!(kb_action(&cfg, None, "a"), Some(NavAction::Quit)), "earlier in the active list wins");
+        assert!(kb_action(&cfg, None, "b").is_none(), "passthrough: unbound keys reach the client, not the defaults");
+        assert!(kb_action(&cfg, None, "c").is_none(), "layers below a passthrough layer are skipped too");
+
+        activate(&mut cfg, &["edit", "game"]);
+        assert!(matches!(kb_action(&cfg, None, "c"), Some(NavAction::Quit)), "a higher layer is consulted before the barrier");
+        assert!(kb_action(&cfg, None, "b").is_none());
+
+        activate(&mut cfg, &[]);
+        assert!(matches!(kb_action(&cfg, None, "a"), Some(NavAction::StackNext)));
+    }
+
+    #[test]
+    fn a_passthrough_layer_drops_gesture_roles_and_pointer_bindings_it_does_not_declare() {
+        let mut cfg = bindings_cfg(
+            r#"
+            [modifiers]
+            "f17" = "M5"
+            [keybinds]
+            "f19:Tap" = "StackNext"
+            "M5+ScrollUp" = "StackNext"
+            [layer.raw]
+            passthrough = true
+            [layer.raw.keybinds]
+            "f20:Tap" = "Quit"
+            [layer.plain]
+            [layer.plain.modifiers]
+            "f18" = "M6"
+        "#,
+        );
+        let code = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        let none = ModifiersState::default();
+        assert!(cfg.bindings.is_gesture_key(code("f17")) && cfg.bindings.has_pointer());
+        activate(&mut cfg, &["raw"]);
+        assert!(!cfg.bindings.is_gesture_key(code("f17")) && !cfg.bindings.is_gesture_key(code("f19")));
+        assert!(cfg.bindings.is_gesture_key(code("f20")), "the layer's own gesture key stays");
+        assert!(!cfg.bindings.has_pointer());
+        assert!(cfg.bindings.key_cfg(None, code("f17"), &none, 0).is_none());
+        assert!(cfg.bindings.key_cfg(None, code("f19"), &none, 0).is_none());
+        assert!(cfg.bindings.key_cfg(None, code("f20"), &none, 0).is_some_and(|c| c.tap.is_some()));
+        let tap = cfg.bindings.key_cfg(None, code("f20"), &none, 0).unwrap().tap.unwrap();
+        assert!(matches!(cfg.bindings.gesture_chain(tap), Some([NavAction::Quit])));
+
+        activate(&mut cfg, &["plain"]);
+        assert!(cfg.bindings.is_gesture_key(code("f17")) && cfg.bindings.is_gesture_key(code("f18")), "a non-passthrough layer adds roles");
+        assert_eq!(cfg.bindings.modifier_for(None, code("f18")), cfg.bindings.mods.bit("M6"));
+        assert!(cfg.bindings.has_pointer());
+    }
+
+    #[test]
+    fn layer_remaps_stack_over_the_global_one_even_under_passthrough() {
+        let mut cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            [remap.global]
+            "capslock" = "esc"
+            [layer.swap]
+            passthrough = true
+            [layer.swap.remap.global]
+            "a" = "b"
+        "#,
+        );
+        let code = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        assert!(!cfg.bindings.layer_remap_active());
+        activate(&mut cfg, &["swap"]);
+        assert!(cfg.bindings.layer_remap_active());
+        let resolve = |k: &str| cfg.bindings.resolve_remap(&cfg.remap, None, code(k));
+        assert_eq!(resolve("a"), code("b"));
+        assert_eq!(resolve("capslock"), code("esc"), "the base remap still applies");
+        assert_eq!(resolve("z"), code("z"));
+    }
+
+    #[test]
+    fn window_matchers_share_the_decoration_rule_semantics_and_add_fullscreen() {
+        use crate::config::{WindowFacts, WindowMatcher};
+        let facts = |app: Option<&'static str>, title: Option<&'static str>, locked, fullscreen| WindowFacts { app_id: app, title, effects_locked: locked, fullscreen };
+        let m = WindowMatcher { app_id: Some("STEAM".into()), fullscreen: Some(true), ..Default::default() };
+        assert!(m.matches(&facts(Some("steam_app_123"), None, false, true)), "substring, case-insensitive");
+        assert!(!m.matches(&facts(Some("steam_app_123"), None, false, false)));
+        assert!(!m.matches(&facts(None, None, false, true)), "a set app_id needs an app id");
+        assert!(WindowMatcher::default().matches(&facts(None, None, false, false)), "no fields: every window");
+        let locked = WindowMatcher { effects_locked: Some(true), ..Default::default() };
+        assert!(locked.matches(&facts(None, None, true, false)) && !locked.matches(&facts(None, None, false, false)));
+    }
+
+    fn pointer_chain_of(cfg: &Config, device: Option<&crate::input_bindings::DeviceFacts>, mods: &ModifiersState, vmask: u64, trigger: crate::pointer_bindings::PointerTrigger) -> Option<NavAction> {
+        cfg.bindings.find_pointer(device, trigger, mods, vmask).map(|b| b.chain[0].clone())
+    }
+
+    #[test]
+    fn pointer_bindings_resolve_with_device_precedence_and_exact_modifiers() {
+        use crate::pointer_bindings::{PointerTrigger, ScrollDirection, BTN_MIDDLE};
+        let cfg = bindings_cfg(
+            r#"
+            [modifiers]
+            "f17" = "M5"
+            [keybinds]
+            "M5+ScrollDown" = "StackNextWrapping"
+            "M5+ScrollUp" = ["StackPrevWrapping", "FocusWindowLeft"]
+            "Super+Middle" = "ToggleMaximize"
+            "M5+LeftDrag" = "SwapWindow"
+            "Alt+Left" = "FocusWindowLeft"
+            [keybinds.device."1532:0244"]
+            "M5+ScrollDown" = "StackNext"
+        "#,
+        );
+        let none = ModifiersState::default();
+        let logo = ModifiersState { logo: true, ..Default::default() };
+        let m5 = 1u64 << cfg.bindings.mods.bit("M5").unwrap();
+        let down = PointerTrigger::Scroll(ScrollDirection::Down);
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let other = facts(0x046d, 0xc52b, "Some Mouse", None);
+        assert!(matches!(pointer_chain_of(&cfg, Some(&other), &none, m5, down), Some(NavAction::StackNextWrapping)));
+        assert!(matches!(pointer_chain_of(&cfg, Some(&tartarus), &none, m5, down), Some(NavAction::StackNext)));
+        assert!(pointer_chain_of(&cfg, None, &none, 0, down).is_none(), "virtual modifier required");
+        assert!(pointer_chain_of(&cfg, None, &logo, m5, down).is_none(), "modifiers match exactly");
+        assert!(matches!(pointer_chain_of(&cfg, None, &logo, 0, PointerTrigger::Click(BTN_MIDDLE)), Some(NavAction::ToggleMaximize)));
+        assert!(matches!(pointer_chain_of(&cfg, None, &none, m5, PointerTrigger::Drag(0x110)), Some(NavAction::SwapWindow)));
+        assert_eq!(cfg.bindings.global_pointer.iter().find(|b| b.chain.len() == 2).map(|b| b.chain.len()), Some(2));
+        let alt = ModifiersState { alt: true, ..Default::default() };
+        assert!(matches!(action_of(&cfg, None, &alt, 0, "Left"), Some(NavAction::FocusWindowLeft)), "Left is still the arrow key");
+        assert!(cfg.bindings.has_pointer());
+        assert!(!bindings_cfg("[keybinds]\n\"Alt+a\" = \"StackNext\"\n").bindings.has_pointer());
+    }
+
+    #[test]
+    fn drag_actions_and_drag_triggers_must_pair_up() {
+        take_config_diagnostics();
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Super+LeftDrag" = "StackNext"
+            "Super+RightDrag" = "MoveWindow"
+            "Super+Middle" = "SwapWindow"
+        "#,
+        );
+        let problems = take_config_diagnostics();
+        assert_eq!(cfg.bindings.global_pointer.len(), 2, "the drag trigger with no drag action is dropped");
+        assert!(problems.iter().any(|p| p.contains("needs SwapWindow or MoveWindow")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("only work on a drag trigger")), "{problems:?}");
+    }
+
+    #[test]
+    fn per_device_modifiers_follow_the_keybind_precedence() {
+        let cfg = bindings_cfg(
+            r#"
+            [modifiers]
+            "f17" = "M5"
+            "f18" = "M6"
+            [modifiers.device."1532:0244"]
+            "f17" = "M7"
+            [modifiers.device."name:tartarus"]
+            "f17" = "M8"
+            "f19" = "M5"
+            [keybinds]
+        "#,
+        );
+        let f = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        let bit = |n: &str| cfg.bindings.mods.bit(n);
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let named = facts(0x1532, 0x9999, "Razer Tartarus Other", None);
+        let other = facts(0x046d, 0xc52b, "Some Keyboard", None);
+        assert_eq!(cfg.bindings.modifier_for(Some(&tartarus), f("f17")), bit("M7"), "id table beats name table and global");
+        assert_eq!(cfg.bindings.modifier_for(Some(&named), f("f17")), bit("M8"), "name table beats global");
+        assert_eq!(cfg.bindings.modifier_for(Some(&other), f("f17")), bit("M5"), "global elsewhere");
+        assert_eq!(cfg.bindings.modifier_for(Some(&tartarus), f("f18")), bit("M6"), "unshadowed global role still applies");
+        assert_eq!(cfg.bindings.modifier_for(Some(&other), f("f19")), None, "a device-only role stays on its device");
+        assert_eq!(cfg.bindings.modifier_for(Some(&named), f("f19")), bit("M5"));
+        assert!(cfg.bindings.is_gesture_key(f("f19")), "the cheap pre-check sees device-only roles");
+        assert!(bit("M7").is_some() && bit("M8").is_some(), "names declared only per device are usable");
+    }
+
+    #[test]
+    fn a_plain_chord_on_a_gesture_key_is_warned_about() {
+        take_config_diagnostics();
+        bindings_cfg(
+            r#"
+            [modifiers]
+            "f17" = "M5"
+            [keybinds]
+            "Alt+F17" = "StackNext"
+            "Alt+F18" = "StackNext"
+            "F19:Tap" = "StackNext"
+            "F19" = "StackPrev"
+            [keybinds.device."1532:0244"]
+            "Alt+F17" = "StackNext"
+            "F20" = "StackNext"
+        "#,
+        );
+        let problems = take_config_diagnostics();
+        let shadowed: Vec<&String> = problems.iter().filter(|p| p.contains("never consulted")).collect();
+        assert_eq!(shadowed.len(), 3, "{problems:?}");
+        assert!(shadowed.iter().any(|p| p.contains("'Alt+F17'") && p.starts_with("keybinds:")));
+        assert!(shadowed.iter().any(|p| p.contains("'F19'")));
+        assert!(shadowed.iter().any(|p| p.contains("'Alt+F17'") && p.contains("1532:0244")));
+    }
+
+    #[test]
+    fn scroll_distance_defaults_and_overrides() {
+        assert_eq!(bindings_cfg("[keybinds]\n").bindings.timing.scroll_distance, 30);
+        assert_eq!(bindings_cfg("[gestures]\nscroll_distance = 45\n[keybinds]\n").bindings.timing.scroll_distance, 45);
+    }
+
+    #[test]
+    fn a_layer_when_entry_with_no_fields_is_rejected_but_its_siblings_stay() {
+        let _ = take_config_diagnostics();
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            [layer.a]
+            when = [ { }, { fullscreen = true } ]
+            [layer.b]
+            when = [ { } ]
+        "#,
+        );
+        let problems = take_config_diagnostics();
+        assert_eq!(problems.iter().filter(|p| p.contains("no fields")).count(), 2, "{problems:?}");
+        let by = |n: &str| cfg.bindings.layers().iter().find(|l| l.name == n).unwrap();
+        assert_eq!(by("a").when.len(), 1);
+        assert!(by("b").when.is_empty(), "all entries rejected: manual only, never always-on");
+    }
+
+    #[test]
+    fn emit_key_parses_in_a_binding_and_a_bad_one_drops_the_bind() {
+        let _ = take_config_diagnostics();
+        let cfg = bindings_cfg(
+            r#"
+            [keybinds]
+            "Alt+a" = { EmitKey = "Control+x" }
+            "Alt+b" = { EmitKey = "Control+nosuchkey" }
+            "f19:Tap" = [{ EmitKey = "grave" }, "NoOp"]
+        "#,
+        );
+        let problems = take_config_diagnostics();
+        assert_eq!(problems.iter().filter(|p| p.contains("EmitKey")).count(), 1, "{problems:?}");
+        assert!(matches!(kb_action(&cfg, None, "a"), Some(NavAction::EmitKey(t)) if t == "Control+x"));
+        assert!(kb_action(&cfg, None, "b").is_none());
+        assert_eq!(cfg.bindings.global_gestures.len(), 1);
+    }
+
+    #[test]
+    fn device_control_parses_every_value_shape_and_a_miscased_keyword_drops_the_bind() {
+        let _ = take_config_diagnostics();
+        let cfg = bindings_cfg(
+            r##"
+            [keybinds]
+            "Alt+a" = { DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }
+            "Alt+b" = { DeviceControl = { device = "m", control = "dpi", value = 800 } }
+            "Alt+c" = { DeviceControl = { device = "m", control = "on", value = true } }
+            "Alt+d" = { DeviceControl = { device = "m", control = "keys", value = { tab = "#ff0000" } } }
+            "Alt+e" = { DeviceControl = { device = "m", control = "dpi", value = "next" } }
+            "Alt+f" = [{ DeviceControl = { device = "m", control = "dpi", value = "Next" } }, "NoOp"]
+        "##,
+        );
+        let problems = take_config_diagnostics();
+        assert_eq!(problems.iter().filter(|p| p.contains("DeviceControl")).count(), 1, "{problems:?}");
+        let value = |key| match kb_action(&cfg, None, key) {
+            Some(NavAction::DeviceControl { value, .. }) => value,
+            other => panic!("{key}: {other:?}"),
+        };
+        assert_eq!(value("a"), serde_json::json!("Toggle"));
+        assert_eq!(value("b"), serde_json::json!(800));
+        assert_eq!(value("c"), serde_json::json!(true));
+        assert_eq!(value("d"), serde_json::json!({"tab": "#ff0000"}));
+        assert!(kb_action(&cfg, None, "e").is_none());
+        let written = toml::Value::try_from(NavAction::DeviceControl { device: "m".into(), control: "dpi".into(), value: serde_json::json!(800) });
+        assert!(written.is_ok(), "{written:?}");
+    }
+
+    #[test]
+    fn gesture_timing_by_device_sits_between_the_global_value_and_a_per_key_override() {
+        let cfg = bindings_cfg(
+            r#"
+            [gestures]
+            long_tap_ms = 250
+            [gestures.device."1532:0244"]
+            long_tap_ms = 220
+            [gestures.key."f19"]
+            long_tap_ms = 400
+            [keybinds]
+        "#,
+        );
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let mouse = facts(0x1b1c, 0x2b00, "Corsair", None);
+        let t = &cfg.bindings.timing;
+        let code = |n: &str| crate::evdev_keys::key_code(n).unwrap();
+        assert_eq!(t.for_key(Some(&tartarus), code("a")), (220, 200));
+        assert_eq!(t.for_key(Some(&mouse), code("a")), (250, 200));
+        assert_eq!(t.for_key(None, code("a")), (250, 200));
+        assert_eq!(t.for_key(Some(&tartarus), code("f19")).0, 400);
+    }
+
+    #[test]
+    fn typing_keys_resolve_with_device_precedence_defaults_and_opt_outs() {
+        use crate::typing::{TypingKind, TypingTiming};
+        let cfg = bindings_cfg(
+            r#"
+            [typing]
+            streak_ms = 90
+            [typing.global]
+            a = { hold = "Shift" }
+            e = { long = "esc", long_ms = 300 }
+            [typing.device."1b1c:1b3e"]
+            a = { hold = "Alt", tapping_term_ms = 200 }
+            e = {}
+            [layer.game]
+            passthrough = true
+            [layer.game.typing.global]
+            a = {}
+            [keybinds]
+        "#,
+        );
+        let f = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        let kb = facts(0x1b1c, 0x1b3e, "Corsair K70", None);
+        let other = facts(0x046d, 0xc52b, "Some Keyboard", None);
+        assert!(cfg.bindings.has_typing());
+        let a = cfg.bindings.typing_key(Some(&other), f("a")).unwrap();
+        assert_eq!((a.kind, a.term_ms, a.streak_ms), (TypingKind::HoldTap { hold: 42 }, 150, 90));
+        let a = cfg.bindings.typing_key(Some(&kb), f("a")).unwrap();
+        assert_eq!((a.kind, a.term_ms), (TypingKind::HoldTap { hold: 56 }, 200));
+        let e = cfg.bindings.typing_key(Some(&other), f("e")).unwrap();
+        assert_eq!(e.term_ms, 300);
+        assert!(matches!(e.kind, TypingKind::Long { .. }));
+        assert!(cfg.bindings.typing_key(Some(&kb), f("e")).is_none(), "{{}} opts a key out under a device table");
+        assert!(cfg.bindings.typing_key(Some(&other), f("z")).is_none());
+        assert_eq!(cfg.bindings.typing_timing, TypingTiming { streak_ms: 90, ..TypingTiming::default() });
+    }
+
+    #[test]
+    fn a_passthrough_layer_switches_typing_keys_off() {
+        let mut cfg = bindings_cfg(
+            r#"
+            [typing.global]
+            a = { hold = "Shift" }
+            [layer.game]
+            passthrough = true
+            [keybinds]
+        "#,
+        );
+        let a = crate::evdev_keys::key_code("a").unwrap();
+        assert!(cfg.bindings.typing_key(None, a).is_some());
+        cfg.bindings.set_active_layers(vec![0]);
+        assert!(cfg.bindings.typing_key(None, a).is_none());
+        assert!(!cfg.bindings.has_typing());
+    }
+
+    #[test]
+    fn typing_problems_are_reported_and_bad_keys_dropped() {
+        let _ = take_config_diagnostics();
+        let cfg = bindings_cfg(
+            r#"
+            [typing.global]
+            a = { hold = "Shift", long = "x" }
+            b = { hold = "nonsense" }
+            c = { long = "Control+nonsense" }
+            nonsense = { hold = "Shift" }
+            d = { hold = "Ctrl" }
+            [keybinds]
+        "#,
+        );
+        let problems = take_config_diagnostics();
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        let f = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        assert!(cfg.bindings.typing_key(None, f("a")).is_none());
+        assert!(cfg.bindings.typing_key(None, f("d")).is_some());
+    }
+
+    #[test]
+    fn a_modifier_role_can_assert_a_real_modifier() {
+        let cfg = bindings_cfg(
+            r#"
+            [modifiers]
+            "5" = { name = "M5", also = "Super" }
+            "6" = "M6"
+            [modifiers.device."1532:0244"]
+            "5" = { name = "M5", also = "Alt" }
+            [keybinds]
+        "#,
+        );
+        let f = |k: &str| crate::evdev_keys::key_code(k).unwrap();
+        let tartarus = facts(0x1532, 0x0244, "Razer Tartarus V2", None);
+        let other = facts(0x046d, 0xc52b, "Some Keyboard", None);
+        let bit = cfg.bindings.mods.bit("M5").unwrap();
+        assert_eq!(cfg.bindings.modifier_role(Some(&other), f("5")), Some((bit, Some(125))));
+        assert_eq!(cfg.bindings.modifier_role(Some(&tartarus), f("5")), Some((bit, Some(56))));
+        assert_eq!(cfg.bindings.modifier_role(Some(&other), f("6")).map(|r| r.1), Some(None));
+        let key = cfg.bindings.key_cfg(Some(&other), f("5"), &Default::default(), 0).unwrap();
+        assert_eq!((key.modifier, key.also), (Some(bit), Some(125)));
+    }
+
+    #[test]
+    fn also_views_accept_either_spelling() {
+        use crate::input_bindings::InputBindings;
+        let mods = smithay::input::keyboard::ModifiersState { logo: true, ..Default::default() };
+        let views = InputBindings::mod_views(&mods, 1 << 3, &[(3, 125)]);
+        assert_eq!(views.len(), 3);
+        assert!(views.iter().any(|(m, v)| m.logo && *v == 1 << 3), "as held");
+        assert!(views.iter().any(|(m, v)| !m.logo && *v == 1 << 3), "M5+x");
+        assert!(views.iter().any(|(m, v)| m.logo && *v == 0), "Super+x");
+        assert_eq!(InputBindings::mod_views(&mods, 0, &[]).len(), 1);
+    }
+
+    #[test]
+    fn learn_table_overrides_defaults_and_bad_values_fall_back() {
+        let _ = take_config_diagnostics();
+        let text = "[layout]\nvisible_columns = 3\n[keybinds]\n[learn]\nwidth = 0.5\nmax_rows = 1\nhighlight_color = \"#ff0000\"\npanel_color = \"bogus\"\noutput = \"All\"\n";
+        let cfg = Config::resolve(toml::from_str::<RawConfig>(text).expect("parses"));
+        assert_eq!(cfg.learn.width, 0.5);
+        assert_eq!(cfg.learn.max_rows, 3, "a list needs a few rows");
+        assert_eq!(cfg.learn.output, LearnOutput::All);
+        assert!(matches!(cfg.learn.highlight_color, LearnColor::Palette(BarPaletteColor::Fixed(_))));
+        assert_eq!(cfg.learn.panel_color, LearnColor::Surface);
+        assert!(take_config_diagnostics().iter().any(|m| m.contains("learn.panel_color")));
+        assert_eq!(Config::resolve(default_raw_config()).learn, LearnConfig::default());
+    }
+
+    /// Set RUBIX_TEST_CONFIG_DIR to a real config directory to check that it
+    /// loads without a single problem; skipped otherwise.
+    #[test]
+    fn a_real_config_directory_loads_clean() {
+        let Ok(dir) = std::env::var("RUBIX_TEST_CONFIG_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = take_config_diagnostics();
+        let files = config_loader::discover_config_files(&dir);
+        assert!(!files.is_empty(), "no *.toml under {dir:?}");
+        let (table, prov) = config_loader::merge_all(&dir, &files).expect("merges");
+        for msg in config_loader::check_unknown_keys(&table, &prov) {
+            note_config_problem(msg);
+        }
+        let raw = config_loader::deserialize_merged(table).expect("deserializes");
+        let cfg = Config::resolve(raw);
+        let problems = take_config_diagnostics();
+        println!(
+            "real config: {} files, {} chords, {} device tables, {} layers: {:?}",
+            files.len(),
+            cfg.keybinds.len(),
+            cfg.bindings.devices.len(),
+            cfg.bindings.layers().len(),
+            cfg.bindings.layers().iter().map(|l| &l.name).collect::<Vec<_>>(),
+        );
+        assert!(problems.is_empty(), "{problems:#?}");
+    }

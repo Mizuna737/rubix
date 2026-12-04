@@ -413,16 +413,11 @@ pub(crate) struct PopupColors {
 }
 
 fn panel(scene: &mut BarScene, key: u64, rect: LocalRect, colors: &PopupColors) {
-    scene.push(key, rect, ItemKind::Shape { radii: [RADIUS; 4], color: colors.surface, nits: None });
-    scene.push(key + 1, rect, ItemKind::Outline { radii: [RADIUS; 4], color: colors.border, width: 1.0, nits: None });
+    scene.push_panel(key, rect, RADIUS, colors.surface, colors.border, AnimHint::default());
 }
 
 fn text(scene: &mut BarScene, key: u64, x: f32, y: f32, size: (f32, f32), label: &str, color: Rgba, colors: &PopupColors) {
-    scene.push(
-        key,
-        LocalRect::new(x, y, size.0, size.1),
-        ItemKind::Text { text: label.to_owned(), font: colors.font.clone(), color },
-    );
+    scene.push_text(key, LocalRect::new(x, y, size.0, size.1), label, &colors.font, color);
 }
 
 pub(crate) fn tooltip_scene(
@@ -515,6 +510,8 @@ pub(crate) struct Hover {
     pub dismissed: bool,
 }
 
+const CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
 pub(crate) struct MenuState {
     pub output: String,
     pub source: MenuSource,
@@ -527,6 +524,8 @@ pub(crate) struct MenuState {
     pub origin: (f64, f64),
     /// From the last step; hit-testing reads it.
     pub layout: Option<MenuLayout>,
+    /// When the user entries' check marks were last refreshed.
+    pub checked_at: Option<Instant>,
 }
 
 /// A tray menu being fetched: where to open it when it arrives.
@@ -559,6 +558,8 @@ pub(crate) struct PopupLayer {
     pub map_edits: Vec<crate::bar_map::MapEdit>,
     /// Modifiers held by the MapCycle chord that just fired, stashed by the keyboard filter.
     pub cycle_mods: Option<crate::bar_map::ModMask>,
+    /// The learn overlay, while it is open (learn_runtime.rs).
+    pub learn: Option<crate::learn::LearnState>,
 }
 
 /// Where a point falls relative to the open menu.
@@ -576,6 +577,9 @@ const BTN_LEFT: u32 = 0x110;
 impl crate::state::RubixState {
     /// The pointer moved (global coordinates) with no grab: track the module it rests on.
     pub(crate) fn bar_hover(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) {
+        if self.bar_runtime.popup.hover.is_none() && !self.bar_runtime.has_hit_rects() {
+            return;
+        }
         let output = self.output_at(pos);
         let geo = output.as_ref().and_then(|o| self.space.output_geometry(o));
         let name = output.filter(|_| geo.is_some()).map(|o| o.name());
@@ -627,6 +631,7 @@ impl crate::state::RubixState {
             side,
             origin,
             layout: None,
+            checked_at: None,
         });
         let serial = SERIAL_COUNTER.next_serial();
         let location = Point::from((origin.0 + local.0, origin.1 + local.1));
@@ -679,6 +684,11 @@ impl crate::state::RubixState {
     /// Patches the open menu's check marks with probe results that arrived since it opened.
     pub(crate) fn refresh_menu_checks(&mut self) {
         let Some(menu) = self.bar_runtime.popup.menu.as_mut() else { return };
+        let now = Instant::now();
+        if menu.checked_at.is_some_and(|at| now.duration_since(at) < CHECK_INTERVAL) {
+            return;
+        }
+        menu.checked_at = Some(now);
         let mut changed = false;
         for (i, entry) in menu.user.iter().enumerate().filter(|(_, e)| e.is_stateful()) {
             changed |= menu.stack.set_checked(USER_ID_BASE + i as i32, entry.is_on());

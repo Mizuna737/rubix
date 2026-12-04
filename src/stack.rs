@@ -30,6 +30,17 @@ pub(crate) fn stack_step(order: &[u32], current: u32, forward: bool) -> Option<u
     order.get(next).copied()
 }
 
+/// As `stack_step`, but past either end it wraps to the other. `None` when
+/// `current` is not in the stack or the stack has nothing else to step to.
+pub(crate) fn stack_step_wrapping(order: &[u32], current: u32, forward: bool) -> Option<u32> {
+    let at = order.iter().position(|&id| id == current)?;
+    if order.len() < 2 {
+        return None;
+    }
+    let next = if forward { (at + 1) % order.len() } else { (at + order.len() - 1) % order.len() };
+    order.get(next).copied()
+}
+
 /// The member shown on top: the most recently focused one, falling back to the
 /// first in walk order for a group nothing in has held focus. `recent` is most
 /// recent first, as `FocusHistory::recent` yields it, so closing the top window

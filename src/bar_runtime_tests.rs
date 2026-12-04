@@ -53,6 +53,7 @@ fn inputs<'a>(
         size,
         cfg: bar.for_output(name),
         module_configs: &bar.module_configs,
+        learn: Box::leak(Box::new(crate::config::LearnConfig::default())),
         palette: palette(),
         grid: None,
         text: &Mono,

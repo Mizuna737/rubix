@@ -1,0 +1,481 @@
+# Handoff through batch 7 (see the end for batch 7). Batch 1 = devices/remap/profiles, batch 2 = per-device bindings + gestures, batch 3 = pointer bindings + drags, batch 4 = layers. Batch 5 = keyd port (see end). Batch 6 = typing-grade tap/hold + also (see end). Next: test 4-6 live with keyd stopped, then remove keyd.
+batch = 9
+r1 = "done, see [r1]"
+branch = "feat/input-bindings"
+
+[files]
+new = [
+  "src/devices.rs            # DeviceRegistry, LogicalDevice, NodeInfo, EventDevice, DeviceView",
+  "src/remap.rs              # RemapConfig, DeviceSelector, HeldKeys, parse_usb_id",
+  "src/device_profile.rs     # DeviceProfile(s), ProfileKey, built-in + user loading",
+  "src/evdev_keys.rs         # generated name<->code table; key_code(), key_name()",
+  "src/*_tests.rs            # devices, remap, device_profile",
+  "config/default/devices/{razerTartarus,corsairSideGridMouse,keyboard}.toml",
+]
+changed = [
+  "src/input.rs   # device_added/device_removed/rematch_device_profiles/remap_key/tag_button_device; keyboard arm remaps keycode before keyboard.input",
+  "src/udev.rs    # libinput DeviceAdded/Removed now feed the registry instead of being dropped",
+  "src/state.rs   # fields devices, device_profiles, held_remaps, input_device; reload_config swaps remap + reloads profiles",
+  "src/config.rs, src/config_loader.rs  # [remap] raw+resolved, schema entry, loader skips <config>/devices/",
+  "src/ipc.rs     # request list_devices -> reply devices",
+  "config/default/input.toml  # commented [remap] docs",
+]
+
+[types]
+NodeInfo = "per libinput node: node(sysname), vendor, product, name, group(u64 libinput device-group ptr), keyboard, pointer"
+LogicalDevice = "id(u32, never reused), vendor, product, name(shortest node name), nodes, profile(display name), seen_keys"
+EventDevice = "RubixState.input_device: node + Option<logical id>, set for every key and button event before dispatch"
+RemapConfig = "global + ordered device tables; resolve(Option<&DeviceIdent>, evdev_code) -> evdev_code"
+
+[config]
+remap_global = '[remap.global]  key = "target"'
+remap_device = '[remap.device."1532:0244"] or [remap.device."name:tartarus"]  key = "target"'
+precedence = "id table > name table > global; device entry key->itself opts out; one step, not transitive"
+scope = "keyboard-node keys only (evdev code +8 = xkb keycode). Pointer buttons are tagged with the device but not remapped."
+
+[profile_format]
+location = "config/default/devices/*.toml (built in via include_str; list in device_profile.rs BUILTIN) and <config_dir>/devices/*.toml (user, wins)"
+fields = "ids=[\"vid:pid\" hex], name, kind=Keyboard|Keypad|Mouse|Other, optional name_contains; [[key]] key(evdev name) x y w=1 h=1 shape=Rect|Round|Wheel label"
+units = "key units from top-left"
+fallback = "no profile -> LogicalDevice.seen_keys (exposed through list_devices as seen_keys)"
+
+[known_gaps]
+items = [
+  "keyd grabs Max's devices; Rubix sees mostly the keyd virtual keyboard (expected)",
+  "scroll axes are not keys; not in profiles",
+  "remap does not touch pointer buttons (btn_*); remap targets may be btn_* names but are fed to XKB as keycodes",
+  "LEDs are not synced to remapped lock keys",
+  "tracing::info line is per node add (nodes=N grows), not strictly once per logical device",
+  "winit backend has no DeviceAdded: events resolve to no logical device, only [remap.global] applies",
+  "profile layouts for the keyboard, the mouse grid and Tartarus thumb cluster are guesses; see report",
+]
+
+[notes_for_batch_2]
+items = [
+  "read RubixState.input_device in the keyboard filter/button arm for per-device bindings",
+  "key matching happens on the remapped key; raw physical key is available as the pre-remap evdev code in remap_key",
+  "HeldKeys is the pattern for per-key state that must survive config reload",
+  "device selectors: reuse remap::DeviceSelector for [keybinds.device.\"...\"]; profile name matching is not wired to selectors yet",
+]
+
+# ---------------------------------------------------------------- batch 2
+[batch2.files]
+new = [
+  "src/gesture.rs            # GestureEngine: pure state machine; KeyId, KeyCfg, Fire, Gesture; tests in gesture_tests.rs",
+  "src/input_bindings.rs     # BindingSelector, DeviceFacts, VirtualMods, GestureBinding, parse_gesture_trigger, InputBindings (find_keybind, key_cfg, gesture_chain)",
+]
+changed = [
+  "src/config.rs        # Keybind +vmods/description, matches(mods, vmask, sym); RawBinding::Described; RawKeybinds{device, flatten global}; RawGestures; [modifiers]; resolve_bind_table; Config.bindings",
+  "src/config_loader.rs # schema: modifiers, gestures",
+  "src/input.rs         # gesture_filter in keyboard filter; pointer other-input pre-step; timer; KeyAction::Consumed; one info log per logical device",
+  "src/state.rs         # gestures, gesture_epoch, gesture_timer, pending_gesture_fires, pointer_buttons_down; reload resets gestures then swaps bindings",
+  "src/remap.rs         # DeviceSelector::matches now pub(crate)",
+  "config/default/input.toml # syntax docs (commented)",
+]
+
+[batch2.config]
+device_table = '[keybinds.device."1532:0244"] | "name:<substr>" | "<profile display name>"; same chord syntax/values as [keybinds]'
+precedence = "device tables (vid:pid, then name:, then profile, ties by selector text) beat global; per trigger"
+gesture_trigger = '"[mods+]<evdev key name>:Tap|LongTap|DoubleTap" (evdev names as in [remap], NOT keysyms); mods = Super/Alt/Ctrl/Shift or declared virtual names'
+virtual_modifiers = '[modifiers] "f17" = "M5" (global, all devices); used as "M5+Super+x" in chords and gesture triggers; exact match like real mods'
+timing = "[gestures] long_tap_ms=250 double_tap_ms=200; [gestures.key.\"f17\"] per-key overrides; read at key press"
+description = '{ action = <name | { Spawn = ".." } | [list]>, description = "..." }; Keybind.description / GestureBinding.description (unused until UI)'
+
+[batch2.engine]
+api = "other_input(now, except, out) / key_down / key_up -> bool consumed / tick / reset / forget_device / active_mask() -> u64 / next_deadline()"
+glue = "input.rs gesture_filter (keyboard filter, before chord match), gesture_other_input (pointer), rearm_gesture_timer (calloop, one timer at next_deadline), run_gesture_fires (drained after keyboard.input and on timer)"
+clock = "RubixState.gesture_epoch.elapsed() in ms"
+consumption = "gesture key (declared by any applicable gesture binding or [modifiers]) is always consumed press+release; release consumed iff its press was (survives reload); plain chord binding on that key is never consulted"
+timers = "only the double-tap deadline needs one; long tap is decided at release"
+reload = "gesture_reset(): holds released, waiting taps dropped (not fired), consumed set kept, timer cancelled; then bindings swapped"
+pointer_input = "button press, nonzero axis, motion while pointer_buttons_down>0 call gesture_other_input() in a pre-step before the event match in process_input_event"
+
+[batch2.known_gaps]
+items = [
+  "[modifiers] is global; per-device modifier roles not supported (bindings are per device)",
+  "plain 'F17' chord bound on a gesture key is silently ignored (no config warning)",
+  "gesture triggers use evdev names, chords use keysyms: two vocabularies in one table",
+  "tap needs release before long_tap_ms even with no LongTap bound (a long press does nothing)",
+  "per-device selector 'profile name' match is exact, case-insensitive, no colon allowed in names",
+  "device_added info line fires on the first node only; its name may be refined when a later node with a shorter name joins",
+  "touch/tablet input does not count as other input",
+  "winit backend: no logical device, so only global bindings/gestures",
+]
+
+[batch2.notes_for_batch_3]
+items = [
+  "InputBindings::find_keybind / key_cfg show the pattern: scopes from device_facts(registry, input_device.device), device first then global, exact real+virtual modifier match",
+  "active virtual mods: state.gestures.active_mask() (u64 bits; name -> bit via config.bindings.mods.bit(name)); pointer button/axis already trigger other_input BEFORE the arm runs, so the mask is current when the arm reads it",
+  "pointer arms get EventDevice via tag_button_device; axes are not tagged yet (axis arm has no node tag call)",
+  "a matched pointer binding must consume the event; gesture_other_input already counted it as hold input regardless of whether a binding matches",
+  "dispatch with dispatch_chain (fallback chains); do not dispatch inside smithay filter closures, queue like pending_gesture_fires",
+]
+
+# ---------------------------------------------------------------- batch 3
+[batch3.files]
+new = [
+  "src/pointer_bindings.rs   # PointerTrigger/PointerBinding, parse_pointer_trigger, ScrollAccumulator, scroll_measure (pure)",
+  "src/pointer_drag.rs       # PointerDrag, DropTarget, DragEdit, edit_for_drop, band_slot_at/slot_rect, swap_within_group/swap_across_groups (pure)",
+  "src/pointer_input.rs      # RubixState glue: pointer_press/release_consumed/pointer_scroll, start_pointer_drag, drag motion/release/abort, run_pointer_drag_edits, swap_windows_in_model",
+  "src/grabs/drag_grab.rs    # WindowDragGrab (pointer) + WindowDragKeyboardGrab (Escape cancels)",
+  "src/pointer_bindings_tests.rs, src/pointer_drag_tests.rs",
+]
+changed = [
+  "src/input.rs        # NavAction +StackNextWrapping/StackPrevWrapping/SwapWindow/MoveWindow; dispatch_chain_with(chain, warp); tag_axis_device; button arm consumes bound press/release; axis arm consumes bound directions and rebuilds the frame after",
+  "src/input_bindings.rs # DeviceScope +pointer/modifiers/plain_keys; GlobalTables; modifier_for; find_pointer; has_pointer; shadowed_chord_warnings; VirtualMods::from_scopes; GestureTiming.scroll_distance",
+  "src/config.rs       # RawModifiers{device, flatten global}; [gestures] scroll_distance; resolve_bind_table -> BindTable (keybinds/gestures/pointer/plain_keys); device tables merged by selector text across keybinds+modifiers",
+  "src/gesture.rs      # a press past long_tap_ms with no LongTap bound is a tap (double-tap binding still waits)",
+  "src/stack.rs, state.rs # stack_step_wrapping, stack_neighbor_wrapping",
+  "src/compose.rs      # drag_ghost_elements (solid outlines+fills in stack_indicator.active_color), above popups, below cursor",
+  "src/bar_map.rs      # move_window_in_model now pub(crate), reused for drag moves",
+  "src/state.rs        # pointer_clicks_consumed, scroll_accumulators, pointer_drag, pointer_drag_edits",
+]
+
+[batch3.config]
+triggers = 'last chord token: ScrollUp|Down|Left|Right; LeftClick..ExtraClick (Middle/Side/Extra bare ok; bare Left/Right stay arrow keys); LeftDrag..ExtraDrag; raw btn_* name = click'
+scroll = "wheel: one action per 120 v120 (accumulated); finger/continuous: one per [gestures] scroll_distance (default 30); direction reversal drops the remainder; max 8 actions per event"
+modifiers_device = '[modifiers.device."<selector>"] same selectors/precedence as keybinds; names are global, roles per device; modifier_for(facts, code)'
+consumption = "matched scroll axis / click press+release consumed; drag press consumed only if a grid window is under the pointer; over a bar module only with a real or virtual modifier held; skipped while any pointer grab is active"
+precedence = "drag beats click on the same button+mods when a window is under the pointer"
+
+[batch3.drag]
+flow = "press -> window_id_at + grid slot -> focus window -> set WindowDragGrab + WindowDragKeyboardGrab -> motion updates PointerDrag{pos,target} + nudge_render -> release queues DragEdit (pointer_drag_edits) and unsets both grabs -> run_pointer_drag_edits after pointer.button returns"
+targets = "Window under pointer (not itself) or EmptyGroup (visible column whose active group has no layout); Swap: window drop swaps (cross-monitor ok), empty = move; Move: window drop joins group (same monitor, not same group), empty = move"
+swap_impl = "no model swap API: each group is mem::replace'd out via set_active_slot+active_group_mut, leaves renamed (find_window_mut), put back; same group uses a placeholder id"
+cancel = "Escape (keyboard grab), drop on nothing/self/other-monitor move; pointer_drag_abort is idempotent and also run from grab.unset"
+
+[batch3.known_gaps]
+items = [
+  "bare Left/Right clicks need the Click suffix (LeftClick/RightClick): Left/Right are arrow keysyms",
+  "raw btn_* names are clicks only (no raw drags)",
+  "drag moves are same-monitor only; swaps may cross monitors",
+  "a hidden stack member cannot be a drop target (only the visible one is under the pointer)",
+  "a chord pressed during a drag still runs (no cancel on chords); other keys are swallowed, releases forwarded",
+  "Escape release reaches the client without its press",
+  "plain-chord-on-gesture-key warning matches evdev names against the chord's last token, so only names both vocabularies share (letters, digits, F-keys) are checked",
+  "ghost is an outline of the window rect, not a texture; colors come from [stack_indicator] active_color",
+  "touch/tablet pointer events never trigger bindings; winit backend: no logical device, global tables only",
+]
+
+[batch3.notes_for_batch_4]
+items = [
+  "layers should extend DeviceScope-like tables: a layer = keybinds + gestures + pointer + modifiers + remap overlay; find_keybind/find_pointer/modifier_for iterate scopes_for(facts), insert layer scopes before device scopes",
+  "InputBindings::has_pointer / gesture_keys are precomputed in new(): recompute when layers toggle",
+  "pointer_chain() in pointer_input.rs is the single pointer lookup; gesture_filter/key_cfg the keyboard one",
+  "game mode = layer that makes is_gesture_key false and passes raw keys; the gesture filter pre-check (is_idle + is_gesture_key) is the hook",
+]
+
+# ---------------------------------------------------------------- batch 4
+[batch4.files]
+new = [
+  "src/layers.rs           # LayerState (auto/manual/since stamps), LayerInfo, LayerOp: pure; tests in layers_tests.rs",
+  "src/layer_runtime.rs    # RubixState glue: layers_sync(force), layers_apply, layer_manual, layer_views, active_layer_names",
+]
+changed = [
+  "src/input_bindings.rs  # Layer; BindingSelector::Any (a layer's own table); InputBindings.layers/active; find_in_scopes (layers -> device -> global, passthrough barrier); key_cfg/gesture_chain scope ids (layer ids >= 0x4000); recompute_derived (gesture_keys, has_pointer); resolve_remap",
+  "src/config.rs          # WindowMatcher/WindowFacts (shares matches_app_id_and_title with decoration rules, + fullscreen); RawLayer/RawWindowMatch; split_scopes/make_scope; resolve builds layers",
+  "src/remap.rs           # RemapConfig::lookup (Option) under resolve",
+  "src/input.rs           # NavAction +ToggleLayer/EnableLayer/DisableLayer(String); handled before the big match; remap_key uses resolve_remap; keyboard filter swallows non-Escape presses during a window drag",
+  "src/ipc.rs             # snapshot.active_layers; request list_layers -> reply layers",
+  "src/state.rs, main.rs, handlers/{mod,compositor}.rs # layer_state, layers_dirty; run loop syncs when layers_dirty||ipc_dirty (before the snapshot); focus_changed and focused-surface commit (only if a matcher uses app_id/title) set layers_dirty; reload swaps bindings then layers_sync(true)",
+  "src/config_loader.rs   # LAYER_SCHEMA, LAYER_WHEN_SCHEMA",
+  "config/default/input.toml # Layers docs + commented game layer",
+]
+
+[batch4.config]
+layer = "[layer.<name>] priority(i32, 0) passthrough(bool) when=[{app_id,title,effects_locked,fullscreen}] ; sub-tables [layer.<n>.keybinds(+.device.\"sel\")], [layer.<n>.modifiers(+.device)], [layer.<n>.remap(.global/.device)]"
+when = "any entry matches the focused window; fields in an entry all must match; no `when` = manual only; no focused window = no match"
+precedence = "priority desc, then most recently activated, then name. Per lookup: active layers in that order (inside a layer: device tables by selector rank, then its own table), then default device tables, then global. Hit wins."
+passthrough = "walk ends at the first passthrough layer: lower layers + defaults skipped for bindings, pointer bindings, gesture keys, modifier roles. Remaps are NOT blocked."
+manual = "Toggle/Enable/Disable set a manual override; cleared when the layer's automatic result next changes. Layers with no when keep manual state until toggled. Manual state survives reload for layers that still exist."
+side_effects = "any change of the active set calls gesture_reset (as reload), sets ipc_dirty, logs 'active layers: [...]'"
+
+[batch4.ids]
+gesture_binding_ids = "scope<<16|index; default device i -> i; global -> 0xFFFF; layer l scope s -> 0x4000 + l*64 + s (max 64 layers, 64 tables per layer)"
+
+[batch4.map_keymap]
+decision = "not made a layer: map/menu keys run in MenuKeyboardGrab (bar_map.rs map_key / bar_popup.rs menu_key), bypassing the binding filter; making it a layer means replacing that grab with filter-driven dispatch and re-deriving Ctrl+j/k edit chords and cycle-mod release. Risky, no user-visible gain."
+
+[batch4.known_gaps]
+items = [
+  "no bar indicator module (skipped); use IPC active_layers",
+  "no discrete layers-changed event, only the snapshot field (snapshot is pushed to subscribers on change)",
+  "no `output` or `floating` matcher (Rubix has no floating; output exists only on placement rules as a destination)",
+  "X11 title changes that arrive without a surface commit are noticed at the next focus/ipc_dirty/commit",
+  "matchers look at the keyboard-focused window only",
+  "a key pressed under one layer and released under another may deliver an orphan release to the client",
+  "layer change drops in-flight gestures even for automatic changes (focus switch while holding a virtual modifier releases it)",
+  "a bound key dropped during a window drag (non-Escape presses) is not queued or replayed",
+]
+
+[batch4.notes_for_batch_5]
+items = [
+  "keyd gameMode toggles -> [layer.game] with passthrough + when fullscreen, plus a manual ToggleLayer on the mouse's f13..f23 key",
+  "keyd layers/overloads map to [modifiers]/gestures; per-layer remap tables exist for remap-only layers",
+  "a layer's [modifiers] names join the global name space (from_scopes labels: layer.<n>.modifiers)",
+  "tartarus.toml bindings are global/device tables; check shadowed-chord warnings on load",
+]
+
+# ---------------------------------------------------------------- batch 5
+[batch5.files]
+new = [
+  "src/emit_key.rs          # EmitKey::parse / sequence (pure); tests in emit_key_tests.rs",
+  "src/key_fates.rs         # KeyFates: per-key press outcome so releases follow it; tests in key_fates_tests.rs",
+]
+changed = [
+  "src/input.rs          # NavAction +EmitKey(String)/NoOp (handled early in dispatch_nav_with); emit_key() injects via seat keyboard with a Forward filter; key_filter_tracked wraps key_filter (old closure body) with fates",
+  "src/config.rs         # resolve_when (rejects empty `when` entry), bad_emit_key (drops bind), [gestures.device], WindowMatcher::is_empty",
+  "src/input_bindings.rs # GestureTiming per_device; for_key(facts, code): key override > device > global",
+  "src/state.rs, main.rs, config_loader.rs, config/default/input.toml",
+]
+dotfiles = ["tartarusDevice.toml", "corsairDevices.toml", "gameLayer.toml"]
+
+[batch5.config]
+emit_key = '{ EmitKey = "grave" } | "Control+x": Super/Alt/Ctrl/Shift + one evdev key name; held modifiers are not touched; bad text drops the bind at load'
+noop = "NoOp: consumes a gesture key or click with no effect"
+gesture_device = '[gestures.device."<selector>"] long_tap_ms/double_tap_ms; per field key override > device > global'
+fates = "release consumed iff its press was (key = device id + remapped evdev code); no recorded press -> fresh decision. Also fixes Super-released-first chord releases and drag-swallowed presses."
+
+[batch5.design]
+capslock = "remapped to f24 (keyboards) / f20 (Tartarus) before XKB: a consumed Caps Lock would still latch in smithay's xkb state and leak on the next modifiers event"
+tartarus_thumb = "leftalt->leftshift and leftshift(T16)->f13 in the same remap table so gestures on f13 do not catch the thumb (remap is one step)"
+middlemouse = "pointer click binding MiddleClick = EmitKey enter (remap does not touch buttons); fires on press, no repeat"
+game_layer = "priority 20 (above layerTest fsTest), passthrough, when fullscreen; mouse remaps 1..0,minus -> f13..f23; keeps hatches (Super+f, Super+Shift+f, space, Tab, Escape, volume), f24 capslock gestures and mouse equal toggle"
+real_config_check = "RUBIX_TEST_CONFIG_DIR=<dir> cargo test real_config -- --nocapture: loads a real config dir through the loader and asserts zero problems"
+
+[batch5.known_gaps]
+items = [
+  "mouse button 5 held is not a real Super: only M5 chords work (M5+Control+Return is not bound; Super+Control+Return is, raw)",
+  "keyd long tap fired at the timeout, Rubix fires LongTap on release",
+  "side buttons 2,3,4,6..minus: tap = NoOp, long press = tap (keyd sent unbound chords)",
+  "Shift variants of the thumbstick arrows are not bound (arrows only have Tap/LongTap without Shift)",
+  "EmitKey does not repeat while held; capslock tap grave and MiddleClick Enter are one press+release",
+  "Shift+f24 is the only modified capslock tap bound (Ctrl+caps etc. are consumed, do nothing)",
+  "with keyd running the passthrough game layer disables Super chords in fullscreen",
+]
+
+[batch5.deferred_to_batch6]
+items = [
+  "home-row mods: a s d f ; l k j (overloadi, 100ms quick-roll, 150/200ms hold)",
+  "e long = esc, x/c/v long = Ctrl+x/c/v, esc long = Super+Esc",
+  "1..0 minus equal long = F1..F12 (keyd had 0 -> f0, a typo), pageup long = home, pagedown long = end",
+  "keyd gameMode also turned those off on keyboards: the game layer needs matching opt-outs once they exist",
+]
+
+# ---------------------------------------------------------------- batch 6
+[batch6.files]
+new = [
+  "src/typing.rs, typing_tests.rs  # TypingEngine (pure): key(now,key,pressed,cfg,token,out)->Verdict, tick, pointer_input, reset, forget_device; Action Deliver(token)|Key|Alt; TypingCfg/Spec/Timing",
+]
+changed = [
+  "src/gesture.rs        # KeyCfg.also; assert_also / also_active / take_also_releases (reset, key_up, forget_device owe the release)",
+  "src/input_bindings.rs # RawModifier (name | {name, also}); ModifierRoles; DeviceScope.modifier_also/typing; GlobalTables.typing; typing_key, has_typing, modifier_role, mod_views, key_cfg_also",
+  "src/config.rs         # [typing] (+ layer.<n>.typing): RawTyping*, resolve_typing_table/timing; split_scopes carries typing; Config problems for bad keys",
+  "src/input.rs          # typing_filter + also_filter ahead of gesture_filter in key_filter; handle_key (keyboard arm body, also used by replays); replay_key; run_typing_actions; inject_key/emit_parsed_key; timer ticks both engines",
+  "src/pointer_input.rs  # pointer_chain tries mod_views",
+  "src/emit_key.rs, config_loader.rs, state.rs, main.rs",
+]
+dotfiles = ["keyboardTyping.toml (new)", "corsairDevices.toml (M5 also=Super)", "gameLayer.toml (comment only: passthrough already switches typing off)"]
+
+[batch6.config]
+typing = '[typing] tapping_term_ms=150 long_ms=200 streak_ms=100; [typing.global] / [typing.device."sel"] / [layer.<n>.typing.global|device]: key = { hold = "Shift"|key } | { long = "Control+x" } plus tapping_term_ms / long_ms / streak_ms per key; {} = plain (shadows lower tables); both hold and long = dropped'
+also = '[modifiers] "5" = { name = "M5", also = "Super" } (also in [modifiers.device] and layer tables); string form unchanged'
+precedence = "typing_key walks scopes like modifier_for: layers, device tables, global; passthrough layer = no typing keys"
+
+[batch6.design]
+pipeline = "key_filter: typing_filter -> also_filter -> gesture_filter -> chords. A key the engine withholds is Intercepted; the engine later returns Action::Deliver(token) and input.rs replays the saved (remapped keycode, state, time, device) through handle_key with typing_replay=true (typing and also filters skipped)"
+xkb = "a withheld press already updated XKB on arrival; replay_key sends an input_intercept Released first so the replay is the only count (xkb counts modifier presses per key)"
+hold_tap = "undecided until: other key pressed AND released while down (permissive hold), term elapsed, or pointer input -> hold (modifier Key press injected, then buffered events delivered); own release first -> tap (press, buffered events, release)"
+long_key = "second key pressed -> tap at once; term elapsed -> Alt chord sent once (EmitKey sequence), release swallowed; release before term -> tap"
+streak = "press within streak_ms of the previous key press (any key) -> plain, Pass live: real press now, real release later, client repeats"
+tradeoff = "an undecided typing key (pressed after a pause) cannot autorepeat: its press is withheld and a tap is delivered as press+release at release; holding becomes the modifier/alternate"
+also_impl = "a held key with also: first other keyboard press is withheld, real modifier injected, key replayed; pointer input injects it at once; release/reset/layer change/device removal inject the release. Bindings match the held mods three ways (mod_views): as held, real hidden (M5+x), virtual hidden (Super+x)"
+reset = "gesture_reset also resets typing: undecided key and buffer become plain taps, held hold-modifiers released, physical release swallowed"
+
+[batch6.known_gaps]
+items = [
+  "typing keys that are physically modifiers (a hold-tap on leftshift) are not supported: XKB press counting assumes withheld keys are not modifiers except via the replay compensation",
+  "also=Super while a physical Super is down: M5 release releases the shared Super too",
+  "typing key that is also a gesture key: gesture sees only the replayed plain key",
+  "a typing key's tap is press+release at decision time unless in a streak (no repeat), see tradeoff",
+  "permissive hold: a fast two-key roll where the second key is also released before the first (a down, s down, s up, a up) types the second key with the first's modifier",
+  "key times on replayed events are the original ones (client sees them late); serials are fresh",
+  "winit backend: typing tables only match global/layer scopes (no logical device)",
+  "never driven against real hardware yet: engine and config are unit-tested, the input.rs glue (replay, injection, timer) is not",
+]
+
+# ---------------------------------------------------------------- batch 8
+[batch8.files]
+new = [
+  "src/analog.rs, analog_tests.rs  # pure threshold/hysteresis engine: normalize, Point{edge,depth,hysteresis,binding}, AnalogEngine::update/forget_device/reset_points",
+  "src/analog_devices.rs           # sysfs candidate scan, session open, EVIOCGABS, calloop Generic reader, inotify hotplug; impl RubixState analog_init/analog_rescan/analog_close_all",
+  "tools/analogTestDevice.py, tools/analogTestProfile.toml  # python-evdev emitter + matching profile",
+]
+changed = [
+  "src/device_profile.rs   # ProfileAxis, [[axis]] code/key, DeviceProfiles::axes_for",
+  "src/input_bindings.rs   # AnalogBinding/parse_analog_trigger/AnalogTiming, DeviceScope.analog, GlobalTables.analog(+analog_timing), analog_points/analog_chain/is_analog_key, BindingView + binding_views",
+  "src/config.rs, config_loader.rs  # [analog] hysteresis + key overrides, BindTable.analog, Press@N/Release@N routed in resolve_bind_table, Keybind::trigger_parts",
+  "src/input.rs            # analog_sample, note_binding_fired; device_added/removed and gesture fires queue IpcEvents",
+  "src/ipc.rs              # IpcEvent, subscribe_events, get_bindings, get_theme, broadcast_events",
+  "src/state.rs, layer_runtime.rs, main.rs, udev.rs, devices.rs  # fields analog/analog_open/analog_session/pending_ipc_events/last_theme_json; udev wires session open + VT pause/resume",
+]
+
+[batch8.config]
+profile = '[[axis]] code = <evdev ABS code> key = "<profile key name>"'
+bindings = '"[mods+]key:Press@N" / "key:Release@N", N 1..=100, in keybinds, device and layer tables'
+analog = '[analog] hysteresis = 5 (percent); [analog.key."<key>"] hysteresis = N'
+
+[batch8.ids]
+note = "analog binding ids use the same pack(scope, index) scheme as gesture ids, resolved by analog_chain; points carry them through AnalogEngine"
+
+[batch8.ipc]
+subscribe = '{"type":"subscribe_events"}; pushes {"type":"event","event":layers_changed|binding_fired|device_added|device_removed,...}'
+queries = 'get_bindings{device?} -> bindings{device,layers,bindings[{scope,key,gesture,actions}]}; get_theme -> theme{theme|null}'
+
+[batch8.known_gaps]
+items = [
+  "never driven against real hardware: engine unit-tested, evdev/inotify/session glue is not; test with tools/analogTestDevice.py",
+  "first sample after open assumes previous depth 0 (no initial EVIOCGABS value): a key already down at open fires its points once",
+  "an axis node joins an existing logical device only if libinput announced the same vendor:product first; otherwise it is its own logical device (matched by selectors on ident/profile, so bindings still work)",
+  "inotify rescan runs on every create/remove in /dev/input: cheap, but a sysfs read per input node each time",
+  "hysteresis is per key, not per binding; Release@N arms at N+hysteresis capped at 100",
+  "get_bindings omits pointer bindings; plain chord labels use xkb keysym names",
+  "binding_fired does not report plain chords or typing-engine taps (typing keys are consumed upstream)",
+  "no continuous (depth-as-value) bindings",
+  "winit backend opens /dev/input/eventN directly and needs read permission",
+]
+
+[batch8.notes_for_batch_7]
+items = [
+  "learn mode can subscribe_events for binding_fired and call get_bindings per device to show what a key does; analog fires carry gesture 'Press@N'",
+  "profile [[axis]] entries give the learn UI which keys are analog; AnalogBinding triggers are written like gestures, so the toml_edit write-back can reuse the gesture path with a different suffix",
+]
+
+# ---------------------------------------------------------------- batch 7
+[batch7.files]
+new = [
+  "src/config_writeback.rs   # toml_edit write-back: edit_text (pure), apply_to_file, apply_to_new_file, camel_case, file_stem; shared with the bar's future edit mode",
+  "src/learn.rs             # LearnState machine: Screen Browse/Choose/Param/Script/Name, LearnKey, Outcome/WriteRequest, ACTIONS catalog, filter_matches (nucleo), chain_value",
+  "src/learn_rows.rs        # pure: scope_chain over the raw merged TOML, collect_rows with Source{table,key,file}, device_table, trigger identity, standard slots",
+  "src/learn_scene.rs       # pure scene: backdrop, panel, device schematic (picture_rects) or seen-keys grid, lists and text fields",
+  "src/learn_runtime.rs     # RubixState glue: toggle_learn, learn_takes_key/learn_takes_button, rows from live config, learn_write",
+  "src/*_tests.rs           # beside each of the above",
+]
+changed = [
+  "src/input.rs            # NavAction +ToggleLearn; early intercept in process_input_event (buttons, motion/axis swallowed) and in the keyboard arm after remap_key; analog_sample feeds the engine no points while open; remap_key/tag_button_device pub(crate)",
+  "src/bar_runtime.rs      # OutputBar.learn_tween, update_learn, popup_drawn index 4 (topmost); OutputInputs.learn; step_all closes the overlay when the bar is disabled",
+  "src/bar_popup.rs        # PopupLayer.learn",
+  "src/config.rs, config_loader.rs # [learn] (LearnConfig, LearnColor, LearnOutput), load_raw_sources()",
+  "src/input_bindings.rs   # VirtualMods::name(bit)",
+  "src/state.rs            # reload_config swaps config.learn and refreshes the open overlay's rows",
+  "Cargo.toml              # toml_edit = 0.22 (already in the tree under toml 0.8)",
+  "config/default/input.toml # commented ToggleLearn suggestion and the [learn] defaults",
+]
+
+[batch7.config]
+learn = "[learn] output width height align_x align_y padding corner_radius border_width picture_fraction key_size key_gap key_radius row_padding max_rows font font_size title_scale backdrop_color backdrop_opacity panel_color border_color text_color muted_color key_color key_opacity highlight_color highlight_opacity; colors are surface|theme name|hex"
+bind = '"Super+Alt+L" = "ToggleLearn" (suggestion only, commented in config/default/input.toml)'
+
+[batch7.design]
+input = "learn_takes_key feeds the seat's xkb state with input_intercept (so modifiers and UTF-8 work) and never forwards; key identity is (logical device, remapped evdev code); presses taken are remembered in LearnState.held so their releases are taken too, any other release flows on normally"
+rows = "rows come from re-reading the merged config (config::load_raw_sources) rather than the resolved bindings, because the overlay needs the TOML key as written, its table and its file; scope order mirrors InputBindings (active layers with their device tables, default device tables, global; a passthrough layer ends the chain)"
+control_keys = "Escape/Enter/Up/Down/Backspace/Delete operate the overlay only from keyboard-kind devices; text typing likewise"
+write = "existing binding: its own file/table; new binding: the device's keybinds.device table file, else a name prompt and a new <name>.toml; Hold/typing rows are read-only"
+
+[batch7.known_gaps]
+items = [
+  "never driven against real hardware or a running compositor: state machine, rows, scene geometry and write-back are unit-tested; the input interception and the draw path are not (glue is thin, see learn_runtime.rs)",
+  "a keyboard's own Escape/Enter/Up/Down/Delete/Backspace cannot be inspected from that keyboard",
+  "needs [bar] enabled (drawn by the bar's popup layer); with the bar off ToggleLearn logs a warning and does nothing",
+  "no pointer interaction: motion, scroll and clicks only select buttons; no mouse picking of slots or keys on the picture",
+  "text fields have no caret movement, selection or IME; the caret is always at the end",
+  "no way to add a new Press@N/Release@N analog point (existing ones are editable); no live depth view",
+  "the Hold group lists chords that use the key as a virtual modifier but cannot assign one (modifier roles are not written)",
+  "a key released after the overlay closed reaches the client without its press (harmless orphan release)",
+  "rows only list triggers whose key token matches (evdev name or unmodified keysym); a chord on Shift+<keysym> for a different keysym of the same key is not shown",
+  "the unbound-slot target is the first applicable device table by selector rank; layer device tables are never chosen for new bindings",
+  "touch and tablet input is not intercepted",
+]
+
+[batch7b]
+summary = "learn overlay shows and edits remaps, modifier roles and typing keys (rows before the gesture rows)"
+files = [
+  "src/learn_rows.rs   # Group +Remap/Role (before Typing, Tap..), Chain/scope_chain_full (selectors unioned over keybinds/typing/modifiers/remap, passthrough cut kept as hidden scopes), collect_entry_rows, describe_typing, with_entry_slots, build_rows (pure, used by runtime and the real_config test), entry_table, Row.current",
+  "src/learn.rs        # Screen::TypingChoose + Screen::Entry(EntryStep), WriteRequest::SetEntry/NewFileEntry, capture() for the remap picker, validation through the loader's own code",
+  "src/learn_runtime.rs # build_rows glue, remap-key capture in learn_takes_key, SetEntry/NewFileEntry writes",
+  "src/learn_scene.rs  # screens, group_label from [learn], role color",
+  "src/remap.rs, src/input_bindings.rs, src/config.rs # validate_entry, validate_modifier_entry, validate_typing_entry",
+  "src/config.rs, config_loader.rs, config/default/input.toml # [learn] role_color remap_label modifier_label typing_label",
+]
+known_gaps = [
+  "per-key typing timings are shown, not editable",
+  "remap picker on a keyboard: its own Enter/Escape/Backspace/Delete cannot be captured as targets (type the name or use another keyboard)",
+  "role rows for a key use the first table that names it; names declared in a lower table that a higher one shadows are not listed",
+  "pointer buttons get no remap/role/typing slots (remap does not touch buttons)",
+  "not driven on real hardware: rows verified against the real config in the real_config test only",
+]
+
+[batch7.notes_for_r2_device_control_panel]
+items = [
+  "seam: LearnState.device is a DeviceCard (name, profile, seen keys) and Screen is an enum; a device-control panel is a new Screen variant (or a sibling struct) reached from Browse with another control key, drawn by a new function beside paint_screen in learn_scene.rs on the right-hand pane",
+  "the picture is paint_picture(); per-key controls (KeyColors, KeyRanges) draw on the same picture_rects() output, so add an optional per-key color/value overlay argument rather than a second layout",
+  "addons arrive over the device-control protocol; tie a descriptor to the card by DeviceCard.profile.name or usb id (LogicalDevice vendor:product); the scene and state stay pure, the runtime owns the socket client",
+  "write-back for addon settings is the addon's own `set persist=true`, not config_writeback; config_writeback is for Rubix's own files",
+  "bindings with a DeviceControl action would show in rows like any other value (describe_value prints the table), and ACTIONS in learn.rs needs the new NavAction variant (param_of fails to compile until it is listed)",
+]
+
+# ---------------------------------------------------------------- batch 9
+[batch9.files]
+new = [
+  "src/depth_gesture.rs, depth_gesture_tests.rs  # pure: Tier, DepthTiers::select (highest N <= peak, plain fallback)",
+]
+changed = [
+  "src/gesture.rs         # KeyCfg.axis, Fire.peak, GestureEngine::note_depth, per-press peak in Held/Pending (double tap = min of both)",
+  "src/input_bindings.rs  # GestureBinding.depth, Trigger.depth, parse Tap@N etc, key_setup(...)->(KeyCfg, DepthTiers); key_cfg_also unchanged (axis=false)",
+  "src/input.rs, state.rs # analog_sample feeds note_depth + learn meter; depth_tiers captured in gesture_filter; queue_gesture_fires resolves by peak; key_has_axis",
+  "src/learn*.rs          # Meter, Selected.axis, EntryStep::DepthSlot, depth_slot(), depth row suffixes, meter paint; config [learn] meter_*",
+  "config/default/devices/razerTartarus.toml  # 20 [[axis]] entries (ABS 27..46)",
+]
+
+[batch9.config]
+syntax = '"[mods+]key:Tap@N" | LongTap@N | DoubleTap@N, N 1..100; Hold@N unsupported'
+rule = "highest N <= peak among that gesture's qualified bindings, else plain, else nothing; double tap peak = min of both taps"
+learn = "[learn] meter_color, meter_peak_color, meter_thickness"
+
+[batch9.known_gaps]
+items = [
+  "key edge (libinput) and axis samples (raw fd) are separate sources: a very fast tap handled in the same wakeup before its samples can resolve with a low peak; no synchronous drain",
+  "not driven on real hardware here; unit tests cover peak tracking, tier selection, parsing and learn state",
+  "the real non-analog Tartarus node (same vid:pid) counts as an axis key but gets no samples",
+  "the learn meter needs a profile schematic; the no-profile grid shows no meter",
+]
+
+# ---------------------------------------------------------------- R1
+[r1.files]
+new = [
+  "src/device_control.rs, device_control_tests.rs  # client threads (manager/reader/writer), DeviceControls cache, resolve() keyword logic, value_problem(), parse_value_text(); includes a live test against rubixDeviceKit's Server",
+]
+changed = [
+  "Cargo.toml             # rubix_device_kit path dep (default-features off); becomes git/crates once published",
+  "src/input.rs          # NavAction::DeviceControl{device,control,value: serde_json::Value}; dispatch_chain applies() consults the cache; dispatch_nav_with sends it",
+  "src/config.rs         # bad_device_control at load next to bad_emit_key",
+  "src/ipc.rs            # Request::ListDeviceControls -> Reply::DeviceControls",
+  "src/learn.rs, learn_scene.rs, learn_runtime.rs  # Param::Device, Screen::Device, DevicePick, pick_candidates, LearnState.controls refreshed on open and on every update",
+  "src/state.rs, main.rs # device_controls field, device_control::init after init_portal",
+  "config/default/input.toml, docs/specs/input-bindings.md",
+]
+
+[r1.config]
+syntax = '{ DeviceControl = { device = "tartarus_pro", control = "analog_mode", value = "Toggle" } }'
+keywords = "Toggle (Toggle), Next/Prev (Choice wrap, Range step clamped), Invoke (Trigger)"
+inapplicable = "addon/device/control absent, read only, keyword or literal does not fit the kind"
+
+[r1.known_gaps]
+items = [
+  "sets always persist (protocol default); no per-binding persist = false",
+  "the cache only knows the addon after its first successful connect; a press in the first second after an addon starts is inapplicable",
+  "a Range at its limit is applicable (clamped), so it does not fall through a chain",
+  "learn overlay row text for a DeviceControl is the generic table print (device x, control y, value z)",
+  "the overlay's lists refresh on addon updates, not mid-keystroke edits; no live value display (R2)",
+  "not driven against tartarusControl on this machine's compositor session: covered by unit tests and a live test against the kit's Server",
+]

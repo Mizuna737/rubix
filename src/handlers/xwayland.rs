@@ -5,7 +5,6 @@ use smithay::{
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Rectangle},
     wayland::{
-        seat::WaylandFocus,
         selection::{
             data_device::{
                 clear_data_device_selection, current_data_device_selection_userdata,
@@ -23,7 +22,6 @@ use smithay::{
 
 use crate::{
     focus::KeyboardFocusTarget,
-    model::{geometry::Rect, tiling::SplitDirection},
     RubixState,
 };
 
@@ -44,7 +42,13 @@ impl XWaylandShellHandler for RubixState {
     // intent in `pending_x11_focus`. This fires once that surface exists. Only
     // the window whose focus attempt was actually lost is re-focused here --
     // every other surface association is left alone.
-    fn surface_associated(&mut self, _xwm: XwmId, _wl_surface: WlSurface, window: X11Surface) {
+    fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, window: X11Surface) {
+        // The window entered `windows` before it had a surface, so the reverse index
+        // could not see it; this is the first point it can.
+        let tracked = self.windows.iter().find(|(_, w)| w.x11_surface() == Some(&window)).map(|(id, _)| *id);
+        if let Some(id) = tracked {
+            self.track_surface(&wl_surface, id);
+        }
         if let Some(id) = self.window_id_for_x11(&window) {
             if self.pending_x11_focus == Some(id) {
                 self.pending_x11_focus = None;
@@ -73,11 +77,7 @@ fn remove_x11_window(state: &mut RubixState, window: &X11Surface) {
     if target.is_none() {
         return;
     }
-    let id = state
-        .windows
-        .iter()
-        .find(|(_, w)| w.wl_surface().as_deref() == target.as_ref())
-        .map(|(id, _)| *id);
+    let id = target.as_ref().and_then(|s| state.window_id_for_surface(s));
 
     if let Some(id) = id {
         // Was this a menu rather than a window? Decided BEFORE the removal,
@@ -85,17 +85,13 @@ fn remove_x11_window(state: &mut RubixState, window: &X11Surface) {
         let unmanaged = state.windows.get(&id).is_some_and(crate::state::is_unmanaged);
         // No-op if this id was never added to the tiling model (OR windows) --
         // `remove_window_by_id` is id-based throughout.
-        state.remove_window_by_id(id);
         // A menu closing changes nothing about the grid, and `apply_layout` is
         // not free of side effects: it re-maps every tiled window, which used to
         // hoist them all to the top of the stack. Menu-bar navigation destroys
         // the old menu as it opens the next one, so that pass ran *between* the
         // new menu's map and its first frame and buried it behind the window it
         // belongs to -- the "blinks and disappears" report.
-        if !unmanaged {
-            state.apply_layout();
-        }
-        state.ipc_dirty = true;
+        state.finish_window_removed(id, !unmanaged);
         // Mirrors the `new X11 toplevel` log at `map_window_request` below --
         // this is the other half of that accounting, and previously logged
         // nothing at all.
@@ -136,6 +132,7 @@ impl XwmHandler for RubixState {
             let _ = window.configure(Some(rect));
             let id = self.next_window_id();
             let win = Window::new_x11_window(window);
+            self.track_window_surface(id, &win);
             self.windows.insert(id, win.clone());
             self.space.map_element(win, rect.loc, false);
             self.ipc_dirty = true;
@@ -159,6 +156,7 @@ impl XwmHandler for RubixState {
         let title = window.title();
         let win = Window::new_x11_window(window);
         let id = self.next_window_id();
+        self.track_window_surface(id, &win);
         self.windows.insert(id, win);
 
         if starts_fullscreen {
@@ -172,14 +170,7 @@ impl XwmHandler for RubixState {
         // A window that mapped already fullscreen lives outside the grid, so it
         // must not be given a tile slot here.
         if !starts_fullscreen {
-            let focused_id = self.focused_window_id();
-            let direction = focused_id
-                .and_then(|fid| self.window_rect(fid))
-                .map(Rect::longer_axis)
-                .unwrap_or(SplitDirection::Horizontal);
-            if let Some(monitor) = self.workspace.active_monitor_mut() {
-                monitor.add_window(direction, id, focused_id.unwrap_or(0));
-            }
+            self.insert_into_grid(id);
         }
         // Focus BEFORE laying out. A fullscreen window is hidden when another
         // window on its output holds focus, so laying out first can hand a window
@@ -223,6 +214,7 @@ impl XwmHandler for RubixState {
         let loc = window.last_configure().loc;
         let id = self.next_window_id();
         let win = Window::new_x11_window(window);
+        self.track_window_surface(id, &win);
         self.windows.insert(id, win.clone());
         // activate=FALSE. Stacking does not depend on it -- `map_element`
         // appends, and the topmost element is the last one inserted -- but
@@ -234,11 +226,13 @@ impl XwmHandler for RubixState {
         // it was in the middle of opening.
         self.space.map_element(win, (loc.x, loc.y), false);
         self.ipc_dirty = true;
+        self.nudge_paced_all();
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let _ = window.set_mapped(false);
         remove_x11_window(self, &window);
+        self.nudge_paced_all();
     }
 
     fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -246,6 +240,7 @@ impl XwmHandler for RubixState {
         // remaps itself around going fullscreen still owes us its monitor choice.
         self.x11_requested_geometry.remove(&window.window_id());
         remove_x11_window(self, &window);
+        self.nudge_paced_all();
     }
 
     // Fires when the X11 connection to XWayland breaks -- the only signal
@@ -600,10 +595,7 @@ impl RubixState {
         // map answer for any other one -- a configure or a move landing on a
         // window that merely happened to be waiting for its surface too.
         let target = window.wl_surface()?;
-        self.windows
-            .iter()
-            .find(|(_, w)| w.wl_surface().as_deref() == Some(&target))
-            .map(|(id, _)| *id)
+        self.window_id_for_surface(&target)
     }
 }
 
@@ -638,6 +630,7 @@ impl smithay::input::dnd::DndGrabHandler for RubixState {
         _location: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) {
         self.dnd_icon = None;
+        self.nudge_paced_all();
     }
 
     fn cancelled(
@@ -646,5 +639,6 @@ impl smithay::input::dnd::DndGrabHandler for RubixState {
         _location: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) {
         self.dnd_icon = None;
+        self.nudge_paced_all();
     }
 }

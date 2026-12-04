@@ -64,6 +64,10 @@ fn walk(root: &Path, dir: &Path, found: &mut Vec<PathBuf>, ancestors: &mut Vec<P
         // symlinked file or directory is treated as whatever it points to.
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         if meta.is_dir() {
+            // Device profiles (`devices/*.toml`) are data, not config: see device_profile.rs.
+            if dir == root && path.file_name().is_some_and(|n| n == "devices") {
+                continue;
+            }
             let Ok(real) = path.canonicalize() else { continue };
             if ancestors.contains(&real) {
                 continue; // this directory is its own ancestor via a symlink -- cycle
@@ -303,6 +307,10 @@ const RULE_SCHEMA: &[(&str, Schema)] = &[
     ("inactive_effect_luminance_nits", Schema::Leaf),
     ("effect_depth", Schema::Leaf),
     ("effect_fps", Schema::Leaf),
+    ("effect_settle_ms", Schema::Leaf),
+    ("dash_length", Schema::Leaf),
+    ("dash_gap", Schema::Leaf),
+    ("focus_fade_ms", Schema::Leaf),
 ];
 
 const WINDOW_RULE_SCHEMA: &[(&str, Schema)] = &[
@@ -378,7 +386,45 @@ const DECORATION_SCHEMA: &[(&str, Schema)] = &[
     ("stacked_effect_speed", Schema::Leaf),
     ("stacked_effect_depth", Schema::Leaf),
     ("stacked_effect_fps", Schema::Leaf),
+    ("effect_settle_ms", Schema::Leaf),
+    ("dash_length", Schema::Leaf),
+    ("dash_gap", Schema::Leaf),
+    ("focus_fade_ms", Schema::Leaf),
+    ("stacked_effect_settle_ms", Schema::Leaf),
+    ("stacked_dash_length", Schema::Leaf),
+    ("stacked_dash_gap", Schema::Leaf),
+    ("stacked_focus_fade_ms", Schema::Leaf),
+    ("sharing", Schema::Table(SHARING_SCHEMA)),
+    ("focus_sweep", Schema::Table(FOCUS_SWEEP_SCHEMA)),
     ("rule", Schema::ArrayOfTables(RULE_SCHEMA)),
+];
+
+const SHARING_SCHEMA: &[(&str, Schema)] = &[
+    ("color", Schema::Leaf),
+    ("luminance_nits", Schema::Leaf),
+    ("glow_margin", Schema::Leaf),
+    ("glow_falloff", Schema::Leaf),
+    ("effect", Schema::Leaf),
+    ("effect_speed", Schema::Leaf),
+    ("effect_luminance_nits", Schema::Leaf),
+    ("effect_depth", Schema::Leaf),
+    ("effect_fps", Schema::Leaf),
+    ("dash_length", Schema::Leaf),
+    ("dash_gap", Schema::Leaf),
+    ("include_monitor_shares", Schema::Leaf),
+];
+
+const FOCUS_SWEEP_SCHEMA: &[(&str, Schema)] = &[
+    ("enabled", Schema::Leaf),
+    ("style", Schema::Leaf),
+    ("duration_ms", Schema::Leaf),
+    ("length", Schema::Leaf),
+    ("color", Schema::Leaf),
+    ("nits", Schema::Leaf),
+    ("easing", Schema::Leaf),
+    ("min_interval_ms", Schema::Leaf),
+    ("handoff", Schema::Leaf),
+    ("grow_ms", Schema::Leaf),
 ];
 
 const WALLPAPER_SCHEMA: &[(&str, Schema)] = &[
@@ -386,6 +432,7 @@ const WALLPAPER_SCHEMA: &[(&str, Schema)] = &[
     ("mode", Schema::Leaf),
     ("luminance_scale", Schema::Leaf),
     ("interval_seconds", Schema::Leaf),
+    ("shuffle", Schema::Leaf),
     ("sdr_reference_nits", Schema::Leaf),
 ];
 
@@ -394,11 +441,48 @@ const IDLE_SCHEMA: &[(&str, Schema)] = &[
     ("screen_off_seconds", Schema::Leaf),
     ("inhibit_when_fullscreen", Schema::Leaf),
 ];
+const FULLSCREEN_SCHEMA: &[(&str, Schema)] = &[("overlay_above", Schema::Leaf), ("above_namespaces", Schema::Leaf)];
+const LOCK_SCHEMA: &[(&str, Schema)] = &[("color", Schema::Leaf), ("command", Schema::Leaf)];
 const LAYOUT_SCHEMA: &[(&str, Schema)] =
     &[("visible_columns", Schema::Leaf), ("outer_gap", Schema::Leaf), ("inner_gap", Schema::Leaf)];
-const ANIMATION_SCHEMA: &[(&str, Schema)] = &[("duration_ms", Schema::Leaf)];
+const ANIMATION_SCHEMA: &[(&str, Schema)] = &[
+    ("duration_ms", Schema::Leaf),
+    ("stack_switch", Schema::Leaf),
+    ("stack_duration_ms", Schema::Leaf),
+    ("stack_easing", Schema::Leaf),
+    ("stack_perspective", Schema::Leaf),
+    ("stack_dim", Schema::Leaf),
+];
 const INPUT_SCHEMA: &[(&str, Schema)] =
     &[("focus_follows_mouse", Schema::Leaf), ("mouse_follows_focus", Schema::Leaf)];
+const REMAP_SCHEMA: &[(&str, Schema)] = &[("global", Schema::FreeForm), ("device", Schema::FreeForm)];
+const LAYER_WHEN_SCHEMA: &[(&str, Schema)] = &[
+    ("app_id", Schema::Leaf),
+    ("title", Schema::Leaf),
+    ("effects_locked", Schema::Leaf),
+    ("fullscreen", Schema::Leaf),
+];
+const TYPING_TABLES_SCHEMA: &[(&str, Schema)] = &[("global", Schema::FreeForm), ("device", Schema::FreeForm)];
+const TYPING_SCHEMA: &[(&str, Schema)] = &[
+    ("tapping_term_ms", Schema::Leaf),
+    ("long_ms", Schema::Leaf),
+    ("streak_ms", Schema::Leaf),
+    ("dwell_ms", Schema::Leaf),
+    ("global", Schema::FreeForm),
+    ("device", Schema::FreeForm),
+];
+const LAYER_SCHEMA: &[(&str, Schema)] = &[
+    ("priority", Schema::Leaf),
+    ("passthrough", Schema::Leaf),
+    ("when", Schema::ArrayOfTables(LAYER_WHEN_SCHEMA)),
+    ("keybinds", Schema::FreeForm),
+    ("modifiers", Schema::FreeForm),
+    ("typing", Schema::Table(TYPING_TABLES_SCHEMA)),
+    ("remap", Schema::Table(REMAP_SCHEMA)),
+];
+const GESTURES_SCHEMA: &[(&str, Schema)] =
+    &[("long_tap_ms", Schema::Leaf), ("double_tap_ms", Schema::Leaf), ("scroll_distance", Schema::Leaf), ("key", Schema::FreeForm), ("device", Schema::FreeForm)];
+const ANALOG_SCHEMA: &[(&str, Schema)] = &[("hysteresis", Schema::Leaf), ("hold_ms", Schema::Leaf), ("key", Schema::FreeForm)];
 const DIAGNOSTICS_SCHEMA: &[(&str, Schema)] = &[("config_errors", Schema::Leaf), ("watchdog_secs", Schema::Leaf)];
 const THEME_SCHEMA: &[(&str, Schema)] = &[
     ("enable", Schema::Leaf),
@@ -446,6 +530,7 @@ const BAR_PERCENT_SCHEMA: &[(&str, Schema)] =
     ("size", Schema::Leaf),
     ("min_size", Schema::Leaf),
     ("max_size", Schema::Leaf),
+    ("min_chars", Schema::Leaf),
     ("interval_ms", Schema::Leaf),
     ("format", Schema::Leaf),
     ("level_bar", Schema::Leaf),
@@ -463,6 +548,17 @@ const BAR_TRAY_SCHEMA: &[(&str, Schema)] = &[
     ("slots", Schema::Leaf),
     ("icon_size", Schema::Leaf),
     ("hidden", Schema::Leaf),
+];
+
+const BAR_LAYERS_SCHEMA: &[(&str, Schema)] = &[
+    ("size", Schema::Leaf),
+    ("min_size", Schema::Leaf),
+    ("max_size", Schema::Leaf),
+    ("show_when_empty", Schema::Leaf),
+    ("empty_label", Schema::Leaf),
+    ("separator", Schema::Leaf),
+    ("labels", Schema::FreeForm),
+    ("colors", Schema::FreeForm),
 ];
 
 const BAR_VOLUME_SCHEMA: &[(&str, Schema)] = &[
@@ -498,7 +594,10 @@ const BAR_CUSTOM_SCHEMA: &[(&str, Schema)] = &[
     ("size", Schema::Leaf),
     ("min_size", Schema::Leaf),
     ("max_size", Schema::Leaf),
+    ("min_chars", Schema::Leaf),
     ("exec", Schema::Leaf),
+    ("icon", Schema::Leaf),
+    ("icon_color", Schema::Leaf),
     ("on_click", Schema::Leaf),
     ("on_click_right", Schema::Leaf),
     ("on_click_middle", Schema::Leaf),
@@ -507,6 +606,32 @@ const BAR_CUSTOM_SCHEMA: &[(&str, Schema)] = &[
     ("level_bar", Schema::Leaf),
     ("level_bar_nits", Schema::Leaf),
     ("level_bar_nits_track", Schema::Leaf),
+    ("emphasis_above", Schema::Leaf),
+    ("emphasis_color", Schema::Leaf),
+    ("classes", Schema::Leaf),
+];
+
+const BAR_RINGS_SCHEMA: &[(&str, Schema)] = &[
+    ("size", Schema::Leaf),
+    ("min_size", Schema::Leaf),
+    ("max_size", Schema::Leaf),
+    ("icon", Schema::Leaf),
+    ("icon_color", Schema::Leaf),
+    ("ring_width", Schema::Leaf),
+    ("ring_gap", Schema::Leaf),
+    ("on_click", Schema::Leaf),
+    ("on_click_right", Schema::Leaf),
+    ("on_click_middle", Schema::Leaf),
+    ("on_scroll_up", Schema::Leaf),
+    ("on_scroll_down", Schema::Leaf),
+    ("ring", Schema::ArrayOfTables(BAR_RING_SCHEMA)),
+];
+
+const BAR_RING_SCHEMA: &[(&str, Schema)] = &[
+    ("exec", Schema::Leaf),
+    ("color", Schema::Leaf),
+    ("nits", Schema::Leaf),
+    ("nits_track", Schema::Leaf),
     ("emphasis_above", Schema::Leaf),
     ("emphasis_color", Schema::Leaf),
     ("classes", Schema::Leaf),
@@ -585,7 +710,9 @@ const BAR_SCHEMA: &[(&str, Schema)] = &[
     ("volume", Schema::Table(BAR_VOLUME_SCHEMA)),
     ("network", Schema::Table(BAR_NETWORK_SCHEMA)),
     ("tray", Schema::Table(BAR_TRAY_SCHEMA)),
+    ("layers", Schema::Table(BAR_LAYERS_SCHEMA)),
     ("custom", Schema::Keyed(BAR_CUSTOM_SCHEMA)),
+    ("rings", Schema::Keyed(BAR_RINGS_SCHEMA)),
     // Keyed by connector name, so the keys cannot be listed.
     ("output", Schema::FreeForm),
 ];
@@ -608,10 +735,53 @@ const STACK_INDICATOR_SCHEMA: &[(&str, Schema)] = &[
     ("inactive_opacity", Schema::Leaf),
 ];
 
+const LEARN_SCHEMA: &[(&str, Schema)] = &[
+    ("role_color", Schema::Leaf),
+    ("meter_color", Schema::Leaf),
+    ("meter_peak_color", Schema::Leaf),
+    ("meter_thickness", Schema::Leaf),
+    ("remap_label", Schema::Leaf),
+    ("modifier_label", Schema::Leaf),
+    ("typing_label", Schema::Leaf),
+    ("output", Schema::Leaf),
+    ("width", Schema::Leaf),
+    ("height", Schema::Leaf),
+    ("align_x", Schema::Leaf),
+    ("align_y", Schema::Leaf),
+    ("padding", Schema::Leaf),
+    ("corner_radius", Schema::Leaf),
+    ("border_width", Schema::Leaf),
+    ("picture_fraction", Schema::Leaf),
+    ("key_size", Schema::Leaf),
+    ("key_gap", Schema::Leaf),
+    ("key_radius", Schema::Leaf),
+    ("row_padding", Schema::Leaf),
+    ("max_rows", Schema::Leaf),
+    ("font", Schema::Leaf),
+    ("font_size", Schema::Leaf),
+    ("title_scale", Schema::Leaf),
+    ("backdrop_color", Schema::Leaf),
+    ("backdrop_opacity", Schema::Leaf),
+    ("panel_color", Schema::Leaf),
+    ("border_color", Schema::Leaf),
+    ("text_color", Schema::Leaf),
+    ("muted_color", Schema::Leaf),
+    ("key_color", Schema::Leaf),
+    ("key_opacity", Schema::Leaf),
+    ("highlight_color", Schema::Leaf),
+    ("highlight_opacity", Schema::Leaf),
+];
+
 const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("layout", Schema::Table(LAYOUT_SCHEMA)),
     ("animation", Schema::Table(ANIMATION_SCHEMA)),
     ("input", Schema::Table(INPUT_SCHEMA)),
+    ("remap", Schema::Table(REMAP_SCHEMA)),
+    ("modifiers", Schema::FreeForm),
+    ("gestures", Schema::Table(GESTURES_SCHEMA)),
+    ("analog", Schema::Table(ANALOG_SCHEMA)),
+    ("typing", Schema::Table(TYPING_SCHEMA)),
+    ("layer", Schema::Keyed(LAYER_SCHEMA)),
     ("diagnostics", Schema::Table(DIAGNOSTICS_SCHEMA)),
     ("decoration", Schema::Table(DECORATION_SCHEMA)),
     ("sdr_white_nits", Schema::Leaf),
@@ -621,10 +791,13 @@ const ROOT_SCHEMA: &[(&str, Schema)] = &[
     ("rule", Schema::ArrayOfTables(WINDOW_RULE_SCHEMA)),
     ("wallpaper", Schema::Table(WALLPAPER_SCHEMA)),
     ("idle", Schema::Table(IDLE_SCHEMA)),
+    ("fullscreen", Schema::Table(FULLSCREEN_SCHEMA)),
+    ("lock", Schema::Table(LOCK_SCHEMA)),
     ("theme", Schema::Table(THEME_SCHEMA)),
     ("bar", Schema::Table(BAR_SCHEMA)),
     ("indicators", Schema::Table(INDICATORS_SCHEMA)),
     ("stack_indicator", Schema::Table(STACK_INDICATOR_SCHEMA)),
+    ("learn", Schema::Table(LEARN_SCHEMA)),
 ];
 
 /// Report every key in `table` that `RawConfig` does not recognise, naming

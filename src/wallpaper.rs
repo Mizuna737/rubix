@@ -32,16 +32,10 @@
 //! and through the ordinary `DECODE_SDR` on an HDR one, exactly like any other
 //! SDR surface.
 //!
-//! ## Animation
+//! ## Stills only
 //!
-//! Nothing here is animated yet, but the shape is built for it rather than
-//! retrofitted. A [`Wallpaper`] holds a *list* of [`DecodedFrame`]s and a
-//! cursor, and the render path asks it two questions -- [`Wallpaper::advance`]
-//! ("did the frame change?") and [`Wallpaper::next_deadline`] ("when should I
-//! repaint?"). A still image answers `false` and `None` forever, so the caller
-//! is written once and an animated decoder is a change to this module alone.
-//! `MemoryRenderBuffer::render` gives the in-place, damage-tracked upload path
-//! a per-frame swap would need.
+//! Only the first frame of an image is decoded; an animated decoder would need
+//! a memory budget that is not designed yet.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -75,23 +69,16 @@ pub enum WallpaperMode {
     Center,
 }
 
-/// One decoded frame. `duration` is `None` for a still image; an animated
-/// decoder fills it in and the render path starts calling [`Wallpaper::advance`].
-pub(crate) struct DecodedFrame {
-    pixels: Vec<u8>,
-    duration: Option<Duration>,
-}
-
 /// The result of decoding a file: everything needed to build a [`Wallpaper`],
 /// and nothing that needs a renderer. Kept separate from `Wallpaper` so the
 /// format and colour decisions -- which are the parts that can be silently
 /// wrong -- are testable without a GPU.
 pub(crate) struct Decoded {
-    frames: Vec<DecodedFrame>,
+    pixels: Vec<u8>,
     size: Size<i32, BufferCoords>,
     fourcc: Fourcc,
     decode: DecodeKind,
-    /// A pre-blurred copy of `frames[0].pixels`, same size and fourcc, built
+    /// A pre-blurred copy of `pixels`, same size and fourcc, built
     /// at decode time when backdrop frosting is enabled. `None` when frosting
     /// is off (`backdrop_blur_radius == 0` or no style enables it) -- see
     /// `blur_frame`.
@@ -100,31 +87,39 @@ pub(crate) struct Decoded {
 
 /// A decoded image plus the GPU-side buffer it is uploaded through.
 pub struct Wallpaper {
-    frames: Vec<DecodedFrame>,
-    current: usize,
-    /// When the current frame was shown. Unused while `frames.len() == 1`.
-    shown_at: Instant,
     buffer: MemoryRenderBuffer,
     /// The frosted variant of `buffer`, built once at decode time. `None`
     /// when frosting is off; a backdrop quad that wants blur but finds this
     /// `None` falls back to the sharp buffer rather than failing to draw.
-    /// Never re-derived on `advance` -- see `blur_frame`'s doc comment for why
-    /// that is fine for every wallpaper this compositor can currently decode.
     blurred: Option<MemoryRenderBuffer>,
     size: Size<i32, BufferCoords>,
     decode: DecodeKind,
 }
 
 impl Wallpaper {
+    #[cfg(test)]
+    fn pixels(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.buffer
+            .clone()
+            .render()
+            .draw(|dst| {
+                out = dst.to_vec();
+                Result::<_, std::convert::Infallible>::Ok(Vec::new())
+            })
+            .expect("infallible");
+        out
+    }
+
     fn new(decoded: Decoded) -> Self {
-        let Decoded { frames, size, fourcc, decode, blurred } = decoded;
+        let Decoded { pixels, size, fourcc, decode, blurred } = decoded;
         // Declared fully opaque: a wallpaper is the bottom of the stack and its
         // alpha is forced to 1.0 at decode. This is what lets occlusion culling
         // skip it entirely behind a fullscreen window, which matters because it
         // is the largest single element in the frame.
         let opaque = vec![Rectangle::from_size(size)];
         let buffer = MemoryRenderBuffer::from_memory(
-            MemoryBuffer::from_slice(&frames[0].pixels, fourcc, size),
+            MemoryBuffer::from_slice(&pixels, fourcc, size),
             1,
             Transform::Normal,
             Some(opaque.clone()),
@@ -138,58 +133,23 @@ impl Wallpaper {
             )
         });
         Wallpaper {
-            frames,
-            current: 0,
-            shown_at: Instant::now(),
             buffer,
             blurred,
             size,
             decode,
         }
     }
-
-    /// When the next frame is due, or `None` for a still image.
-    ///
-    /// The render loop uses this to arm a timer. A still wallpaper never arms
-    /// one, so a static desktop stays at zero repaints.
-    pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        let duration = self.frames.get(self.current)?.duration?;
-        Some(self.shown_at + duration)
-    }
-
-    /// Advance to the frame due at `now`, uploading it if it changed.
-    ///
-    /// Returns whether the visible frame changed, so the caller knows whether
-    /// to damage the output. Always `false` for a still image.
-    pub(crate) fn advance(&mut self, now: Instant) -> bool {
-        let Some(deadline) = self.next_deadline() else {
-            return false;
-        };
-        if now < deadline {
-            return false;
-        }
-        self.current = (self.current + 1) % self.frames.len();
-        self.shown_at = now;
-        let mut context = self.buffer.render();
-        context.draw(|dst| {
-            dst.copy_from_slice(&self.frames[self.current].pixels);
-            Result::<_, std::convert::Infallible>::Ok(vec![Rectangle::from_size(self.size)])
-        })
-        .expect("infallible");
-        true
-    }
 }
 
 /// A folder of images shown one at a time.
 ///
-/// Distinct from the per-file animation seam above: that swaps *frames within
-/// one image* and costs a memory copy, this swaps *whole files* and costs a
-/// decode. A ~2.5K AVIF takes over 100ms to decode, which is a visible hitch at
-/// any refresh rate, so a slideshow never decodes on the compositor thread --
+/// A swap replaces a whole file and costs a decode. A ~2.5K AVIF takes over
+/// 100ms to decode, which is a visible hitch at any refresh rate, so a
+/// slideshow never decodes on the compositor thread --
 /// see [`WallpaperManager::request_prefetch`].
 struct Slideshow {
-    /// Sorted, so the order is the same on every start. A directory listing is
-    /// not ordered by anything on its own.
+    /// Sorted, so the order is the same on every start (a directory listing is
+    /// not ordered by anything on its own), unless `shuffle` is set.
     entries: Vec<PathBuf>,
     index: usize,
     interval: Duration,
@@ -213,18 +173,36 @@ pub struct PrefetchedWallpaper {
     /// change between request and delivery would deliver a wallpaper frosted
     /// at the wrong strength.
     blur_radius: u32,
-    result: Result<Decoded, String>,
+    result: Result<Wallpaper, String>,
     /// The palette extracted from the same decode, off the compositor thread,
     /// when theming is enabled. Computed here rather than re-decoding later --
     /// the pixels are already in hand on this worker thread and extraction
     /// only costs a clustering pass over them, not a second decode.
     palette: Option<crate::palette::Palette>,
+    /// A startup decode (see `resolve_in_background`) rather than a slideshow
+    /// prefetch: it goes straight into `loaded` instead of waiting for a swap.
+    initial: bool,
 }
 
 /// File extensions scanned when a directory is given. Matches what
 /// [`decode_file`] can actually open -- a directory of mixed formats should
 /// skip what it cannot read rather than fail the whole folder.
 const SUPPORTED_EXTENSIONS: [&str; 4] = ["avif", "png", "jpg", "jpeg"];
+
+/// Fisher-Yates with a time-seeded xorshift: order only has to differ between
+/// starts, and the `rand` build here has no OS entropy source.
+fn shuffle(entries: &mut [PathBuf]) {
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+        | 1;
+    for i in (1..entries.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        entries.swap(i, (state % (i as u64 + 1)) as usize);
+    }
+}
 
 /// Every readable image in a directory, sorted by path.
 fn scan_directory(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -274,6 +252,10 @@ pub struct WallpaperManager {
     /// The path a worker thread is currently decoding, so the same image is not
     /// queued twice.
     inflight: Option<PathBuf>,
+    /// Startup decodes still on a worker thread; see `resolve_in_background`.
+    initial_inflight: Vec<PathBuf>,
+    /// Set only for the duration of `resolve_in_background`.
+    decode_in_background: bool,
     /// What luminance in the *source image* counts as white when tone-mapping
     /// onto an SDR output -- measured before `scale` is applied, so the two are
     /// independent. See `config::WallpaperConfig::sdr_reference_nits`.
@@ -333,6 +315,8 @@ impl Default for WallpaperManager {
             slideshow: None,
             prefetch: None,
             inflight: None,
+            initial_inflight: Vec::new(),
+            decode_in_background: false,
             decode_tx: None,
             palettes: HashMap::new(),
             theme_params: None,
@@ -402,7 +386,10 @@ impl WallpaperManager {
         self.prefetch = None;
         match &wallpaper.path {
             Some(path) if path.is_dir() => match scan_directory(path) {
-                Ok(entries) => {
+                Ok(mut entries) => {
+                    if wallpaper.shuffle {
+                        shuffle(&mut entries);
+                    }
                     let interval = Duration::from_secs(wallpaper.interval_seconds.max(1));
                     // Rescanned every time, so images added to the folder are
                     // picked up; the current one is then found again by path
@@ -444,6 +431,13 @@ impl WallpaperManager {
         let palette_sdr_white_nits = self.theme_params.as_ref().map(|p| p.sdr_white_nits);
         for path in &wanted {
             if self.loaded.contains_key(path) {
+                continue;
+            }
+            if self.decode_in_background && self.decode_tx.is_some() {
+                if !self.initial_inflight.contains(path) {
+                    self.initial_inflight.push(path.clone());
+                    self.spawn_decode(path.clone(), true);
+                }
                 continue;
             }
             match load(path, self.scale, self.backdrop_blur_radius, palette_sdr_white_nits) {
@@ -541,34 +535,82 @@ impl WallpaperManager {
         {
             return;
         }
+        if self.decode_tx.is_none() {
+            return;
+        }
+        self.inflight = Some(next.clone());
+        self.spawn_decode(next, false);
+    }
+
+    /// Like `resolve`, but images not already decoded are decoded on worker
+    /// threads and arrive through `receive_prefetch`. Used once at startup so
+    /// the decode overlaps backend bring-up; outputs show the background
+    /// colour until it lands. Needs the decode channel set first, else it
+    /// decodes inline like `resolve`.
+    pub(crate) fn resolve_in_background(
+        &mut self,
+        wallpaper: &crate::config::WallpaperConfig,
+        outputs: &[crate::config::OutputConfig],
+        decoration: &crate::config::DecorationConfig,
+    ) -> Vec<String> {
+        self.decode_in_background = true;
+        let problems = self.resolve(wallpaper, outputs, decoration);
+        self.decode_in_background = false;
+        problems
+    }
+
+    /// Decode `path` on a detached worker thread and send it back through the
+    /// decode channel. `initial` marks a startup decode, which the compositor
+    /// is waiting on and so runs at normal priority.
+    fn spawn_decode(&self, next: PathBuf, initial: bool) {
         let Some(tx) = self.decode_tx.clone() else { return };
         let scale = self.scale;
         let blur_radius = self.backdrop_blur_radius;
         let palette_sdr_white_nits = self.theme_params.as_ref().map(|p| p.sdr_white_nits);
-        self.inflight = Some(next.clone());
         // A detached thread per image rather than a pool: one decode every
         // `interval` seconds, and the thread exits as soon as it has sent.
         std::thread::spawn(move || {
-            let result = decode_file(&next, scale, blur_radius);
+            // Decoding is background work: it must never compete with the
+            // compositor's own threads for a core. Linux applies `who == 0`
+            // to the calling thread only, and threads spawned from here
+            // (the blur) inherit it.
+            if !initial {
+                unsafe { libc::setpriority(libc::PRIO_PROCESS as _, 0, 19) };
+            }
+            let decoded = decode_file(&next, scale, blur_radius);
             // Extracted here, alongside the decode this thread already paid
             // for, rather than back on the compositor thread -- the pixels
             // are already in hand and a second decode would be needed to get
             // them there. `None` when theming is off, so a wallpaper-only
             // config pays nothing extra.
-            let palette = match (&result, palette_sdr_white_nits) {
-                (Ok(decoded), Some(nits)) => decoded.frames.first().and_then(|frame| {
-                    crate::palette::extract(&frame.pixels, decoded.size, decoded.fourcc, decoded.decode, nits)
-                }),
+            let palette = match (&decoded, palette_sdr_white_nits) {
+                (Ok(decoded), Some(nits)) => crate::palette::extract(
+                    &decoded.pixels,
+                    decoded.size,
+                    decoded.fourcc,
+                    decoded.decode,
+                    nits,
+                ),
                 _ => None,
             };
+            // The ~33 MB upload copy is made here too, so the compositor
+            // thread only moves a finished `Wallpaper` into place.
+            let result = decoded.map(Wallpaper::new);
             // A send failure means the compositor is gone; there is nothing
             // useful to do about it and nothing to clean up.
-            let _ = tx.send(PrefetchedWallpaper { path: next, scale, blur_radius, result, palette });
+            let _ = tx.send(PrefetchedWallpaper { path: next, scale, blur_radius, result, palette, initial });
+            // The decode and blur scratch (hundreds of MB at 4K) is freed by
+            // now, but glibc keeps it in this thread's arena; hand it back.
+            unsafe { libc::malloc_trim(0) };
         });
     }
 
-    /// Take delivery of a prefetched image from the worker thread.
-    pub(crate) fn receive_prefetch(&mut self, message: PrefetchedWallpaper) {
+    /// Take delivery of a prefetched image from the worker thread. Returns a
+    /// problem worth surfacing when a startup decode failed.
+    pub(crate) fn receive_prefetch(&mut self, message: PrefetchedWallpaper) -> Option<String> {
+        if message.initial {
+            return self.receive_initial(message);
+        }
         if self.inflight.as_ref() == Some(&message.path) {
             self.inflight = None;
         }
@@ -579,14 +621,14 @@ impl WallpaperManager {
             || message.blur_radius != self.backdrop_blur_radius
         {
             self.prime_prefetch();
-            return;
+            return None;
         }
         match message.result {
-            Ok(decoded) => {
+            Ok(wallpaper) => {
                 if let Some(palette) = message.palette {
                     self.palettes.insert(message.path.clone(), palette);
                 }
-                self.prefetch = Some((message.path, Wallpaper::new(decoded)));
+                self.prefetch = Some((message.path, wallpaper));
             }
             Err(e) => {
                 // Logged, not surfaced through the diagnostics sink: one
@@ -595,6 +637,41 @@ impl WallpaperManager {
                 tracing::warn!("wallpaper {}: {e}", message.path.display());
                 self.skip_unreadable(&message.path);
             }
+        }
+        None
+    }
+
+    fn receive_initial(&mut self, message: PrefetchedWallpaper) -> Option<String> {
+        self.initial_inflight.retain(|p| p != &message.path);
+        // A config reload since the request either decoded this path inline
+        // already or no longer wants it at these settings.
+        let wanted = self.default_path.as_ref() == Some(&message.path)
+            || self.assignments.values().any(|p| p == &message.path);
+        if !wanted
+            || self.loaded.contains_key(&message.path)
+            || (message.scale - self.scale).abs() > 1e-4
+            || message.blur_radius != self.backdrop_blur_radius
+        {
+            return None;
+        }
+        match message.result {
+            Ok(wallpaper) => {
+                tracing::info!(
+                    "wallpaper {}: {}x{} {:?} at {:.3}s",
+                    message.path.display(),
+                    wallpaper.size.w,
+                    wallpaper.size.h,
+                    wallpaper.decode,
+                    crate::since_start(),
+                );
+                self.loaded.insert(message.path.clone(), wallpaper);
+                if let Some(palette) = message.palette {
+                    self.palettes.insert(message.path, palette);
+                }
+                self.recompute_theme();
+                None
+            }
+            Err(e) => Some(format!("wallpaper {}: {e}", message.path.display())),
         }
     }
 
@@ -706,19 +783,6 @@ impl WallpaperManager {
 
     pub(crate) fn for_output(&self, output: &str) -> Option<&Wallpaper> {
         self.loaded.get(self.path_for(output)?)
-    }
-
-    /// Advance every output's wallpaper and report whether any frame changed.
-    /// Inert while all wallpapers are stills.
-    // Not `any`, despite what clippy suggests: `any` short-circuits on the
-    // first wallpaper that changed, leaving every other output stuck on a stale
-    // frame. Every wallpaper must be advanced, and the return value is a
-    // summary of that -- not a search.
-    #[allow(clippy::unnecessary_fold)]
-    pub(crate) fn advance_all(&mut self, now: Instant) -> bool {
-        self.loaded
-            .values_mut()
-            .fold(false, |changed, w| w.advance(now) || changed)
     }
 
     /// Whether any output is showing HDR-range wallpaper content. Drives the
@@ -1124,30 +1188,7 @@ pub(crate) fn place(
     }
 }
 
-// SMPTE ST 2084 (PQ) constants. Same numbers as the shader's `pq_eotf`; this
-// is the CPU-side pair, used to apply a luminance gain at decode time.
-const PQ_M1: f64 = 0.1593017578125;
-const PQ_M2: f64 = 78.84375;
-const PQ_C1: f64 = 0.8359375;
-const PQ_C2: f64 = 18.8515625;
-const PQ_C3: f64 = 18.6875;
-
-/// PQ signal (0..1) -> luminance in cd/m². Inverse of [`pq_oetf`].
-fn pq_eotf(signal: f64) -> f64 {
-    let ep = signal.max(0.0).powf(1.0 / PQ_M2);
-    let num = (ep - PQ_C1).max(0.0);
-    let den = PQ_C2 - PQ_C3 * ep;
-    if den <= 0.0 {
-        return 10000.0;
-    }
-    (num / den).powf(1.0 / PQ_M1) * 10000.0
-}
-
-/// Luminance in cd/m² -> PQ signal (0..1). Inverse of [`pq_eotf`].
-fn pq_oetf(nits: f64) -> f64 {
-    let y = (nits / 10000.0).clamp(0.0, 1.0).powf(PQ_M1);
-    ((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y)).powf(PQ_M2)
-}
+use crate::color_math::{pq_eotf, pq_oetf};
 
 /// A 10-bit PQ code -> 10-bit PQ code table applying a linear-light gain.
 ///
@@ -1168,12 +1209,7 @@ fn pq_gain_table(scale: f32) -> [u16; 1024] {
 
 /// The sRGB counterpart, for an SDR wallpaper. Same idea, 256 entries.
 fn srgb_gain_table(scale: f32) -> [u8; 256] {
-    fn to_linear(v: f64) -> f64 {
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    }
-    fn to_srgb(v: f64) -> f64 {
-        if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
-    }
+    use crate::color_math::{linear_to_srgb as to_srgb, srgb_to_linear as to_linear};
     let scale = scale as f64;
     let mut table = [0u8; 256];
     for (code, entry) in table.iter_mut().enumerate() {
@@ -1241,15 +1277,35 @@ fn box_blur_horizontal(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius:
 /// across every column rather than allocated per-column, since `w` can be in
 /// the thousands.
 fn box_blur_vertical(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: usize) {
-    let mut column = vec![0.0f32; h];
-    let mut blurred = vec![0.0f32; h];
-    for x in 0..w {
-        for y in 0..h {
-            column[y] = src[y * w + x];
+    if h == 0 || w == 0 {
+        return;
+    }
+    if radius == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    // Row-wise running sums, one per column: same additions in the same order
+    // as `box_blur_line` per column, but every access is a contiguous row.
+    let clamp = |i: isize| -> usize { i.clamp(0, h as isize - 1) as usize };
+    let ir = radius as isize;
+    let window = (2 * radius + 1) as f32;
+    let mut sums = vec![0.0f32; w];
+    for k in -ir..=ir {
+        let row = &src[clamp(k) * w..][..w];
+        for (sum, v) in sums.iter_mut().zip(row) {
+            *sum += v;
         }
-        box_blur_line(&column, &mut blurred, radius);
-        for y in 0..h {
-            dst[y * w + x] = blurred[y];
+    }
+    for (out, sum) in dst[..w].iter_mut().zip(&sums) {
+        *out = sum / window;
+    }
+    for y in 1..h {
+        let add = &src[clamp(y as isize + ir) * w..][..w];
+        let sub = &src[clamp(y as isize - ir - 1) * w..][..w];
+        let out = &mut dst[y * w..][..w];
+        for x in 0..w {
+            sums[x] += add[x] - sub[x];
+            out[x] = sums[x] / window;
         }
     }
 }
@@ -1267,26 +1323,34 @@ fn box_blur_plane(plane: &mut [f32], w: usize, h: usize, radius: usize) {
     }
 }
 
+/// Blur the three channel planes concurrently; they are independent.
+fn box_blur_planes(planes: [&mut Vec<f32>; 3], w: usize, h: usize, radius: usize) {
+    std::thread::scope(|scope| {
+        for plane in planes {
+            scope.spawn(move || box_blur_plane(plane, w, h, radius));
+        }
+    });
+}
+
 /// Blur a packed `Xbgr2101010` (PQ) frame: unpack each 10-bit channel, PQ EOTF
 /// to linear nits, blur, PQ OETF back, repack. Alpha is left at fully opaque
 /// (`0b11`) to match `pack_rgb10`.
 fn blur_pq_rgba(pixels: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
     let n = w * h;
+    let lut = crate::color_math::pq_decode_lut();
     let mut r = vec![0.0f32; n];
     let mut g = vec![0.0f32; n];
     let mut b = vec![0.0f32; n];
     for (i, chunk) in pixels.chunks_exact(4).enumerate() {
         let packed = u32::from_le_bytes(chunk.try_into().expect("4-byte chunk"));
-        r[i] = pq_eotf(((packed & 0x3ff) as f64) / 1023.0) as f32;
-        g[i] = pq_eotf((((packed >> 10) & 0x3ff) as f64) / 1023.0) as f32;
-        b[i] = pq_eotf((((packed >> 20) & 0x3ff) as f64) / 1023.0) as f32;
+        r[i] = lut[(packed & 0x3ff) as usize];
+        g[i] = lut[((packed >> 10) & 0x3ff) as usize];
+        b[i] = lut[((packed >> 20) & 0x3ff) as usize];
     }
-    box_blur_plane(&mut r, w, h, radius);
-    box_blur_plane(&mut g, w, h, radius);
-    box_blur_plane(&mut b, w, h, radius);
+    box_blur_planes([&mut r, &mut g, &mut b], w, h, radius);
     let mut out = Vec::with_capacity(n * 4);
     for i in 0..n {
-        let code = |nits: f32| (pq_oetf(nits as f64) * 1023.0).round().clamp(0.0, 1023.0) as u32;
+        let code = crate::color_math::pq_encode_code;
         let packed = code(r[i]) | (code(g[i]) << 10) | (code(b[i]) << 20) | (0b11 << 30);
         out.extend_from_slice(&packed.to_le_bytes());
     }
@@ -1297,27 +1361,20 @@ fn blur_pq_rgba(pixels: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
 /// rather than absolute nits -- an SDR wallpaper has no absolute scale to
 /// preserve the way the PQ path does.
 fn blur_srgb_rgba(pixels: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
-    fn to_linear(v: f64) -> f64 {
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    }
-    fn to_srgb(v: f64) -> f64 {
-        if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
-    }
     let n = w * h;
+    let lut = crate::color_math::srgb_decode_lut();
     let mut r = vec![0.0f32; n];
     let mut g = vec![0.0f32; n];
     let mut b = vec![0.0f32; n];
     for (i, chunk) in pixels.chunks_exact(4).enumerate() {
-        r[i] = to_linear(chunk[0] as f64 / 255.0) as f32;
-        g[i] = to_linear(chunk[1] as f64 / 255.0) as f32;
-        b[i] = to_linear(chunk[2] as f64 / 255.0) as f32;
+        r[i] = lut[chunk[0] as usize];
+        g[i] = lut[chunk[1] as usize];
+        b[i] = lut[chunk[2] as usize];
     }
-    box_blur_plane(&mut r, w, h, radius);
-    box_blur_plane(&mut g, w, h, radius);
-    box_blur_plane(&mut b, w, h, radius);
+    box_blur_planes([&mut r, &mut g, &mut b], w, h, radius);
     let mut out = Vec::with_capacity(n * 4);
     for i in 0..n {
-        let code = |v: f32| (to_srgb(v.clamp(0.0, 1.0) as f64) * 255.0).round().clamp(0.0, 255.0) as u8;
+        let code = crate::color_math::srgb_encode_code;
         out.extend_from_slice(&[code(r[i]), code(g[i]), code(b[i]), 0xff]);
     }
     out
@@ -1354,10 +1411,7 @@ fn load(
 ) -> Result<(Wallpaper, Option<crate::palette::Palette>), String> {
     let decoded = decode_file(path, scale, blur_radius)?;
     let palette = palette_sdr_white_nits.and_then(|nits| {
-        decoded
-            .frames
-            .first()
-            .and_then(|frame| crate::palette::extract(&frame.pixels, decoded.size, decoded.fourcc, decoded.decode, nits))
+        crate::palette::extract(&decoded.pixels, decoded.size, decoded.fourcc, decoded.decode, nits)
     });
     Ok((Wallpaper::new(decoded), palette))
 }
@@ -1380,10 +1434,7 @@ fn decode_file(path: &Path, scale: f32, blur_radius: u32) -> Result<Decoded, Str
         "" => return Err("no file extension; cannot tell what format this is".into()),
         other => return Err(format!("unsupported format .{other} (want .avif, .png, .jpg)")),
     };
-    decoded.blurred = decoded
-        .frames
-        .first()
-        .and_then(|frame| blur_frame(&frame.pixels, decoded.size, decoded.fourcc, blur_radius));
+    decoded.blurred = blur_frame(&decoded.pixels, decoded.size, decoded.fourcc, blur_radius);
     Ok(decoded)
 }
 
@@ -1403,9 +1454,8 @@ pub(crate) fn palette_for_file(
     // costs a full second buffer, and blurring cannot change which colours are
     // present -- only how they are spatially arranged.
     let decoded = decode_file(path, scale, 0)?;
-    let frame = decoded.frames.first().ok_or("decoded image has no frames")?;
     crate::palette::extract(
-        &frame.pixels,
+        &decoded.pixels,
         decoded.size,
         decoded.fourcc,
         decoded.decode,
@@ -1432,12 +1482,16 @@ fn load_sdr(path: &Path, scale: f32) -> Result<Decoded, String> {
         chunk[3] = 0xff;
     }
     Ok(Decoded {
-        frames: vec![DecodedFrame { pixels, duration: None }],
+        pixels,
         size,
         fourcc: Fourcc::Xbgr8888,
         decode: DecodeKind::Sdr,
         blurred: None,
     })
+}
+
+fn avif_threads() -> i32 {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as i32
 }
 
 /// Owns an `avifDecoder` so every early return frees it.
@@ -1461,10 +1515,8 @@ impl Drop for AvifRgb {
 /// AVIF via libavif (dav1d). Reads the CICP block to decide the transfer
 /// function, which is the whole reason this format is worth special-casing.
 ///
-/// Only the first frame is decoded. Animated AVIF exposes the rest through
-/// repeated `avifDecoderNextImage` calls with per-frame `imageTiming`, which is
-/// what [`DecodedFrame::duration`] exists to hold -- but decoding every frame of
-/// a 4K sequence at ~33 MB each needs a memory budget that is not designed yet.
+/// Only the first frame is decoded: every frame of a 4K sequence at ~33 MB each
+/// needs a memory budget that is not designed yet.
 fn load_avif(path: &Path, scale: f32) -> Result<Decoded, String> {
     use libavif_sys::*;
 
@@ -1476,6 +1528,7 @@ fn load_avif(path: &Path, scale: f32) -> Result<Decoded, String> {
         if decoder.0.is_null() {
             return Err("could not create an AVIF decoder".into());
         }
+        (*decoder.0).maxThreads = avif_threads();
         if avifDecoderSetIOFile(decoder.0, c_path.as_ptr()) != AVIF_RESULT_OK {
             return Err("could not open file".into());
         }
@@ -1504,6 +1557,7 @@ fn load_avif(path: &Path, scale: f32) -> Result<Decoded, String> {
 
         let mut rgb = AvifRgb(std::mem::zeroed());
         avifRGBImageSetDefaults(&mut rgb.0, image);
+        rgb.0.maxThreads = avif_threads();
         rgb.0.format = AVIF_RGB_FORMAT_RGBA;
         rgb.0.depth = if hdr { 10 } else { 8 };
         // The image is composited as opaque (see `Wallpaper::new`), so alpha is
@@ -1528,7 +1582,7 @@ fn load_avif(path: &Path, scale: f32) -> Result<Decoded, String> {
             (pack_rgb8(&rgb.0, gain.as_ref()), Fourcc::Xbgr8888, DecodeKind::Sdr)
         };
         Ok(Decoded {
-            frames: vec![DecodedFrame { pixels, duration: None }],
+            pixels,
             size,
             fourcc,
             decode,
@@ -1746,13 +1800,13 @@ mod tests {
         let mut manager = WallpaperManager::default();
         let mut config = slideshow_config(&fixture("pq16.avif"), 300);
         assert!(manager.resolve(&config, &[], &crate::config::DecorationConfig::default()).is_empty());
-        let decoded = manager.for_output("DP-3").unwrap().frames[0].pixels.clone();
+        let decoded = manager.for_output("DP-3").unwrap().pixels();
 
         config.sdr_reference_nits = 2000.0;
         assert!(manager.resolve(&config, &[], &crate::config::DecorationConfig::default()).is_empty());
         assert_eq!(manager.sdr_reference_nits, 2000.0);
         assert_eq!(
-            manager.for_output("DP-3").unwrap().frames[0].pixels,
+            manager.for_output("DP-3").unwrap().pixels(),
             decoded,
             "changing the SDR reference must not re-decode",
         );
@@ -1909,6 +1963,7 @@ mod tests {
             mode: WallpaperMode::Fill,
             luminance_scale: 1.0,
             interval_seconds: interval,
+            shuffle: false,
             sdr_reference_nits: 203.0,
         }
     }
@@ -2016,8 +2071,9 @@ mod tests {
             path: b,
             scale: 1.0,
             blur_radius: 0,
-            result: decode_file(&fixture("sdr16.avif"), 1.0, 0),
+            result: decode_file(&fixture("sdr16.avif"), 1.0, 0).map(Wallpaper::new),
             palette: None,
+            initial: false,
         });
         assert!(manager.advance_slideshow(Instant::now() + Duration::from_secs(2)));
         assert!(!manager.output_has_hdr("DP-3"), "now on the SDR image");
@@ -2037,8 +2093,9 @@ mod tests {
             path: b,
             scale: 0.5, // manager is at 1.0
             blur_radius: 0,
-            result: decode_file(&fixture("sdr16.avif"), 0.5, 0),
+            result: decode_file(&fixture("sdr16.avif"), 0.5, 0).map(Wallpaper::new),
             palette: None,
+            initial: false,
         });
         assert!(manager.prefetch.is_none(), "stale gain must not be queued");
     }
@@ -2062,6 +2119,7 @@ mod tests {
             blur_radius: 0,
             result: Err("not an image".into()),
             palette: None,
+            initial: false,
         });
         let slideshow = manager.slideshow.as_ref().unwrap();
         assert_eq!(slideshow.entries.len(), 2);
@@ -2082,8 +2140,9 @@ mod tests {
             path: b,
             scale: 1.0,
             blur_radius: 0,
-            result: decode_file(&fixture("sdr16.avif"), 1.0, 0),
+            result: decode_file(&fixture("sdr16.avif"), 1.0, 0).map(Wallpaper::new),
             palette: None,
+            initial: false,
         });
         manager.advance_slideshow(Instant::now() + Duration::from_secs(2));
         assert_eq!(manager.loaded.len(), 1, "the previous image must be evicted");
@@ -2117,8 +2176,9 @@ mod tests {
             path: b.clone(),
             scale: 1.0,
             blur_radius: 0,
-            result: decode_file(&fixture("sdr16.avif"), 1.0, 0),
+            result: decode_file(&fixture("sdr16.avif"), 1.0, 0).map(Wallpaper::new),
             palette: None,
+            initial: false,
         });
         assert!(manager.advance_slideshow(Instant::now() + Duration::from_secs(2)));
         assert_eq!(manager.slideshow.as_ref().unwrap().index, 1);
@@ -2228,7 +2288,7 @@ mod tests {
         let bright = decode_file(&fixture("pq16.avif"), 1.0, 0).unwrap();
         let dim = decode_file(&fixture("pq16.avif"), 0.25, 0).unwrap();
         let red = |d: &Decoded| {
-            u32::from_le_bytes(d.frames[0].pixels[0..4].try_into().unwrap()) & 0x3ff
+            u32::from_le_bytes(d.pixels[0..4].try_into().unwrap()) & 0x3ff
         };
         assert!(red(&dim) < red(&bright), "{} !< {}", red(&dim), red(&bright));
     }
@@ -2243,14 +2303,15 @@ mod tests {
             mode: WallpaperMode::Fill,
             luminance_scale: 1.0,
             interval_seconds: 300,
+            shuffle: false,
             sdr_reference_nits: 203.0,
         };
         assert!(manager.resolve(&config, &[], &crate::config::DecorationConfig::default()).is_empty());
-        let before = manager.for_output("DP-3").unwrap().frames[0].pixels.clone();
+        let before = manager.for_output("DP-3").unwrap().pixels();
 
         let dimmed = crate::config::WallpaperConfig { luminance_scale: 0.25, ..config };
         assert!(manager.resolve(&dimmed, &[], &crate::config::DecorationConfig::default()).is_empty());
-        let after = manager.for_output("DP-3").unwrap().frames[0].pixels.clone();
+        let after = manager.for_output("DP-3").unwrap().pixels();
         assert_ne!(before, after, "a gain change must re-decode");
     }
 
@@ -2273,6 +2334,7 @@ mod tests {
             mode: WallpaperMode::Fill,
             luminance_scale: 1.0,
             interval_seconds: 300,
+            shuffle: false,
             sdr_reference_nits: 203.0,
         };
         manager.resolve(&config, &[], &crate::config::DecorationConfig::default());
@@ -2288,6 +2350,7 @@ mod tests {
             mode: WallpaperMode::Fill,
             luminance_scale: 1.0,
             interval_seconds: 300,
+            shuffle: false,
             sdr_reference_nits: 203.0,
         };
         manager.resolve(&config, &[], &crate::config::DecorationConfig::default());
@@ -2307,6 +2370,7 @@ mod tests {
             mode: WallpaperMode::Fill,
             luminance_scale: 1.0,
             interval_seconds: 300,
+            shuffle: false,
             sdr_reference_nits: 203.0,
         };
         manager.resolve(&config, &[], &crate::config::DecorationConfig::default());
@@ -2529,8 +2593,7 @@ mod tests {
         assert_eq!(decoded.decode, DecodeKind::HdrPq);
         assert_eq!(decoded.fourcc, Fourcc::Xbgr2101010);
         assert_eq!(decoded.size, buffer(16, 16));
-        assert_eq!(decoded.frames.len(), 1);
-        assert_eq!(decoded.frames[0].pixels.len(), 16 * 16 * 4);
+                assert_eq!(decoded.pixels.len(), 16 * 16 * 4);
     }
 
     #[test]
@@ -2541,7 +2604,7 @@ mod tests {
         assert_eq!(decoded.decode, DecodeKind::Sdr);
         assert_eq!(decoded.fourcc, Fourcc::Xbgr8888);
         assert_eq!(decoded.size, buffer(16, 16));
-        assert_eq!(decoded.frames[0].pixels.len(), 16 * 16 * 4);
+        assert_eq!(decoded.pixels.len(), 16 * 16 * 4);
     }
 
     #[test]
@@ -2551,7 +2614,7 @@ mod tests {
         // would be a lie and windows would composite against garbage.
         let decoded = decode_file(&fixture("sdr16.avif"), 1.0, 0).unwrap();
         assert!(
-            decoded.frames[0].pixels.chunks_exact(4).all(|p| p[3] == 0xff),
+            decoded.pixels.chunks_exact(4).all(|p| p[3] == 0xff),
             "every alpha byte must be 0xff",
         );
     }
@@ -2618,15 +2681,5 @@ mod tests {
         manager.set(None, &fixture("pq16.avif")).unwrap();
         assert!(manager.set(None, Path::new("/nonexistent.avif")).is_err());
         assert!(manager.output_has_hdr("DP-3"), "the good wallpaper must survive");
-    }
-
-    #[test]
-    fn a_still_wallpaper_never_asks_for_a_repaint() {
-        // The animation seam, pinned inert: `advance_all` running every frame
-        // must cost nothing and report no change while every image is a still.
-        let mut manager = WallpaperManager::default();
-        manager.set(None, &fixture("pq16.avif")).unwrap();
-        assert!(!manager.advance_all(Instant::now()));
-        assert!(!manager.advance_all(Instant::now() + Duration::from_secs(3600)));
     }
 }

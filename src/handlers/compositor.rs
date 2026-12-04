@@ -1,3 +1,4 @@
+use smithay::desktop::Window;
 use crate::{
     grabs::resize_grab,
     model::{geometry::Rect, tiling::SplitDirection},
@@ -41,6 +42,19 @@ impl CompositorHandler for RubixState {
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
 
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+
+        // A title or app id change arrives with a commit of the window's surface;
+        // only worth a layer re-check when some layer matches on one of them.
+        if self.config.bindings.layers_watch_identity()
+            && self.seat.get_keyboard().and_then(|k| k.current_focus()).and_then(|t| t.surface()).as_ref() == Some(surface)
+        {
+            self.layers_dirty = true;
+        }
+
         // The DnD icon surface re-attaches its buffer like any other surface
         // as the drag progresses, each time reporting where the new buffer
         // sits relative to the old one (`buffer_delta`). Accumulate it into
@@ -57,22 +71,13 @@ impl CompositorHandler for RubixState {
         }
 
         if !is_sync_subsurface(surface) {
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
-
             // First buffer commit for a staged (unmapped) toplevel: this is the
             // point a client actually "maps" -- promote it into the model now,
             // running exactly what `new_toplevel` used to do eagerly at creation
             // time. A client that creates a toplevel and never attaches a buffer
             // (e.g. a headless clipboard reader grabbing the selection) never
             // reaches this path and leaves no trace.
-            let unmapped_id = self
-                .unmapped
-                .iter()
-                .find(|(_, w)| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
-                .map(|(id, _)| *id);
+            let unmapped_id = self.unmapped_id_for_surface(&root);
             if let Some(id) = unmapped_id {
                 let has_buffer =
                     with_renderer_surface_state(&root, |s| s.buffer().is_some()).unwrap_or(false);
@@ -137,14 +142,7 @@ impl CompositorHandler for RubixState {
                                 }
                             }
                         } else {
-                            let focused_id = self.focused_window_id();
-                            let direction = focused_id
-                                .and_then(|fid| self.window_rect(fid))
-                                .map(Rect::longer_axis)
-                                .unwrap_or(SplitDirection::Horizontal);
-                            if let Some(monitor) = self.workspace.active_monitor_mut() {
-                                monitor.add_window(direction, id, focused_id.unwrap_or(0));
-                            }
+                            self.insert_into_grid(id);
                         }
                     }
                     self.apply_layout();
@@ -161,16 +159,19 @@ impl CompositorHandler for RubixState {
                 }
             }
 
-            if let Some(window) = self
-                .space
-                .elements()
-                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
-            {
-                window.on_commit();
-            }
         };
 
-        xdg_shell::handle_commit(&mut self.popups, &self.space, surface);
+        // Resolved once, after any first-buffer promotion above has registered it.
+        let window = self.window_id_for_surface(&root).and_then(|id| self.windows.get(&id)).cloned();
+        if !is_sync_subsurface(surface) {
+            if let Some(window) = window.as_ref().filter(|w| w.toplevel().is_some()) {
+                window.on_commit();
+            }
+        }
+        let toplevel_window =
+            window.clone().filter(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface));
+
+        xdg_shell::handle_commit(&mut self.popups, toplevel_window.as_ref(), surface);
         if layer_shell::handle_commit(&self.space, surface) {
             // A bar committed; if it changed the reserved area (exclusive zone),
             // reflow tiled windows into the new bounds -- once per change, not
@@ -187,7 +188,10 @@ impl CompositorHandler for RubixState {
             // (a launcher like rofi), route focus to it now that it's mapped.
             self.focus_interactive_layer(surface);
         }
-        resize_grab::handle_commit(&mut self.space, surface);
+        if let Some(window) = &toplevel_window {
+            resize_grab::handle_commit(&mut self.space, window, surface);
+        }
+        self.nudge_commit(&root, window.as_ref());
     }
 
     // Safety net for idle-inhibit-unstable-v1: Smithay's own dispatch only
@@ -199,8 +203,48 @@ impl CompositorHandler for RubixState {
     // identity here catches exactly the case an explicit-destroy-only handler
     // misses: a dead client that never got to send `destroy` at all.
     fn destroyed(&mut self, surface: &WlSurface) {
+        // Whatever the surface showed is gone; nothing else tells the renderer.
+        self.nudge_paced_all();
+        self.lock_surface_destroyed();
         if self.idle_inhibitors.remove(surface) {
             self.sync_idle_inhibited();
+        }
+    }
+}
+
+impl RubixState {
+    /// Schedule a repaint of the output(s) `surface` is visible on. Redraws are
+    /// commit-driven: an idle output renders nothing on its own. When the surface
+    /// cannot be placed (cursor, DnD icon, unmapped, unknown role) every output
+    /// repaints, which is always safe.
+    fn nudge_commit(&self, root: &WlSurface, window: Option<&Window>) {
+        let Some(udev) = &self.udev_handle else { return };
+        let root = root.clone();
+        let window = window.cloned();
+        // A popup can spill onto another output than its parent's, so it repaints all.
+        let is_popup = window.is_none() && self.popups.find_popup(&root).is_some();
+        let placed = if is_popup {
+            None
+        } else if let Some(window) = &window {
+            let outputs: Vec<_> = self.space.outputs_for_element(window);
+            (!outputs.is_empty()).then_some(outputs)
+        } else {
+            self.space
+                .outputs()
+                .find(|o| {
+                    smithay::desktop::layer_map_for_output(o)
+                        .layer_for_surface(&root, smithay::desktop::WindowSurfaceType::TOPLEVEL)
+                        .is_some()
+                })
+                .map(|o| vec![o.clone()])
+        };
+        crate::udev::nudge_paced(udev, placed.as_deref());
+    }
+
+    /// Paced repaint of every output; see `udev::nudge_paced`.
+    pub(crate) fn nudge_paced_all(&self) {
+        if let Some(udev) = &self.udev_handle {
+            crate::udev::nudge_paced(udev, None);
         }
     }
 }

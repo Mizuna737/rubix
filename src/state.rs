@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use smithay::reexports::wayland_server::Resource as _;
 use smithay::{
     desktop::{layer_map_for_output, LayerSurface, PopupManager, Space, Window, WindowSurface, WindowSurfaceType},
     input::{
@@ -180,6 +181,25 @@ pub(crate) struct LineDraw {
     pub ghost: bool,
 }
 
+/// One stack switch in flight, with where its windows sit.
+#[derive(Clone, Debug)]
+pub(crate) struct StackAnimEntry {
+    pub(crate) anim: crate::stack_anim::StackAnim,
+    pub(crate) rect: Rect,
+}
+
+/// A window drawn mid stack switch this frame, built by `step_animations`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlipDraw {
+    pub(crate) id: u32,
+    pub(crate) rect: Rect,
+    pub(crate) theta: f32,
+    /// Hinge position as a fraction of half the window width from its centre.
+    pub(crate) pivot: f32,
+    pub(crate) perspective: f32,
+    pub(crate) dim: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tween {
     kind: TweenKind,
@@ -314,6 +334,10 @@ pub struct RubixState {
     // Kept OUT of `windows` so the model/focus/IPC never see them; promoted to
     // `windows` on first buffer commit (see xdg_shell::handle_commit).
     pub(crate) unmapped: HashMap<u32, Window>,
+    /// Reverse index: wl_surface -> id for every entry of `windows` and `unmapped`.
+    /// Kept in sync by `track_window_surface` / `forget_window_surface`; an X11
+    /// window joins it when XWayland associates its surface.
+    surface_ids: HashMap<smithay::reexports::wayland_server::backend::ObjectId, u32>,
 
     // Set by any mutation that changes cube state (nav dispatch, window
     // map/unmap). The run-loop callback in main.rs checks-and-clears this once
@@ -424,6 +448,14 @@ pub struct RubixState {
     // scaling window has to be unmapped and drawn by hand, the same way
     // rotation ghosts are.
     pub(crate) active_scales: Vec<(u32, Pos, f32)>,
+    // Stack switches in flight (at most one per stack) and the windows they
+    // draw this frame. The incoming top stays mapped in the Space so it keeps
+    // taking input; the renderer skips it there and draws it from `active_flips`.
+    pub(crate) stack_anims: Vec<StackAnimEntry>,
+    pub(crate) active_flips: Vec<FlipDraw>,
+    // Bumped every frame a switch is drawn, so the damage tracker sees the
+    // turning windows as changed.
+    pub(crate) flip_serial: usize,
 
     // Windows currently in fullscreen state (bypass normal tiling).
     pub(crate) fullscreen_windows: HashSet<u32>,
@@ -446,6 +478,13 @@ pub struct RubixState {
     // toggled by NavAction::ToggleEffectsLock, cleared on destroy, never
     // persisted (this set starts empty every run).
     pub(crate) effects_locked_windows: HashSet<u32>,
+
+    // Clocks for border fades, sweeps and settling, plus which windows the
+    // ScreenCast portal is capturing. See `border_fx`.
+    pub(crate) border_fx: crate::border_fx::BorderFx,
+    // The portal's live-session registry, shared with its zbus thread; set when
+    // the first stream starts. Read by `refresh_sharing`.
+    pub(crate) screencast_captures: Option<crate::portal::screencast::ActiveCaptures>,
 
     // X11 windows last reported to their client as iconified. Only what the
     // client was told -- `sync_x11_iconic` diffs against it so an unchanged
@@ -497,11 +536,6 @@ pub struct RubixState {
     pub xwm: Option<X11Wm>,
     // Display number (e.g. `1` for `:1`), stored for logging/env once XWayland is ready.
     pub xdisplay: Option<u32>,
-    // Gates `data.config.startup` in the `Ready` handler to a single run.
-    // XWayland can now respawn after crashing (see XwmHandler::disconnected in
-    // xwayland.rs), so `Ready` firing a second time must NOT relaunch Max's
-    // entire startup set on top of his already-running session.
-    pub(crate) xwayland_started_once: bool,
     // Crash-loop guard for XWayland respawn: an immediate, repeated exit (bad
     // config, missing binary) must not spin the event loop respawning it
     // forever. Reset to 0 on the next successful `Ready`.
@@ -557,6 +591,9 @@ pub struct RubixState {
     // in sync by BOTH input paths (relative + absolute) in `input.rs`. The
     // cursor render element (src/cursor.rs) reads this each frame.
     pub pointer_location: Point<f64, Logical>,
+    // Where `bind_output_monitor` last centred the pointer; equal to
+    // `pointer_location` only while nothing has moved it since.
+    pointer_seeded_at: Option<Point<f64, Logical>>,
     // The client-requested cursor image (named/surface/hidden), set by the
     // `SeatHandler::cursor_image` callback in handlers/mod.rs.
     pub cursor_status: CursorImageStatus,
@@ -651,6 +688,75 @@ pub struct RubixState {
     /// Coalesces a burst of filesystem events into one reload. See
     /// `schedule_config_reload`.
     pub(crate) config_reload_timer: Option<smithay::reexports::calloop::RegistrationToken>,
+    /// Every input node libinput has announced, grouped into logical devices.
+    pub devices: crate::devices::DeviceRegistry,
+    /// Built-in plus user device profiles; re-read on config reload.
+    pub device_profiles: crate::device_profile::DeviceProfiles,
+    /// Remap bookkeeping for held keys, so releases undo what was pressed.
+    pub(crate) held_remaps: crate::remap::HeldKeys,
+    pub(crate) key_fates: crate::key_fates::KeyFates,
+    /// The device behind the key/button event currently being processed, for
+    /// the later pipeline stages (bindings, gestures). `None` for sources the
+    /// registry does not know (winit).
+    pub(crate) input_device: Option<crate::devices::EventDevice>,
+    /// Per-key gesture recognition (tap, long tap, double tap, hold); see gesture.rs.
+    pub(crate) gestures: crate::gesture::GestureEngine,
+    /// Zero of the gesture clock, a monotonic millisecond count.
+    pub(crate) gesture_epoch: Instant,
+    /// Armed for the engine's next double-tap deadline, with the deadline it was armed for.
+    pub(crate) gesture_timer: Option<(smithay::reexports::calloop::RegistrationToken, u64)>,
+    /// Recognized gestures waiting to run: filled inside the keyboard filter,
+    /// which cannot dispatch, and drained right after it.
+    pub(crate) pending_gesture_fires: Vec<Vec<crate::input::NavAction>>,
+    /// Depth tiers captured when each analog key last went down (see depth_gesture.rs).
+    pub(crate) depth_tiers: HashMap<crate::gesture::KeyId, crate::depth_gesture::DepthTiers>,
+    /// Typing-grade tap/hold (home-row mods and friends); see typing.rs.
+    pub(crate) typing: crate::typing::TypingEngine,
+    /// Decisions of the typing engine (and `also` modifier presses) waiting to
+    /// run: produced inside the keyboard filter, run right after it.
+    pub(crate) typing_actions: Vec<crate::typing::Action>,
+    /// Key events the engine took and may hand back, by token.
+    pub(crate) typing_held: std::collections::HashMap<u64, crate::input::ReplayKey>,
+    pub(crate) typing_token: u64,
+    /// Set while a withheld key event is run through the pipeline again.
+    pub(crate) typing_replay: bool,
+    pub(crate) typing_running: bool,
+    // Analog depth: the threshold engine, the raw evdev nodes it reads, and how
+    // to open one (None under winit: a plain open). See analog_devices.rs.
+    pub(crate) analog: crate::analog::AnalogEngine,
+    pub(crate) analog_open: HashMap<String, crate::analog_devices::OpenAnalog>,
+    pub(crate) analog_points: HashMap<crate::gesture::KeyId, crate::input::CachedPoints>,
+    pub(crate) analog_session: Option<crate::analog_devices::SessionOpen>,
+    pub(crate) analog_seen: HashMap<String, std::time::Instant>,
+    pub(crate) analog_warned: std::collections::HashSet<String>,
+    pub(crate) analog_retry_pending: bool,
+    // Events for `subscribe_events` clients, drained each loop cycle (ipc.rs).
+    pub(crate) pending_ipc_events: Vec<crate::ipc::IpcEvent>,
+    // Whether any client is subscribed to `pending_ipc_events`; refreshed every loop cycle.
+    pub(crate) ipc_events_wanted: bool,
+    // rubixInput's capture, key/depth stream and their queues (input_ipc.rs).
+    pub(crate) input_ipc: crate::input_ipc::InputIpc,
+    // The last solved theme as published over IPC, for `get_theme`.
+    pub(crate) last_theme_json: Option<serde_json::Value>,
+    /// Peripheral addons' controls and values, kept current by `device_control`'s threads.
+    pub(crate) device_controls: crate::device_control::DeviceControls,
+    /// The key event being filtered right now, for withholding it.
+    pub(crate) key_in_flight: Option<crate::input::ReplayKey>,
+    /// Pointer buttons currently down, so motion while dragging counts as input
+    /// for a held virtual modifier.
+    pub(crate) pointer_buttons_down: u32,
+    /// Buttons whose press a click binding took, so the release is taken too.
+    pub(crate) pointer_clicks_consumed: HashSet<u32>,
+    /// Scroll left over between events, horizontal then vertical.
+    pub(crate) scroll_accumulators: [crate::pointer_bindings::ScrollAccumulator; 2],
+    /// The window drag a pointer binding started, while its grab runs.
+    pub(crate) pointer_drag: Option<crate::pointer_drag::PointerDrag>,
+    /// Drops waiting to change the grid; see pointer_input.rs.
+    pub(crate) pointer_drag_edits: Vec<crate::pointer_drag::DragEdit>,
+    /// Which binding layers are on; see `layers.rs` and `layer_runtime.rs`.
+    pub(crate) layer_state: crate::layers::LayerState,
+    /// Set when something layers depend on may have changed; drained by the run loop.
+    pub(crate) layers_dirty: bool,
     /// Fires when the next slideshow image is due. `None` when the wallpaper is
     /// a single file, so a static desktop arms no timer at all.
     pub(crate) wallpaper_timer: Option<smithay::reexports::calloop::RegistrationToken>,
@@ -671,6 +777,8 @@ pub struct RubixState {
     #[allow(dead_code)]
     pub(crate) idle_inhibit_manager_state: smithay::wayland::idle_inhibit::IdleInhibitManagerState,
     pub(crate) idle_notifier_state: smithay::wayland::idle_notify::IdleNotifierState<RubixState>,
+    /// ext-session-lock-v1; see src/session_lock.rs.
+    pub(crate) session_lock: crate::session_lock::SessionLock,
 
     // ---- Screen power / wlr-output-power-management-v1 (Phase 3) ----
     //
@@ -688,6 +796,17 @@ pub struct RubixState {
     pub(crate) output_power: HashMap<String, ZwlrOutputPowerV1>,
 }
 
+/// Move `window` to `loc` in the space. A window already mapped is relocated in place:
+/// `map_element` would remove and re-append it, re-stacking it above everything on every
+/// animation frame.
+fn place_window(space: &mut Space<Window>, window: &Window, loc: (i32, i32)) {
+    if space.element_location(window).is_some() {
+        space.relocate_element(window, loc);
+    } else {
+        space.map_element(window.clone(), loc, false);
+    }
+}
+
 impl RubixState {
     pub fn new(event_loop: &mut EventLoop<'static, Self>, display: Display<Self>, config: Config) -> Self {
         let start_time = std::time::Instant::now();
@@ -697,6 +816,7 @@ impl RubixState {
 
         let compositor_state = CompositorState::new::<Self>(&dh);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
+        let session_lock = crate::session_lock::SessionLock::new(&dh);
         // CLOCK_MONOTONIC: matches the clock DRM reports page-flip timestamps
         // against, so the times we hand clients need no conversion.
         let presentation_state =
@@ -791,6 +911,7 @@ impl RubixState {
             focus_history: Default::default(),
             next_id: 1,
             unmapped: HashMap::new(),
+            surface_ids: HashMap::new(),
             ipc_dirty: false,
             pending_config_errors: Vec::new(),
             wallpaper: crate::wallpaper::WallpaperManager::default(),
@@ -806,6 +927,48 @@ impl RubixState {
             line_draw: Vec::new(),
             wallpaper_timer: None,
             config_reload_timer: None,
+            devices: Default::default(),
+            device_profiles: {
+                let (profiles, problems) = crate::device_profile::DeviceProfiles::load(crate::config::config_dir().as_deref());
+                for problem in problems {
+                    tracing::warn!("{problem}");
+                }
+                profiles
+            },
+            held_remaps: Default::default(),
+            key_fates: Default::default(),
+            input_device: None,
+            gestures: Default::default(),
+            gesture_epoch: Instant::now(),
+            gesture_timer: None,
+            pending_gesture_fires: Vec::new(),
+            depth_tiers: HashMap::new(),
+            typing: Default::default(),
+            typing_actions: Vec::new(),
+            typing_held: Default::default(),
+            typing_token: 0,
+            typing_replay: false,
+            typing_running: false,
+            analog: Default::default(),
+            analog_open: HashMap::new(),
+            analog_points: HashMap::new(),
+            analog_session: None,
+            analog_seen: HashMap::new(),
+            analog_warned: std::collections::HashSet::new(),
+            analog_retry_pending: false,
+            pending_ipc_events: Vec::new(),
+            ipc_events_wanted: false,
+            input_ipc: Default::default(),
+            last_theme_json: None,
+            device_controls: Default::default(),
+            key_in_flight: None,
+            pointer_buttons_down: 0,
+            pointer_clicks_consumed: HashSet::new(),
+            scroll_accumulators: Default::default(),
+            pointer_drag: None,
+            pointer_drag_edits: Vec::new(),
+            layer_state: Default::default(),
+            layers_dirty: true,
             foreign_toplevel: Default::default(),
             reserved_bounds: None,
             animations: HashMap::new(),
@@ -815,11 +978,16 @@ impl RubixState {
             bar_scroll: 0.0,
             active_ghosts: Vec::new(),
             active_scales: Vec::new(),
+            stack_anims: Vec::new(),
+            active_flips: Vec::new(),
+            flip_serial: 0,
             fullscreen_windows: HashSet::new(),
             fullscreen_outputs: HashMap::new(),
             fullscreen_stamp: 0,
             x11_requested_geometry: HashMap::new(),
             effects_locked_windows: HashSet::new(),
+            border_fx: crate::border_fx::BorderFx::new(start_time),
+            screencast_captures: None,
             iconified: HashSet::new(),
             pending_x11_focus: None,
             maximized: MaximizeState::None,
@@ -838,7 +1006,6 @@ impl RubixState {
             xwayland_shell_state,
             xwm: None,
             xdisplay: None,
-            xwayland_started_once: false,
             xwayland_respawn_attempts: 0,
             xwayland_last_exit: None,
             shm_state,
@@ -857,6 +1024,7 @@ impl RubixState {
             seat,
 
             pointer_location,
+            pointer_seeded_at: None,
             cursor_status: CursorImageStatus::default_named(),
             dnd_icon: None,
             cursor_position_hint: None,
@@ -877,6 +1045,7 @@ impl RubixState {
             idle_inhibited: false,
             idle_inhibit_manager_state,
             idle_notifier_state,
+            session_lock,
             output_power: HashMap::new(),
         };
         // Arm the idle timer from a cold start too -- a session nobody has
@@ -893,6 +1062,18 @@ impl RubixState {
     pub(crate) fn nudge_render(&self) {
         if let Some(udev) = &self.udev_handle {
             crate::udev::nudge_all_renders(udev);
+        }
+    }
+
+    /// Repaint the outputs the pointer left and entered: the cursor sprite is part of
+    /// the frame, and an idle output renders nothing on its own.
+    pub(crate) fn nudge_pointer_move(&self, from: Point<f64, Logical>, to: Point<f64, Logical>) {
+        let Some(udev) = &self.udev_handle else { return };
+        let outputs: Vec<Output> = [from, to].iter().filter_map(|p| self.output_at(*p)).collect();
+        if outputs.is_empty() {
+            crate::udev::nudge_paced(udev, None);
+        } else {
+            crate::udev::nudge_paced(udev, Some(&outputs));
         }
     }
 
@@ -938,7 +1119,10 @@ impl RubixState {
     /// off output regardless of why it was off, so the wake check only needs
     /// to know "is there anything to wake at all".
     pub(crate) fn any_output_off(&self) -> bool {
-        any_off(&self.output_power_status())
+        match &self.udev_handle {
+            Some(udev) => crate::udev::with_power_flags(udev, |flags| any_flag(flags)),
+            None => false,
+        }
     }
 
     /// True only if EVERY known output is currently powered off. Drives the
@@ -949,7 +1133,10 @@ impl RubixState {
     /// all (nothing has connected yet, or winit): there is nothing to call
     /// "blanked" in that case.
     pub(crate) fn all_outputs_off(&self) -> bool {
-        all_off(&self.output_power_status())
+        match &self.udev_handle {
+            Some(udev) => crate::udev::with_power_flags(udev, |flags| all_flag(flags)),
+            None => false,
+        }
     }
 
     /// Every known output's current power state, `(name, is_off)`. Backs the
@@ -1023,7 +1210,11 @@ impl RubixState {
         }
         let seat = self.seat.clone();
         self.idle_notifier_state.notify_activity(&seat);
-        self.rearm_idle_timer();
+        // An armed timer stays put: its fire handler re-checks `last_activity` and
+        // re-arms for the remainder, so only a disarmed timer needs a fresh look.
+        if self.idle_timer.is_none() {
+            self.rearm_idle_timer();
+        }
     }
 
     /// (Re)arm the idle-timeout calloop timer against the current config and
@@ -1059,6 +1250,14 @@ impl RubixState {
             smithay::reexports::calloop::timer::Timer::from_duration(delay)
         };
         let token = loop_handle.insert_source(timer, move |_, _, data| {
+            // Activity since arming pushed the deadline out (notify_activity leaves
+            // the timer armed): wait out the remainder instead of blanking early.
+            data.idle_timer = None;
+            let timeout = std::time::Duration::from_secs(data.config.idle.screen_off_seconds);
+            if data.last_activity.elapsed() < timeout {
+                data.rearm_idle_timer();
+                return smithay::reexports::calloop::timer::TimeoutAction::Drop;
+            }
             // Guarded again here (not just at arm time): an inhibitor taken
             // out, the screen already turned off some other way, or a window
             // going fullscreen, between arming and firing must not blank it
@@ -1234,9 +1433,59 @@ impl RubixState {
     /// X11 strings become `None` rather than `Some("")` so consumers can treat a
     /// missing identity uniformly. Shared by the IPC snapshot and the
     /// foreign-toplevel list so a window is named the same way everywhere.
+    /// Record `window`'s surface in the reverse index; call after inserting it into
+    /// `windows` or `unmapped`. A window with no surface yet (X11 before association)
+    /// is picked up later by `track_window_surface` again.
+    pub(crate) fn track_window_surface(&mut self, id: u32, window: &Window) {
+        if let Some(surface) = window.wl_surface() {
+            self.surface_ids.insert(surface.id(), id);
+        }
+    }
+
+    pub(crate) fn track_surface(&mut self, surface: &WlSurface, id: u32) {
+        self.surface_ids.insert(surface.id(), id);
+    }
+
+    pub(crate) fn forget_window_surface(&mut self, id: u32) {
+        self.surface_ids.retain(|_, v| *v != id);
+    }
+
+    /// Id of the mapped window whose surface is `surface`.
+    pub(crate) fn window_id_for_surface(&self, surface: &WlSurface) -> Option<u32> {
+        let id = *self.surface_ids.get(&surface.id())?;
+        self.windows.contains_key(&id).then_some(id)
+    }
+
+    /// Id of the staged (never committed a buffer) toplevel whose surface is `surface`.
+    pub(crate) fn unmapped_id_for_surface(&self, surface: &WlSurface) -> Option<u32> {
+        let id = *self.surface_ids.get(&surface.id())?;
+        self.unmapped.contains_key(&id).then_some(id)
+    }
+
+    /// Id under which `window` is tracked in `windows`. Falls back to a scan for a
+    /// window the index cannot see yet (an X11 window not yet associated with a surface).
+    pub(crate) fn window_id_for_window(&self, window: &Window) -> Option<u32> {
+        if let Some(surface) = window.wl_surface() {
+            if let Some(id) = self.window_id_for_surface(&surface) {
+                return (self.windows.get(&id) == Some(window)).then_some(id);
+            }
+        }
+        self.windows.iter().find_map(|(id, w)| (w == window).then_some(*id))
+    }
+
     pub(crate) fn window_identity(&self, id: u32) -> (Option<String>, Option<String>) {
+        self.with_window_identity(id, |app_id, title| (app_id.map(str::to_owned), title.map(str::to_owned)))
+    }
+
+    /// `window_identity` without the copies: runs `f` on borrowed app id and title
+    /// (under the toplevel's lock for Wayland windows, so keep `f` short).
+    pub(crate) fn with_window_identity<R>(
+        &self,
+        id: u32,
+        f: impl FnOnce(Option<&str>, Option<&str>) -> R,
+    ) -> R {
         let Some(window) = self.windows.get(&id) else {
-            return (None, None);
+            return f(None, None);
         };
         match window.underlying_surface() {
             WindowSurface::Wayland(toplevel) => {
@@ -1246,14 +1495,14 @@ impl RubixState {
                         .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
                         .map(|d| d.lock().unwrap());
                     match attrs {
-                        Some(attrs) => (attrs.app_id.clone(), attrs.title.clone()),
-                        None => (None, None),
+                        Some(attrs) => f(attrs.app_id.as_deref(), attrs.title.as_deref()),
+                        None => f(None, None),
                     }
                 })
             }
             WindowSurface::X11(x11) => {
-                let non_empty = |s: String| (!s.is_empty()).then_some(s);
-                (non_empty(x11.class()), non_empty(x11.title()))
+                let (class, title) = (x11.class(), x11.title());
+                f((!class.is_empty()).then_some(class.as_str()), (!title.is_empty()).then_some(title.as_str()))
             }
         }
     }
@@ -1261,10 +1510,7 @@ impl RubixState {
     /// Global top-left of the mapped window backing `surface`, for turning
     /// surface-local client coordinates back into compositor space.
     pub(crate) fn window_location(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
-        let window = self
-            .space
-            .elements()
-            .find(|window| window.wl_surface().is_some_and(|s| s.as_ref() == surface))?;
+        let window = self.windows.get(&self.window_id_for_surface(surface)?)?;
         self.space.element_location(window).map(|loc| loc.to_f64())
     }
 
@@ -1295,8 +1541,12 @@ impl RubixState {
         // back to the first known output for a point in a dead zone between
         // heads (gaps from non-adjacent placement), so behaviour never
         // regresses versus the single-output case.
-        let output = self.output_at(pos).unwrap_or(self.space.outputs().next()?.clone());
+        let output = match self.output_at(pos) {
+            Some(output) => output,
+            None => self.space.outputs().next()?.clone(),
+        };
         let output = &output;
+        let insets = self.config.bar.insets_for(&output.name());
         let output_loc = self.space.output_geometry(output).map(|g| g.loc).unwrap_or_default();
         let layers = layer_map_for_output(output);
         // layer_geometry / layer_under work in output-local coords; shift the global
@@ -1304,14 +1554,14 @@ impl RubixState {
         let local = pos - output_loc.to_f64();
 
         let hit_layer = |layer: &LayerSurface| -> Option<(WlSurface, Point<f64, Logical>)> {
-            let base = crate::bar::layer_geometry(self, output, &layers, layer)?.loc.to_f64() + output_loc.to_f64();
+            let base = crate::bar::layer_geometry_in(insets, &layers, layer)?.loc.to_f64() + output_loc.to_f64();
             layer
                 .surface_under(pos - base, WindowSurfaceType::ALL)
                 .map(|(s, p)| (s, p.to_f64() + base))
         };
 
         // Above the tiled windows.
-        let layer_under = |kind: WlrLayer| crate::bar::layer_under(self, output, &layers, kind, local);
+        let layer_under = |kind: WlrLayer| crate::bar::layer_under(insets, &layers, kind, local);
         if let Some(layer) = layer_under(WlrLayer::Overlay).or_else(|| layer_under(WlrLayer::Top))
         {
             if let Some(hit) = hit_layer(layer) {
@@ -1387,6 +1637,39 @@ impl RubixState {
         if is_primary || self.workspace.active_monitor().is_none() {
             self.set_active_monitor(id);
         }
+        self.seed_pointer_on(output, is_primary);
+    }
+
+    /// Start the pointer on the primary output even when another head bound
+    /// first (connectors enumerate in any order), so windows and the lock
+    /// surface do not open on a secondary strip. Only until the pointer has
+    /// moved or a window has focus: a later hotplug never yanks it.
+    fn seed_pointer_on(&mut self, output: &Output, is_primary: bool) {
+        let untouched = self.pointer_seeded_at.is_none_or(|p| p == self.pointer_location);
+        if !untouched || self.focused_window_id().is_some() {
+            return;
+        }
+        if !is_primary && self.pointer_seeded_at.is_some() {
+            return;
+        }
+        let Some(geo) = self.space.output_geometry(output) else { return };
+        let center = Point::<f64, Logical>::from((
+            geo.loc.x as f64 + geo.size.w as f64 / 2.0,
+            geo.loc.y as f64 + geo.size.h as f64 / 2.0,
+        ));
+        self.pointer_location = center;
+        self.pointer_seeded_at = Some(center);
+    }
+
+    /// The configured primary output when connected, else the first output.
+    pub(crate) fn primary_output_name(&self) -> Option<String> {
+        self.config
+            .outputs
+            .iter()
+            .filter(|o| o.primary)
+            .find_map(|o| self.space.outputs().find(|s| s.name() == o.name))
+            .or_else(|| self.space.outputs().next())
+            .map(|o| o.name())
     }
 
     /// Make `id` the active monitor and tell the bar about it.
@@ -1516,6 +1799,7 @@ impl RubixState {
             )
         });
 
+        self.last_theme_json = Some(json.clone());
         if let Some(registry) = registry {
             crate::ipc::broadcast_theme_changed(registry, &json);
         }
@@ -1596,6 +1880,18 @@ impl RubixState {
         }
     }
 
+    /// Reload device profiles from disk and re-point devices and analog state at them.
+    pub(crate) fn reload_device_profiles(&mut self) -> Vec<String> {
+        let (profiles, problems) = crate::device_profile::DeviceProfiles::load(crate::config::config_dir().as_deref());
+        self.device_profiles = profiles;
+        self.rematch_device_profiles();
+        // New profiles may declare axes for devices already plugged in, and the
+        // points in force came from the old bindings.
+        self.reset_analog_points();
+        self.analog_rescan();
+        problems
+    }
+
     /// Hot-reload keybinds from the user config file. Only the keybind set is
     /// swapped; `visible_columns` is structural (it seeds the monitor's fixed
     /// column slots at startup), so a live change is logged and ignored until a
@@ -1604,6 +1900,7 @@ impl RubixState {
     /// next keypress -- `process_input_event` reads `config.keybinds` fresh each
     /// time, so no re-registration is needed.
     pub fn reload_config(&mut self) {
+        crate::cursor::reset_cursor_env();
         let reloaded = Config::reload();
         // Drained here, not inside the `Some` arm: a config that fails to parse
         // outright is the single most important case to surface, and that is
@@ -1632,7 +1929,24 @@ impl RubixState {
         }
         let count = new.keybinds.len();
         self.config.keybinds = new.keybinds;
+        // In-flight gestures describe bindings that are about to be replaced:
+        // drop them (held virtual modifiers let go, nothing fires) before the swap.
+        self.gesture_reset();
+        self.config.bindings = new.bindings;
+        // The new bindings start with no layer active: bring them in line with
+        // the surviving manual/automatic state and re-evaluate the matchers.
+        self.layers_dirty = true;
+        self.layers_sync(true);
+        // Held keys keep the target recorded at press time, so swapping the
+        // table mid-press cannot strand a key.
+        self.config.remap = new.remap;
+        problems.extend(self.reload_device_profiles());
         self.config.animation_duration = new.animation_duration;
+        if new.stack_animation.stack_switch == crate::config::StackSwitch::None {
+            self.stack_anims.clear();
+            self.active_flips.clear();
+        }
+        self.config.stack_animation = new.stack_animation;
         // Gaps are per-frame layout inputs, not structural like visible_columns --
         // safe to swap live. Swapping them is not enough to SEE them, though:
         // the geometry pass only runs when something asks for it, and a repaint
@@ -1657,10 +1971,13 @@ impl RubixState {
         self.config.decoration = new.decoration;
         self.config.indicators = new.indicators;
         self.config.stack_indicator = new.stack_indicator;
+        self.config.learn = new.learn;
+        self.learn_config_reloaded();
         // Only a change in what the cap reserves moves tiled windows; a color
         // or material edit just repaints.
         let bar_reservation_changed = new.bar.reservation_key() != self.config.bar.reservation_key();
         self.config.bar = new.bar;
+        self.bar_custom.wanted_for = None;
         self.config.focus_follows_mouse = new.focus_follows_mouse;
         self.config.mouse_follows_focus = new.mouse_follows_focus;
         // Swapped before the report below, so an edit that changes the sink is
@@ -1944,7 +2261,7 @@ impl RubixState {
                             self.space.unmap_elem(window);
                         }
                         _ => {
-                            self.space.map_element(window.clone(), (tween.to.x, tween.to.y), false);
+                            place_window(&mut self.space, window, (tween.to.x, tween.to.y));
                         }
                     }
                 }
@@ -1963,13 +2280,23 @@ impl RubixState {
     /// Returns the SHORTEST interval across live effects -- with mixed rates
     /// the fastest one sets the cadence and the slower ones quantise
     /// themselves out via `RingInputs`.
-    pub(crate) fn border_tick_interval(&self) -> Option<std::time::Duration> {
-        if !self.config.decoration.any_effect {
+    pub(crate) fn border_tick_interval(
+        &self,
+        output: &smithay::output::Output,
+    ) -> Option<std::time::Duration> {
+        if !self.config.decoration.any_effect && !self.border_fx.any_live() {
             return None;
         }
         let mut fastest: Option<u32> = None;
-        for id in self.windows.keys() {
+        for (id, window) in &self.windows {
             if self.fullscreen_windows.contains(id) {
+                continue;
+            }
+            // Only windows drawn on this output can want it repainted: the
+            // tick used to be global, so every output (the strip included)
+            // re-rendered at the effect rate for any animated window anywhere,
+            // even ones scrolled out of view.
+            if !self.space.outputs_for_element(window).contains(output) {
                 continue;
             }
             // Menus and tooltips carry no border, so nothing about them can
@@ -1986,7 +2313,11 @@ impl RubixState {
             // `covered` is known at draw time -- a cheap wakeup with no
             // resulting damage, not a correctness problem.
             let style = crate::decoration::style_for_window(self, *id, 0.0);
-            if style.effect == crate::config::BorderEffect::None {
+            // A fade or sweep samples at the fx rate whatever the effect does.
+            if self.border_fx.is_live(*id) {
+                fastest = Some(fastest.map_or(crate::border_fx::FX_HZ as u32, |f| f.max(crate::border_fx::FX_HZ as u32)));
+            }
+            if !style.effect_animates() {
                 continue;
             }
             fastest = Some(fastest.map_or(style.effect_fps, |f| f.max(style.effect_fps)));
@@ -2003,8 +2334,9 @@ impl RubixState {
         // on every subsequent idle frame and the list never gets rebuilt.
         self.active_ghosts.clear();
         self.active_scales.clear();
+        self.step_border_fx();
         let pulse_live = self.step_feedback_pulse(Instant::now());
-        let lines_live = self.step_line_tweens() | self.step_bar();
+        let lines_live = self.step_line_tweens() | self.step_bar() | self.step_stack_anims();
         if self.animations.is_empty() { return pulse_live || lines_live; }
         let duration_secs = self.config.animation_duration.as_secs_f32();
         let now = Instant::now();
@@ -2026,7 +2358,7 @@ impl RubixState {
                 }
                 None => {
                     if let Some(window) = self.windows.get(id) {
-                        self.space.map_element(window.clone(), (pos.x, pos.y), false);
+                        place_window(&mut self.space, window, (pos.x, pos.y));
                     }
                 }
             }
@@ -2041,12 +2373,131 @@ impl RubixState {
                 if let Some(window) = self.windows.get(&id) {
                     match tween.kind {
                         TweenKind::Leave => { self.space.unmap_elem(window); }
-                        _ => { self.space.map_element(window.clone(), (tween.to.x, tween.to.y), false); }
+                        _ => { place_window(&mut self.space, window, (tween.to.x, tween.to.y)); }
                     }
                 }
             }
         }
         !self.animations.is_empty() || pulse_live || lines_live
+    }
+
+    /// Advance every stack switch and rebuild `active_flips`. True while any
+    /// is still turning. Runs on the same per-output frame clock as the other
+    /// tweens: while it returns true the backends keep rendering.
+    fn step_stack_anims(&mut self) -> bool {
+        self.active_flips.clear();
+        if self.stack_anims.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let cfg = self.config.stack_animation.clone();
+        self.flip_serial = self.flip_serial.wrapping_add(1);
+        self.stack_anims.retain(|e| !e.anim.finished(now));
+        for entry in &self.stack_anims {
+            let x = entry.anim.x_at(now, cfg.easing);
+            for face in entry.anim.faces(x) {
+                let id = match face.face {
+                    crate::stack_anim::Face::A => entry.anim.a,
+                    crate::stack_anim::Face::B => entry.anim.b,
+                };
+                self.active_flips.push(FlipDraw {
+                    id,
+                    rect: entry.rect,
+                    theta: face.theta,
+                    pivot: face.pivot,
+                    perspective: cfg.perspective,
+                    dim: cfg.dim,
+                });
+            }
+        }
+        !self.stack_anims.is_empty()
+    }
+
+    /// Whether `id` is one of the two windows of a running stack switch.
+    pub(crate) fn stack_anim_owns(&self, id: u32) -> bool {
+        self.stack_anims.iter().any(|e| e.anim.a == id || e.anim.b == id)
+    }
+
+    /// Start, retarget or drop stack-switch animations after `apply_layout`
+    /// rebuilt `stack_views`. `old` is the previous pass's views. A stack whose
+    /// switch is already running is retargeted rather than given a second
+    /// animation. Skipped (so the swap stays instant) when the switch is not a
+    /// plain top change: a maximize toggle, a moved rect, a layout transition,
+    /// a fullscreen member, or a window whose surface is gone.
+    fn plan_stack_switches(&mut self, old: &[crate::stack::StackView]) {
+        let cfg = self.config.stack_animation.clone();
+        if cfg.stack_switch == crate::config::StackSwitch::None {
+            self.stack_anims.clear();
+            return;
+        }
+        let now = Instant::now();
+        let views = &self.stack_views;
+        self.stack_anims
+            .retain(|e| views.iter().any(|v| v.order.contains(&e.anim.a) && v.order.contains(&e.anim.b)));
+        let animate_path = self.pending_transition.is_some();
+        for view in &self.stack_views {
+            if let Some(entry) = self.stack_anims.iter_mut().find(|e| view.order.contains(&e.anim.a)) {
+                entry.rect = view.rect;
+                if entry.anim.target() != view.top {
+                    entry.anim.retarget(view.top, now, cfg.easing, cfg.duration);
+                }
+                continue;
+            }
+            if animate_path || view.maximized || view.order.len() < 2 {
+                continue;
+            }
+            let Some(prev) = old.iter().find(|o| {
+                o.monitor == view.monitor
+                    && o.rect == view.rect
+                    && !o.maximized
+                    && o.top != view.top
+                    && view.order.contains(&o.top)
+            }) else {
+                continue;
+            };
+            let shown = |id: u32| {
+                self.windows.get(&id).is_some_and(|w| self.space.element_location(w).is_some())
+                    && !self.fullscreen_windows.contains(&id)
+            };
+            if !shown(prev.top) || !self.windows.contains_key(&view.top) || self.fullscreen_windows.contains(&view.top) {
+                continue;
+            }
+            let dir = crate::stack_anim::switch_direction(&view.order, prev.top, view.top);
+            self.stack_anims.push(StackAnimEntry {
+                anim: crate::stack_anim::StackAnim::new(cfg.stack_switch, prev.top, view.top, dir, now, cfg.duration),
+                rect: view.rect,
+            });
+        }
+    }
+
+    /// Give a hidden stack member the stack's rect so a buffer of the right
+    /// size is waiting when it is revealed. Same configure as the snap path, and
+    /// recorded in `last_configured` so the reveal does not resend it.
+    fn configure_hidden_member(&mut self, id: u32, rect: Rect) {
+        let Some(window) = self.windows.get(&id).cloned() else { return };
+        if self.last_configured.get(&id).is_some_and(|(last, fs)| *last == rect && !*fs) {
+            return;
+        }
+        match window.underlying_surface() {
+            WindowSurface::Wayland(toplevel) => {
+                toplevel.with_pending_state(|state| {
+                    state.size = Some((rect.width as i32, rect.height as i32).into());
+                    state.states.set(xdg_toplevel::State::TiledLeft);
+                    state.states.set(xdg_toplevel::State::TiledRight);
+                    state.states.set(xdg_toplevel::State::TiledTop);
+                    state.states.set(xdg_toplevel::State::TiledBottom);
+                    state.states.unset(xdg_toplevel::State::Fullscreen);
+                });
+                toplevel.send_pending_configure();
+            }
+            WindowSurface::X11(x11) => {
+                let _ = x11.configure(Some(Rectangle::new(
+                    (rect.x as i32, rect.y as i32).into(),
+                    (rect.width as i32, rect.height as i32).into(),
+                )));
+            }
+        }
+        self.last_configured.insert(id, (rect, false));
     }
 
     /// Tick due bar modules and advance their tweens. True while any runs.
@@ -2057,8 +2508,12 @@ impl RubixState {
         if crate::bar_dbusmenu::guarded("polling tray menus", || self.poll_tray_menu()).is_none() {
             self.menu_abort();
         }
-        let wanted = crate::bar_custom::wanted_instances(self);
-        self.bar_custom.reconcile(&wanted);
+        let outputs = self.space.outputs().count();
+        if self.bar_custom.wanted_for != Some(outputs) {
+            let wanted = crate::bar_custom::wanted_instances(self);
+            self.bar_custom.reconcile(&wanted);
+            self.bar_custom.wanted_for = Some(outputs);
+        }
         let mut runtime = std::mem::take(&mut self.bar_runtime);
         let live = runtime.step_all(self, transition);
         self.bar_runtime = runtime;
@@ -2148,7 +2603,7 @@ impl RubixState {
     /// Insert `id` into the active monitor's grid by splitting the focused
     /// window -- the same rule new windows follow in `xdg_shell::new_toplevel`
     /// and `xwayland::map_window_request`.
-    fn insert_into_grid(&mut self, id: u32) {
+    pub(crate) fn insert_into_grid(&mut self, id: u32) {
         let focused_id = self.focused_window_id();
         let direction = focused_id
             .and_then(|fid| self.window_rect(fid))
@@ -2463,6 +2918,14 @@ impl RubixState {
         crate::stack::stack_step(&view.order, focused, forward)
     }
 
+    /// `stack_neighbor` for the wrapping actions: past either end of the stack it
+    /// continues at the other. `None` outside a stack, or in a one-window one.
+    pub(crate) fn stack_neighbor_wrapping(&self, forward: bool) -> Option<u32> {
+        let focused = self.focused_window_id()?;
+        let view = self.stack_views.iter().find(|v| v.order.contains(&focused))?;
+        crate::stack::stack_step_wrapping(&view.order, focused, forward)
+    }
+
     /// Whether the stack top shown by the last layout pass no longer matches
     /// who should be on top -- focus moved inside a stack, or its top closed.
     fn stack_top_stale(&self) -> bool {
@@ -2525,6 +2988,9 @@ impl RubixState {
     /// Thin wrapper over `fullscreen_veto` -- see there for why the predicate
     /// itself is a free function.
     pub(crate) fn focused_window_is_fullscreen(&self, pointer: Point<f64, Logical>) -> bool {
+        if self.fullscreen_windows.is_empty() {
+            return false;
+        }
         let focused = self.focused_window_id();
         let focused_output = focused.and_then(|id| self.output_name_of_window(id));
         let pointer_output = self.output_at(pointer).map(|o| o.name());
@@ -2658,10 +3124,7 @@ impl RubixState {
         if is_unmanaged(window) {
             return None;
         }
-        self.windows
-            .iter()
-            .find(|(_, candidate)| *candidate == window)
-            .map(|(id, _)| *id)
+        self.window_id_for_window(window)
     }
 
     /// Deactivate the pointer constraint on every window except `keep`.
@@ -2818,6 +3281,16 @@ impl RubixState {
     // Deliberately does NOT call `apply_layout`/set `ipc_dirty` -- callers that
     // evict a batch (the Xwayland-crash sweep) need exactly one re-tile for the
     // whole batch, not one per window.
+    /// Evicts `id` and does the bookkeeping every destroy path repeats. A caller
+    /// skips the re-tile (`relayout = false`) when the window never owned a slot.
+    pub(crate) fn finish_window_removed(&mut self, id: u32, relayout: bool) {
+        self.remove_window_by_id(id);
+        if relayout {
+            self.apply_layout();
+        }
+        self.ipc_dirty = true;
+    }
+
     pub(crate) fn remove_window_by_id(&mut self, id: u32) {
         self.focus_history.remove(id);
         // A window may be on any monitor, not just the active one --
@@ -2829,17 +3302,59 @@ impl RubixState {
         if let Some(win) = self.windows.remove(&id) {
             self.space.unmap_elem(&win);
         }
+        self.forget_window_surface(id);
         self.fullscreen_windows.remove(&id);
         self.fullscreen_outputs.remove(&id);
         self.effects_locked_windows.remove(&id);
         self.iconified.remove(&id);
     }
 
+    /// Sends the tiled/fullscreen size configure for one window. `sync_fullscreen_prop`
+    /// also updates `_NET_WM_STATE_FULLSCREEN` on X11 clients (snap path only; the
+    /// animate path has never touched it).
+    fn configure_window(window: &Window, rect: &Rect, is_fullscreen: bool, sync_fullscreen_prop: bool) {
+        match window.underlying_surface() {
+            WindowSurface::Wayland(toplevel) => {
+                toplevel.with_pending_state(|state| {
+                    state.size = Some((rect.width as i32, rect.height as i32).into());
+                    if is_fullscreen {
+                        state.states.set(xdg_toplevel::State::Fullscreen);
+                        state.states.unset(xdg_toplevel::State::TiledLeft);
+                        state.states.unset(xdg_toplevel::State::TiledRight);
+                        state.states.unset(xdg_toplevel::State::TiledTop);
+                        state.states.unset(xdg_toplevel::State::TiledBottom);
+                    } else {
+                        state.states.set(xdg_toplevel::State::TiledLeft);
+                        state.states.set(xdg_toplevel::State::TiledRight);
+                        state.states.set(xdg_toplevel::State::TiledTop);
+                        state.states.set(xdg_toplevel::State::TiledBottom);
+                        state.states.unset(xdg_toplevel::State::Fullscreen);
+                    }
+                });
+                toplevel.send_pending_configure();
+            }
+            WindowSurface::X11(x11) => {
+                // Set before the configure so a client reading the property on the
+                // configure event already sees the new value.
+                if sync_fullscreen_prop {
+                    let _ = x11.set_fullscreen(is_fullscreen);
+                }
+                // X11 configure carries position AND size in one rect.
+                let _ = x11.configure(Some(Rectangle::new(
+                    (rect.x as i32, rect.y as i32).into(),
+                    (rect.width as i32, rect.height as i32).into(),
+                )));
+            }
+        }
+    }
+
     pub fn apply_layout(&mut self) {
         let mut targets: Vec<(u32, Rect)> = Vec::new();
         let mut new_lines: HashMap<u32, HashMap<u32, Rect>> = HashMap::new();
+        let mut bounds_by_monitor: HashMap<u32, Rect> = HashMap::new();
         for monitor in &self.workspace.monitors {
             if let Some(bounds) = self.output_bounds_for(monitor.id) {
+                bounds_by_monitor.insert(monitor.id, bounds);
                 targets.extend(monitor.compute_layout(bounds, self.config.outer_gap, self.config.inner_gap));
                 let lines = crate::indicators::indicator_rects(
                     monitor,
@@ -2854,7 +3369,7 @@ impl RubixState {
                 );
             }
         }
-        let old_lines = std::mem::replace(&mut self.line_laid, new_lines.clone());
+        let old_lines = std::mem::replace(&mut self.line_laid, new_lines);
 
         // Stacking: keep every window's grid slot, but hand every member of a
         // stacked group the group's whole rect. Only applies while the group is
@@ -2876,13 +3391,14 @@ impl RubixState {
         let maximized = self.maximized.window();
         let mut stack_views = Vec::new();
         let mut hidden_by_stack: HashSet<u32> = HashSet::new();
+        let mut hidden_rects: Vec<(u32, Rect)> = Vec::new();
         for (monitor_id, ids) in &groups {
             if !self.stacked.iter().any(|set| set.contains(&ids[0])) {
                 continue;
             }
             let is_maximized = maximized.is_some_and(|w| ids.contains(&w));
             let rect = if is_maximized {
-                self.output_bounds_for(*monitor_id).map(|bounds| {
+                bounds_by_monitor.get(monitor_id).map(|bounds| {
                     let gap = self.config.outer_gap;
                     Rect {
                         x: bounds.x + gap,
@@ -2900,7 +3416,10 @@ impl RubixState {
                 entry.1 = rect;
             }
             let top = crate::stack::stack_top(ids, self.focus_history.recent().map(|e| e.id)).unwrap_or(ids[0]);
-            hidden_by_stack.extend(crate::stack::hidden_members(ids, top));
+            for id in crate::stack::hidden_members(ids, top) {
+                hidden_by_stack.insert(id);
+                hidden_rects.push((id, rect));
+            }
             stack_views.push(crate::stack::StackView {
                 monitor: *monitor_id,
                 rect,
@@ -2909,7 +3428,8 @@ impl RubixState {
                 maximized: is_maximized,
             });
         }
-        self.stack_views = stack_views;
+        let old_stack_views = std::mem::replace(&mut self.stack_views, stack_views);
+        self.plan_stack_switches(&old_stack_views);
 
         // Fullscreen windows are OUT of the grid (`set_window_fullscreen`), so
         // `compute_layout` never emits them and their rect comes from here --
@@ -2946,6 +3466,13 @@ impl RubixState {
         // the Space (no surface, backdrop, border or shadow is drawn, no pointer
         // hit, no frame callbacks) and iconifies X11 clients below.
         targets.retain(|(id, _)| !hidden_by_stack.contains(id));
+        // With a switch animation on, hidden members are kept at the stack's
+        // size so the one that comes up next has a buffer that already fits.
+        if self.config.stack_animation.stack_switch != crate::config::StackSwitch::None {
+            for (id, rect) in hidden_rects {
+                self.configure_hidden_member(id, rect);
+            }
+        }
 
         // Whatever `targets` holds now is exactly what the grid intends to show,
         // on both the snap and the animate path, so this is the one place that
@@ -2992,45 +3519,8 @@ impl RubixState {
                         .unwrap_or(true);
 
                     if state_changed {
-                        match window.underlying_surface() {
-                            WindowSurface::Wayland(toplevel) => {
-                                toplevel.with_pending_state(|state| {
-                                    state.size = Some((rect.width as i32, rect.height as i32).into());
-                                    if is_fullscreen {
-                                        state.states.set(xdg_toplevel::State::Fullscreen);
-                                        state.states.unset(xdg_toplevel::State::TiledLeft);
-                                        state.states.unset(xdg_toplevel::State::TiledRight);
-                                        state.states.unset(xdg_toplevel::State::TiledTop);
-                                        state.states.unset(xdg_toplevel::State::TiledBottom);
-                                    } else {
-                                        state.states.set(xdg_toplevel::State::TiledLeft);
-                                        state.states.set(xdg_toplevel::State::TiledRight);
-                                        state.states.set(xdg_toplevel::State::TiledTop);
-                                        state.states.set(xdg_toplevel::State::TiledBottom);
-                                        state.states.unset(xdg_toplevel::State::Fullscreen);
-                                    }
-                                });
-                                toplevel.send_pending_configure();
-                                self.last_configured.insert(id, (rect.clone(), is_fullscreen));
-                            }
-                            WindowSurface::X11(x11) => {
-                                // The compositor can now enter fullscreen on the
-                                // client's behalf (`ToggleFullscreen`), so
-                                // `_NET_WM_STATE_FULLSCREEN` can no longer be
-                                // assumed already correct -- set it before the
-                                // configure so a client reading the property on
-                                // the configure event already sees the new value.
-                                let _ = x11.set_fullscreen(is_fullscreen);
-                                // X11 configure carries position AND size in one rect.
-                                // map_element below still sets the compositor-side
-                                // location; keep both.
-                                let _ = x11.configure(Some(Rectangle::new(
-                                    (rect.x as i32, rect.y as i32).into(),
-                                    (rect.width as i32, rect.height as i32).into(),
-                                )));
-                                self.last_configured.insert(id, (rect.clone(), is_fullscreen));
-                            }
-                        }
+                        Self::configure_window(&window, &rect, is_fullscreen, true);
+                        self.last_configured.insert(id, (rect.clone(), is_fullscreen));
                     }
 
                     // `relocate_element` for a window already in the Space:
@@ -3059,7 +3549,7 @@ impl RubixState {
                 let Some(bounds) = self
                     .workspace
                     .active_monitor()
-                    .and_then(|m| self.output_bounds_for(m.id))
+                    .and_then(|m| bounds_by_monitor.get(&m.id).cloned())
                 else {
                     self.settle_tweens();
                     return;
@@ -3104,38 +3594,7 @@ impl RubixState {
 
                     let is_fullscreen = self.fullscreen_windows.contains(id);
 
-                    match window.underlying_surface() {
-                        WindowSurface::Wayland(toplevel) => {
-                            toplevel.with_pending_state(|state| {
-                                state.size = Some((rect.width as i32, rect.height as i32).into());
-                                if is_fullscreen {
-                                    state.states.set(xdg_toplevel::State::Fullscreen);
-                                    state.states.unset(xdg_toplevel::State::TiledLeft);
-                                    state.states.unset(xdg_toplevel::State::TiledRight);
-                                    state.states.unset(xdg_toplevel::State::TiledTop);
-                                    state.states.unset(xdg_toplevel::State::TiledBottom);
-                                } else {
-                                    state.states.set(xdg_toplevel::State::TiledLeft);
-                                    state.states.set(xdg_toplevel::State::TiledRight);
-                                    state.states.set(xdg_toplevel::State::TiledTop);
-                                    state.states.set(xdg_toplevel::State::TiledBottom);
-                                    state.states.unset(xdg_toplevel::State::Fullscreen);
-                                }
-                            });
-                            toplevel.send_pending_configure();
-                        }
-                        WindowSurface::X11(x11) => {
-                            // Same rect-carries-position-and-size as the snap
-                            // path; map_element for the tween is driven by the
-                            // plan below (unchanged) -- X11 windows animate
-                            // identically since space placement is
-                            // surface-agnostic.
-                            let _ = x11.configure(Some(Rectangle::new(
-                                (rect.x as i32, rect.y as i32).into(),
-                                (rect.width as i32, rect.height as i32).into(),
-                            )));
-                        }
-                    }
+                    Self::configure_window(&window, rect, is_fullscreen, false);
                 }
 
                 // 4-6. Plan tweens, map enter/move at from-position, store.
@@ -3167,7 +3626,7 @@ impl RubixState {
                     let empty = HashMap::new();
                     let line_plan = Self::plan_line_tweens(
                         old_lines.get(&mid).unwrap_or(&empty),
-                        new_lines.get(&mid).unwrap_or(&empty),
+                        self.line_laid.get(&mid).unwrap_or(&empty),
                         transition,
                         bounds,
                         Instant::now(),
@@ -3201,6 +3660,7 @@ impl RubixState {
                 self.space.raise_element(&window, false);
             }
         }
+        self.nudge_paced_all();
     }
 }
 
@@ -3363,11 +3823,16 @@ fn mouse_follows_focus_target(
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// Set the moment the client is disconnected or killed for a protocol
+    /// error, before its objects are cleaned up; see `session_lock::LockBook::unlock`.
+    pub killed: std::sync::atomic::AtomicBool,
 }
 
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
+        self.killed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 use smithay::utils::{ClockSource, Monotonic};
@@ -3376,14 +3841,31 @@ use smithay::utils::{ClockSource, Monotonic};
 /// output is off. Split out (mirroring `idle_timer_delay` below) so the
 /// any/all distinction between wake-on-input and the idle timer's disarm
 /// guard is unit-testable without a real udev backend -- see state_tests.rs.
+fn any_flag(mut flags: impl Iterator<Item = bool>) -> bool {
+    flags.any(|off| off)
+}
+
+#[cfg(test)]
 fn any_off(statuses: &[(String, bool)]) -> bool {
-    statuses.iter().any(|(_, off)| *off)
+    any_flag(statuses.iter().map(|(_, off)| *off))
 }
 
 /// Pure policy backing `RubixState::all_outputs_off`. Deliberately `false`,
 /// not vacuously `true`, on an empty list -- see that method's doc comment.
+fn all_flag(flags: impl Iterator<Item = bool>) -> bool {
+    let mut seen = false;
+    for off in flags {
+        if !off {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
+
+#[cfg(test)]
 fn all_off(statuses: &[(String, bool)]) -> bool {
-    !statuses.is_empty() && statuses.iter().all(|(_, off)| *off)
+    all_flag(statuses.iter().map(|(_, off)| *off))
 }
 
 /// Pure policy for `RubixState::rearm_idle_timer`: given the current guard

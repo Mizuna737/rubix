@@ -5,8 +5,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::os::raw::{c_ulong, c_void};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,8 @@ static SHARED: Mutex<AudioState> = Mutex::new(AudioState {
 static VERSION: AtomicU64 = AtomicU64::new(0);
 static WAKE: OnceLock<Sender<()>> = OnceLock::new();
 static COMMANDS: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
+/// Write end of the self-pipe that wakes the audio thread's blocking poll.
+static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 static START: Once = Once::new();
 
 /// Hands over the calloop sender the audio thread pings after each update.
@@ -68,7 +71,15 @@ pub(crate) fn ensure_started() {
     START.call_once(|| {
         let (tx, rx) = mpsc::channel();
         let _ = COMMANDS.set(tx);
-        if std::thread::Builder::new().name("bar-audio".into()).spawn(move || run(rx)).is_err() {
+        let mut fds = [-1i32; 2];
+        // SAFETY: plain pipe2 into a two-element array.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            tracing::warn!("bar audio wake pipe failed");
+            return;
+        }
+        WAKE_FD.store(fds[1], Ordering::Release);
+        let read_fd = fds[0];
+        if std::thread::Builder::new().name("bar-audio".into()).spawn(move || run(rx, read_fd)).is_err() {
             tracing::warn!("bar audio thread failed to start");
         }
     });
@@ -92,7 +103,42 @@ pub(crate) fn snapshot() -> AudioState {
 fn send(command: Command) {
     if let Some(tx) = COMMANDS.get() {
         let _ = tx.send(command);
+        let fd = WAKE_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            // SAFETY: writes one byte from a live stack value; a full pipe already means awake.
+            unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
+        }
     }
+}
+
+/// Poll function for the pulse mainloop: the stock one plus the wake pipe, so a
+/// blocking iterate returns as soon as a command is queued.
+extern "C" fn poll_with_wake(
+    ufds: *mut libc::pollfd,
+    nfds: c_ulong,
+    timeout: i32,
+    userdata: *mut c_void,
+) -> i32 {
+    let wake_fd = userdata as isize as i32;
+    let n = nfds as usize;
+    // SAFETY: pulse hands a valid array of nfds entries.
+    let given = unsafe { std::slice::from_raw_parts_mut(ufds, n) };
+    let mut all: Vec<libc::pollfd> = Vec::with_capacity(n + 1);
+    all.extend_from_slice(given);
+    all.push(libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 });
+    // SAFETY: all is a valid pollfd array of its length.
+    let ret = unsafe { libc::poll(all.as_mut_ptr(), all.len() as libc::nfds_t, timeout) };
+    if ret < 0 {
+        return ret;
+    }
+    given.copy_from_slice(&all[..n]);
+    if all[n].revents != 0 {
+        let mut sink = [0u8; 64];
+        // SAFETY: nonblocking read into a local buffer.
+        while unsafe { libc::read(wake_fd, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
+        return ret - 1;
+    }
+    ret
 }
 
 pub(crate) fn set_volume(percent: f32) {
@@ -120,9 +166,9 @@ fn publish(state: AudioState) {
     }
 }
 
-fn run(commands: mpsc::Receiver<Command>) {
+fn run(commands: mpsc::Receiver<Command>, wake_fd: i32) {
     loop {
-        serve(&commands);
+        serve(&commands, wake_fd);
         publish(AudioState::default());
         let deadline = Instant::now() + RETRY;
         loop {
@@ -148,8 +194,9 @@ struct Local {
 }
 
 /// One connection's lifetime: returns when the server goes away or fails.
-fn serve(commands: &mpsc::Receiver<Command>) {
+fn serve(commands: &mpsc::Receiver<Command>, wake_fd: i32) {
     let Some(mut mainloop) = Mainloop::new() else { return };
+    mainloop.set_poll_func((poll_with_wake, wake_fd as isize as *mut c_void));
     let Some(context) = Context::new(&mainloop, "rubix") else { return };
     let context = Rc::new(RefCell::new(context));
     if context.borrow_mut().connect(None, FlagSet::NOFLAGS, None).is_err() {
@@ -193,15 +240,15 @@ fn serve(commands: &mpsc::Receiver<Command>) {
         if !matches!(context.borrow().get_state(), State::Ready) {
             return;
         }
-        match commands.recv_timeout(POLL) {
-            Ok(command) => {
-                apply(&context, &local, command);
-                while let Ok(next) = commands.try_recv() {
-                    apply(&context, &local, next);
-                }
+        loop {
+            match commands.try_recv() {
+                Ok(command) => apply(&context, &local, command),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        if !matches!(mainloop.iterate(true), IterateResult::Success(_)) {
+            return;
         }
     }
 }

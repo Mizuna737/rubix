@@ -6,8 +6,9 @@
 # Rubix default configuration.
 # Copy to $XDG_CONFIG_HOME/rubix/config.toml (or ~/.config/rubix/config.toml) to override.
 
-# Commands run once, via `sh -c`, after the compositor is up (Wayland socket
-# published + XWayland ready). The Rubix equivalent of AwesomeWM's autorun.
+# Commands run once, via `sh -c`, as soon as the Wayland socket is published.
+# DISPLAY is already set: X11 apps started here wait for XWayland to finish
+# starting rather than failing. The Rubix equivalent of AwesomeWM's autorun.
 # Here: import the compositor env into the systemd --user environment and start
 # the Rubix session target, which pulls in the notification daemon (mako),
 # clipboard (copyq), polkit agent, and teams-for-notif. The wallpaper is drawn
@@ -49,6 +50,16 @@ config_errors = "Osd"
 # the display and returns you to the TTY instead of a frozen machine. 0 turns it off.
 watchdog_secs = 10
 
+[fullscreen]
+# While a window fills its output, the bar, tooltips and layer-shell surfaces
+# are hidden so the window can be shown directly. These stay visible on top of
+# it; a visible one keeps the output from showing the window directly until it
+# goes away, which costs a little GPU work for as long as it is on screen.
+# Surfaces on the overlay layer (lock-screen-style prompts, volume OSDs).
+overlay_above = true
+# Top-layer surfaces whose namespace is listed here (mako's is "notifications").
+above_namespaces = ["notifications"]
+
 [idle]
 # Master switch. Optional section: omitting [idle] entirely takes these
 # defaults (a fresh install blanks its screen out of the box).
@@ -63,3 +74,16 @@ screen_off_seconds = 600
 # hardware, weigh that against a fullscreen window pinning the panel on
 # indefinitely.
 inhibit_when_fullscreen = true
+
+[lock]
+# While the session is locked (by swaylock or another ext-session-lock
+# client), every screen shows this color behind the locker's own window, and
+# only this color on a screen the locker has not covered yet or after the
+# locker exits without unlocking. Hex `#rrggbb`; alpha is ignored.
+color = "#000000"
+# Boot-locked sessions (`rubix --start-locked`, e.g. greetd autologin): the
+# lock-screen client that doubles as the login screen. Run once the socket is
+# published and respawned if it exits without unlocking. Required with
+# --start-locked (Rubix refuses to boot an unlocked session without it);
+# ignored otherwise.
+# command = "rubixLogin"

@@ -160,11 +160,19 @@ pub struct Config {
     pub diagnostics: DiagnosticsConfig,
     pub outer_gap: u32,
     pub inner_gap: u32,
+    /// The global plain chords; per-device tables, virtual modifiers and gesture
+    /// bindings are in `bindings`.
     pub keybinds: Vec<Keybind>,
+    /// Per-device bindings, `[modifiers]` and gesture bindings; see `input_bindings.rs`.
+    pub bindings: crate::input_bindings::InputBindings,
+    /// Key remaps applied before XKB; see `remap.rs`. Live/hot-reloadable.
+    pub remap: crate::remap::RemapConfig,
     pub animation_duration: Duration,
     /// Commands run once (via `sh -c`) after the compositor is up -- the Rubix
-    /// equivalent of AwesomeWM's autorun. Fired from the XWayland-ready hook so
-    /// children inherit WAYLAND_DISPLAY and get DISPLAY set (see main.rs).
+    /// equivalent of AwesomeWM's autorun. Fired once the Wayland socket is
+    /// published, so children inherit WAYLAND_DISPLAY and get DISPLAY set to
+    /// XWayland's display, which X clients can connect to before it is ready
+    /// (see main.rs).
     pub startup: Vec<String>,
     /// Per-connector output placement, resolved from `[[output]]` entries.
     /// Empty when the user config omits the section (or has no entries) --
@@ -208,6 +216,11 @@ pub struct Config {
     /// Live/hot-reloadable: `RubixState::reload_config` re-arms the idle
     /// timer against the new `screen_off_seconds` immediately.
     pub idle: IdleConfig,
+    /// `[lock]`: what a locked session (ext-session-lock) shows. Live/hot-reloadable.
+    pub lock: LockConfig,
+
+    /// Which layer-shell surfaces stay visible above an exclusive fullscreen window.
+    pub fullscreen: FullscreenConfig,
 
     /// Live theme extraction: a contrast-solved palette derived from the
     /// active wallpaper and re-derived whenever it changes. Off by default --
@@ -220,6 +233,45 @@ pub struct Config {
     pub indicators: IndicatorsConfig,
     /// The marks showing where you are in a stacked group. On by default.
     pub stack_indicator: StackIndicatorConfig,
+    /// The animation played when a stacked group's visible window changes.
+    pub stack_animation: StackAnimationConfig,
+    /// The learn/assign overlay (`ToggleLearn`): layout, colors and fonts.
+    pub learn: LearnConfig,
+}
+
+/// How the visible window of a stacked group changes.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum StackSwitch {
+    /// The old top turns edge-on around its vertical centre line, then the new
+    /// top turns in from the other side.
+    #[default]
+    Flip,
+    /// The old top swings open around one vertical edge like a door, with the
+    /// new top already in place behind it.
+    Swing,
+    /// Instant swap.
+    None,
+}
+
+/// Progress curve of the stack-switch animation.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Easing {
+    Linear,
+    EaseOut,
+    #[default]
+    EaseInOut,
+}
+
+/// Resolved stack-switch animation knobs (`[animation]`, `stack_*` keys).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StackAnimationConfig {
+    pub stack_switch: StackSwitch,
+    pub duration: Duration,
+    pub easing: Easing,
+    /// Camera distance as a multiple of the window's larger side.
+    pub perspective: f32,
+    /// How dark a window gets as it turns edge-on, 0.0-1.0.
+    pub dim: f32,
 }
 
 /// Which edge of a stacked group's rect its marks sit along.
@@ -270,6 +322,215 @@ pub struct StackIndicatorConfig {
     pub inactive_opacity: f32,
 }
 
+/// A learn-overlay color: the popup surface, or a theme palette name or hex color.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LearnColor {
+    Surface,
+    Palette(BarPaletteColor),
+}
+
+impl LearnColor {
+    fn parse(text: &str) -> Option<Self> {
+        if text == "surface" {
+            return Some(Self::Surface);
+        }
+        BarPaletteColor::parse(text).map(Self::Palette)
+    }
+}
+
+/// Which outputs draw the learn overlay.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LearnOutput {
+    /// The output the pointer is on.
+    #[default]
+    Pointer,
+    All,
+}
+
+/// Resolved `[learn]`. Every length is logical px unless it says fraction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LearnConfig {
+    pub output: LearnOutput,
+    /// Panel size as fractions of the output.
+    pub width: f32,
+    pub height: f32,
+    /// Where the panel sits when smaller than the output: 0 is left/top, 1 is right/bottom.
+    pub align_x: f32,
+    pub align_y: f32,
+    pub padding: f32,
+    pub corner_radius: f32,
+    pub border_width: f32,
+    /// Share of the panel's inner width given to the device picture.
+    pub picture_fraction: f32,
+    /// Most one schematic key unit may grow to.
+    pub key_size: f32,
+    pub key_gap: f32,
+    pub key_radius: f32,
+    pub row_padding: f32,
+    /// Most list rows shown at once.
+    pub max_rows: usize,
+    /// `None` takes the bar's font.
+    pub font: Option<String>,
+    pub font_size: Option<f32>,
+    /// Title text size relative to the body.
+    pub title_scale: f32,
+    pub backdrop_color: LearnColor,
+    pub backdrop_opacity: f32,
+    pub panel_color: LearnColor,
+    pub border_color: LearnColor,
+    pub text_color: LearnColor,
+    pub muted_color: LearnColor,
+    pub key_color: LearnColor,
+    pub key_opacity: f32,
+    pub highlight_color: LearnColor,
+    pub highlight_opacity: f32,
+    /// Color of the Remap, Modifier and Typing group labels.
+    pub role_color: LearnColor,
+    /// The live depth meter drawn on the selected analog key, and the mark for the last press's peak.
+    pub meter_color: LearnColor,
+    pub meter_peak_color: LearnColor,
+    /// Meter bar thickness in px.
+    pub meter_thickness: f32,
+    pub remap_label: String,
+    pub modifier_label: String,
+    pub typing_label: String,
+}
+
+impl Default for LearnConfig {
+    fn default() -> Self {
+        resolve_learn(RawLearn::default())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawLearn {
+    output: LearnOutput,
+    width: f32,
+    height: f32,
+    align_x: f32,
+    align_y: f32,
+    padding: f32,
+    corner_radius: f32,
+    border_width: f32,
+    picture_fraction: f32,
+    key_size: f32,
+    key_gap: f32,
+    key_radius: f32,
+    row_padding: f32,
+    max_rows: usize,
+    font: Option<String>,
+    font_size: Option<f32>,
+    title_scale: f32,
+    backdrop_color: String,
+    backdrop_opacity: f32,
+    panel_color: String,
+    border_color: String,
+    text_color: String,
+    muted_color: String,
+    key_color: String,
+    key_opacity: f32,
+    highlight_color: String,
+    highlight_opacity: f32,
+    role_color: String,
+    meter_color: String,
+    meter_peak_color: String,
+    meter_thickness: f32,
+    remap_label: String,
+    modifier_label: String,
+    typing_label: String,
+}
+
+impl Default for RawLearn {
+    fn default() -> Self {
+        RawLearn {
+            output: LearnOutput::default(),
+            width: 0.8,
+            height: 0.75,
+            align_x: 0.5,
+            align_y: 0.5,
+            padding: 20.0,
+            corner_radius: 14.0,
+            border_width: 1.0,
+            picture_fraction: 0.45,
+            key_size: 56.0,
+            key_gap: 5.0,
+            key_radius: 7.0,
+            row_padding: 5.0,
+            max_rows: 10,
+            font: None,
+            font_size: None,
+            title_scale: 1.3,
+            backdrop_color: "#000000".to_string(),
+            backdrop_opacity: 0.55,
+            panel_color: "surface".to_string(),
+            border_color: "muted".to_string(),
+            text_color: "foreground".to_string(),
+            muted_color: "muted".to_string(),
+            key_color: "muted".to_string(),
+            key_opacity: 0.25,
+            highlight_color: "accent".to_string(),
+            highlight_opacity: 0.3,
+            role_color: "accent".to_string(),
+            meter_color: "accent".to_string(),
+            meter_peak_color: "foreground".to_string(),
+            meter_thickness: 8.0,
+            remap_label: "Remap".to_string(),
+            modifier_label: "Modifier".to_string(),
+            typing_label: "Typing".to_string(),
+        }
+    }
+}
+
+fn resolve_learn(raw: RawLearn) -> LearnConfig {
+    let color = |field: &str, text: &str, fallback: LearnColor| {
+        LearnColor::parse(text).unwrap_or_else(|| {
+            note_config_problem(format!("learn.{field} {text:?} is not \"surface\", a theme color name or a hex color; using the default"));
+            fallback
+        })
+    };
+    let fraction = |v: f32, lo: f32, default: f32| if v.is_finite() { v.clamp(lo, 1.0) } else { default };
+    let length = |v: f32, default: f32| if v.is_finite() { v.max(0.0) } else { default };
+    let label = |text: String, default: &str| if text.trim().is_empty() { default.to_owned() } else { text };
+    use BarPaletteColor::*;
+    LearnConfig {
+        output: raw.output,
+        width: fraction(raw.width, 0.2, 0.8),
+        height: fraction(raw.height, 0.2, 0.75),
+        align_x: fraction(raw.align_x, 0.0, 0.5),
+        align_y: fraction(raw.align_y, 0.0, 0.5),
+        padding: length(raw.padding, 20.0),
+        corner_radius: length(raw.corner_radius, 14.0),
+        border_width: length(raw.border_width, 1.0),
+        picture_fraction: fraction(raw.picture_fraction, 0.1, 0.45).min(0.8),
+        key_size: length(raw.key_size, 56.0).max(8.0),
+        key_gap: length(raw.key_gap, 5.0),
+        key_radius: length(raw.key_radius, 7.0),
+        row_padding: length(raw.row_padding, 5.0),
+        max_rows: raw.max_rows.max(3),
+        font: raw.font.filter(|f| !f.is_empty()),
+        font_size: raw.font_size.filter(|s| s.is_finite() && *s > 0.0),
+        title_scale: length(raw.title_scale, 1.3).max(0.5),
+        backdrop_color: color("backdrop_color", &raw.backdrop_color, LearnColor::Palette(Fixed(Color32F::new(0.0, 0.0, 0.0, 1.0)))),
+        backdrop_opacity: fraction(raw.backdrop_opacity, 0.0, 0.55),
+        panel_color: color("panel_color", &raw.panel_color, LearnColor::Surface),
+        border_color: color("border_color", &raw.border_color, LearnColor::Palette(Muted)),
+        text_color: color("text_color", &raw.text_color, LearnColor::Palette(Foreground)),
+        muted_color: color("muted_color", &raw.muted_color, LearnColor::Palette(Muted)),
+        key_color: color("key_color", &raw.key_color, LearnColor::Palette(Muted)),
+        key_opacity: fraction(raw.key_opacity, 0.0, 0.25),
+        highlight_color: color("highlight_color", &raw.highlight_color, LearnColor::Palette(Accent)),
+        highlight_opacity: fraction(raw.highlight_opacity, 0.0, 0.3),
+        role_color: color("role_color", &raw.role_color, LearnColor::Palette(Accent)),
+        meter_color: color("meter_color", &raw.meter_color, LearnColor::Palette(Accent)),
+        meter_peak_color: color("meter_peak_color", &raw.meter_peak_color, LearnColor::Palette(Foreground)),
+        meter_thickness: length(raw.meter_thickness, 8.0).max(1.0),
+        remap_label: label(raw.remap_label, "Remap"),
+        modifier_label: label(raw.modifier_label, "Modifier"),
+        typing_label: label(raw.typing_label, "Typing"),
+    }
+}
+
 /// Resolved `[indicators]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IndicatorsConfig {
@@ -299,6 +560,9 @@ pub enum BorderEffect {
     GradientFlow,
     /// A bright head chasing a decaying tail around the perimeter.
     Comet,
+    /// Marching ants: dashes of `dash_length` separated by `dash_gap`, drifting
+    /// clockwise along the border path. Gaps are transparent.
+    Dashes,
 }
 
 /// How one screen edge takes part in the cap.
@@ -397,10 +661,24 @@ pub struct BarClockConfig {
     pub format: String,
 }
 
+/// `[bar.layers]`: the active input layers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarLayersConfig {
+    /// Show `empty_label` while no layer is active, instead of hiding the module.
+    pub show_when_empty: bool,
+    pub empty_label: String,
+    pub separator: String,
+    /// Text shown for a layer, by layer name; unlisted layers show their name.
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// Text color of a layer, by layer name; unlisted layers take the bar's text color.
+    pub colors: std::collections::BTreeMap<String, BarPaletteColor>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarCpuConfig {
     pub interval_ms: u64,
     pub format: String,
+    pub min_chars: u32,
     pub level_bar: bool,
     pub level_bar_nits: Option<f32>,
     pub level_bar_nits_track: bool,
@@ -412,12 +690,18 @@ pub struct BarCpuConfig {
 pub struct BarMemoryConfig {
     pub interval_ms: u64,
     pub format: String,
+    pub min_chars: u32,
     pub level_bar: bool,
     pub level_bar_nits: Option<f32>,
     pub level_bar_nits_track: bool,
     pub emphasis_above: Option<f32>,
     pub emphasis_color: Option<Color32F>,
 }
+
+/// Widest default cpu text: the gear, a space and "100%".
+const DEFAULT_CPU_MIN_CHARS: u32 = 6;
+/// Widest default memory text: the square, a space and "99.9G".
+const DEFAULT_MEMORY_MIN_CHARS: u32 = 7;
 
 /// A module's optional `size`, `min_size` and `max_size`: lengths along the
 /// edge in logical px, applied to its size request by the runtime.
@@ -532,12 +816,56 @@ pub struct BarCustomConfig {
     pub on_click_middle: Option<String>,
     pub on_scroll_up: Option<String>,
     pub on_scroll_down: Option<String>,
+    /// Image drawn left of the text (SVG, PNG or JPEG); `~` expands.
+    pub icon: Option<String>,
+    pub icon_color: BarIconColor,
+    /// Text area at least this many digit widths; 0 leaves it to the text.
+    pub min_chars: u32,
     pub level_bar: bool,
     pub level_bar_nits: Option<f32>,
     pub level_bar_nits_track: bool,
     pub emphasis_above: Option<f32>,
     pub emphasis_color: Option<Color32F>,
     /// Text and level-bar color per `class` the command reports.
+    pub classes: std::collections::BTreeMap<String, Color32F>,
+}
+
+/// How a bar icon is colored: `Text` follows the module's text color (so theme and emphasis
+/// apply), `Fixed` is one color, `Original` keeps the file's own colors.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BarIconColor {
+    #[default]
+    Text,
+    Fixed(Color32F),
+    Original,
+}
+
+/// One `[bar.rings.<name>]` module: concentric progress rings, outermost first,
+/// each fed by its own custom-style command. Listed in module lists as `rings.<name>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarRingsConfig {
+    pub rings: Vec<BarRingConfig>,
+    /// Image drawn in the middle (SVG, PNG or JPEG); `~` expands.
+    pub icon: Option<String>,
+    pub icon_color: BarIconColor,
+    pub ring_width: f32,
+    pub ring_gap: f32,
+    pub on_click: Option<String>,
+    pub on_click_right: Option<String>,
+    pub on_click_middle: Option<String>,
+    pub on_scroll_up: Option<String>,
+    pub on_scroll_down: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarRingConfig {
+    pub exec: String,
+    /// `None` uses the bar's accent.
+    pub color: Option<Color32F>,
+    pub nits: Option<f32>,
+    pub nits_track: bool,
+    pub emphasis_above: Option<f32>,
+    pub emphasis_color: Option<Color32F>,
     pub classes: std::collections::BTreeMap<String, Color32F>,
 }
 
@@ -595,10 +923,12 @@ pub struct BarModuleConfigs {
     pub volume: BarVolumeConfig,
     pub network: BarNetworkConfig,
     pub tray: BarTrayConfig,
+    pub layers: BarLayersConfig,
     /// `size`/`min_size`/`max_size` per module name (`custom.<name>` for custom instances).
     pub lengths: std::collections::BTreeMap<String, ModuleLength>,
     pub menus: BarModuleMenus,
     pub custom: std::collections::BTreeMap<String, BarCustomConfig>,
+    pub rings: std::collections::BTreeMap<String, BarRingsConfig>,
 }
 
 /// Everything about the cap on one output.
@@ -726,6 +1056,17 @@ impl BarConfig {
     }
 }
 
+/// Resolved `[lock]`. See `config/default/` for the on-disk defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LockConfig {
+    /// Drawn on every output while the session is locked, under the locker's
+    /// own surface and alone on an output the locker has not covered (yet).
+    pub color: Color32F,
+    /// Shell command for the boot-time locker (`rubix --start-locked`);
+    /// empty when unset.
+    pub command: String,
+}
+
 /// Resolved `[idle]`. See `config/default/` for the on-disk defaults.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IdleConfig {
@@ -748,6 +1089,15 @@ pub struct IdleConfig {
     pub inhibit_when_fullscreen: bool,
 }
 
+/// `[fullscreen]`: layer-shell surfaces drawn over a window that fills its output.
+/// Everything else (bar, other layer surfaces, tooltips) is hidden so the window
+/// can be scanned out directly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FullscreenConfig {
+    pub overlay_above: bool,
+    pub above_namespaces: Vec<String>,
+}
+
 /// Resolved wallpaper settings. An absent `path` means no wallpaper: outputs
 /// clear to black, which is what every config predating this section did.
 #[derive(Debug, Clone, PartialEq)]
@@ -762,6 +1112,9 @@ pub struct WallpaperConfig {
     /// Seconds each image is shown when `path` names a directory. Ignored for a
     /// single file. Minimum 1.
     pub interval_seconds: u64,
+    /// Show a directory's images in a random order (reshuffled on every
+    /// start and config reload) instead of sorted.
+    pub shuffle: bool,
     /// What luminance (cd/m²) in the source image counts as white when the
     /// wallpaper is tone-mapped onto an SDR output. Measured against the file's
     /// own grading, before `luminance_scale` is applied, so the HDR and SDR
@@ -777,6 +1130,7 @@ impl Default for WallpaperConfig {
             mode: crate::wallpaper::WallpaperMode::default(),
             luminance_scale: 1.0,
             interval_seconds: 300,
+            shuffle: false,
             sdr_reference_nits: crate::hdr_shaders::SDR_WHITE_NITS,
         }
     }
@@ -948,31 +1302,34 @@ pub struct OutputConfig {
 }
 
 /// A resolved chord: the exact modifier set and keysym to match, plus its action.
+#[derive(Clone, Debug)]
 pub struct Keybind {
-    logo: bool,
-    alt: bool,
-    ctrl: bool,
-    shift: bool,
+    /// Real modifiers plus the virtual ones (a bit mask over `[modifiers]` names) that must be held.
+    mods: crate::input_bindings::ModKey,
     keysym: u32,
+    /// For the cheat sheet and learn UI in a later batch.
+    pub description: Option<String>,
     /// The first action of the chain: what chord echo and the map-cycle checks see.
     pub action: NavAction,
     /// Every action in binding order (the first is `action`). Run in order,
     /// stopping at the first one that applies; a plain bind is a chain of one.
-    pub chain: Vec<NavAction>,
+    pub chain: std::rc::Rc<[NavAction]>,
 }
 
 impl Keybind {
+    /// (modifiers, keysym), for labelling.
+    pub fn trigger_parts(&self) -> (crate::input_bindings::ModKey, u32) {
+        (self.mods, self.keysym)
+    }
+
     /// True when the live modifier state and resolved keysym match this bind.
-    /// Modifiers must match *exactly*, so `Alt+h` is not fired by `Super+Alt+h`.
-    pub fn matches(&self, mods: &ModifiersState, sym: u32) -> bool {
+    /// Modifiers must match *exactly*, so `Alt+h` is not fired by `Super+Alt+h`,
+    /// and virtual modifiers likewise (`vmask` is the held set).
+    pub fn matches(&self, mods: &ModifiersState, vmask: u64, sym: u32) -> bool {
         use smithay::input::keyboard::keysyms::{KEY_ISO_Left_Tab, KEY_Tab};
         // Shift+Tab resolves to ISO_Left_Tab; a "Shift+Tab" chord is written with Tab.
-        let sym = if self.keysym == KEY_Tab && self.shift && sym == KEY_ISO_Left_Tab { KEY_Tab } else { sym };
-        self.logo == mods.logo
-            && self.alt == mods.alt
-            && self.ctrl == mods.ctrl
-            && self.shift == mods.shift
-            && self.keysym == sym
+        let sym = if self.keysym == KEY_Tab && self.mods.shift && sym == KEY_ISO_Left_Tab { KEY_Tab } else { sym };
+        self.mods.matches(mods, vmask) && self.keysym == sym
     }
 }
 
@@ -986,15 +1343,196 @@ impl Keybind {
 enum RawBinding {
     One(NavAction),
     Chain(Vec<NavAction>),
+    /// Table form carrying a description: `{ action = <either form above>, description = "..." }`.
+    Described { action: RawActions, description: Option<String> },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawActions {
+    One(NavAction),
+    Chain(Vec<NavAction>),
 }
 
 impl RawBinding {
-    fn into_chain(self) -> Vec<NavAction> {
+    fn into_parts(self) -> (Vec<NavAction>, Option<String>) {
         match self {
-            RawBinding::One(action) => vec![action],
-            RawBinding::Chain(actions) => actions,
+            RawBinding::One(action) => (vec![action], None),
+            RawBinding::Chain(actions) => (actions, None),
+            RawBinding::Described { action: RawActions::One(action), description } => (vec![action], description),
+            RawBinding::Described { action: RawActions::Chain(actions), description } => (actions, description),
         }
     }
+}
+
+/// `[keybinds]`: global chords, plus `[keybinds.device."<selector>"]` tables.
+#[derive(Deserialize, Default)]
+struct RawKeybinds {
+    #[serde(default)]
+    device: HashMap<String, HashMap<String, RawBinding>>,
+    #[serde(flatten)]
+    global: HashMap<String, RawBinding>,
+}
+
+impl RawKeybinds {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.global.len()
+    }
+}
+
+/// `[modifiers]`: global key -> name roles, plus `[modifiers.device."<selector>"]` tables.
+#[derive(Deserialize, Default)]
+struct RawModifiers {
+    #[serde(default)]
+    device: HashMap<String, HashMap<String, RawModifier>>,
+    #[serde(flatten)]
+    global: HashMap<String, RawModifier>,
+}
+
+use crate::input_bindings::RawModifier;
+
+/// One `[typing]` key: `{ hold = "Shift" }` or `{ long = "Control+x" }`, with
+/// optional per-key thresholds; `{}` makes the key plain.
+#[derive(Deserialize, Default, Clone)]
+struct RawTypingKey {
+    hold: Option<String>,
+    long: Option<String>,
+    tapping_term_ms: Option<u64>,
+    long_ms: Option<u64>,
+    streak_ms: Option<u64>,
+    dwell_ms: Option<u64>,
+}
+
+/// `[typing.global]` and `[typing.device."<selector>"]` key tables.
+#[derive(Deserialize, Default)]
+struct RawTypingTables {
+    #[serde(default)]
+    global: HashMap<String, RawTypingKey>,
+    #[serde(default)]
+    device: HashMap<String, HashMap<String, RawTypingKey>>,
+}
+
+/// `[typing]`: default thresholds plus the key tables.
+#[derive(Deserialize, Default)]
+struct RawTyping {
+    tapping_term_ms: Option<u64>,
+    long_ms: Option<u64>,
+    streak_ms: Option<u64>,
+    dwell_ms: Option<u64>,
+    #[serde(default)]
+    global: HashMap<String, RawTypingKey>,
+    #[serde(default)]
+    device: HashMap<String, HashMap<String, RawTypingKey>>,
+}
+
+/// One `when` entry of a layer: the `[[decoration.rule]]` matchers plus `fullscreen`.
+#[derive(Deserialize, Default)]
+struct RawWindowMatch {
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    effects_locked: Option<bool>,
+    #[serde(default)]
+    fullscreen: Option<bool>,
+}
+
+/// `[layer.<name>]`: tables shaped like their top-level namesakes.
+#[derive(Deserialize, Default)]
+struct RawLayer {
+    #[serde(default)]
+    priority: i32,
+    #[serde(default)]
+    passthrough: bool,
+    #[serde(default)]
+    when: Vec<RawWindowMatch>,
+    #[serde(default)]
+    keybinds: RawKeybinds,
+    #[serde(default)]
+    modifiers: RawModifiers,
+    #[serde(default)]
+    typing: RawTypingTables,
+    #[serde(default)]
+    remap: crate::remap::RawRemap,
+}
+
+/// `[analog]`: default hysteresis in depth percent, with per-key overrides in
+/// `[analog.key.<key>]`.
+#[derive(Deserialize)]
+struct RawAnalog {
+    #[serde(default = "default_analog_hysteresis")]
+    hysteresis: u8,
+    #[serde(default = "default_analog_hold_ms")]
+    hold_ms: u64,
+    #[serde(default)]
+    key: HashMap<String, RawAnalogKey>,
+}
+
+impl Default for RawAnalog {
+    fn default() -> Self {
+        RawAnalog { hysteresis: default_analog_hysteresis(), hold_ms: default_analog_hold_ms(), key: HashMap::new() }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawAnalogKey {
+    hysteresis: Option<u8>,
+    hold_ms: Option<u64>,
+}
+
+fn default_analog_hysteresis() -> u8 {
+    crate::input_bindings::DEFAULT_ANALOG_HYSTERESIS
+}
+
+fn default_analog_hold_ms() -> u64 {
+    crate::input_bindings::DEFAULT_ANALOG_HOLD_MS
+}
+
+/// `[gestures]`: global thresholds, with per-key overrides in `[gestures.key."<key>"]`.
+#[derive(Deserialize)]
+struct RawGestures {
+    #[serde(default = "default_long_tap_ms")]
+    long_tap_ms: u64,
+    #[serde(default = "default_double_tap_ms")]
+    double_tap_ms: u64,
+    #[serde(default = "default_scroll_distance")]
+    scroll_distance: u32,
+    #[serde(default)]
+    key: HashMap<String, RawGestureKey>,
+    #[serde(default)]
+    device: HashMap<String, RawGestureKey>,
+}
+
+impl Default for RawGestures {
+    fn default() -> Self {
+        RawGestures {
+            long_tap_ms: default_long_tap_ms(),
+            double_tap_ms: default_double_tap_ms(),
+            scroll_distance: default_scroll_distance(),
+            key: HashMap::new(),
+            device: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawGestureKey {
+    long_tap_ms: Option<u64>,
+    double_tap_ms: Option<u64>,
+}
+
+fn default_long_tap_ms() -> u64 {
+    crate::input_bindings::DEFAULT_LONG_TAP_MS
+}
+
+fn default_double_tap_ms() -> u64 {
+    crate::input_bindings::DEFAULT_DOUBLE_TAP_MS
+}
+
+fn default_scroll_distance() -> u32 {
+    crate::input_bindings::DEFAULT_SCROLL_DISTANCE
 }
 
 // No serde renames anywhere: config keys mirror the Rust identifiers exactly
@@ -1023,7 +1561,23 @@ struct RawConfig {
     // value is clamped to [80, 300] in `Config::resolve`.
     #[serde(default = "default_sdr_white_nits")]
     sdr_white_nits: f32,
-    keybinds: HashMap<String, RawBinding>,
+    keybinds: RawKeybinds,
+    #[serde(default)]
+    remap: crate::remap::RawRemap,
+    // Virtual modifiers: key name -> modifier name; see `input_bindings.rs`.
+    #[serde(default)]
+    modifiers: RawModifiers,
+    #[serde(default)]
+    gestures: RawGestures,
+    // Analog depth thresholds; see `analog.rs`.
+    #[serde(default)]
+    analog: RawAnalog,
+    // Typing-grade tap/hold; see `typing.rs`.
+    #[serde(default)]
+    typing: RawTyping,
+    // Named binding layers; see `layers.rs` and `[layer.<name>]` in input.toml.
+    #[serde(default)]
+    layer: HashMap<String, RawLayer>,
     // Optional: a config omitting `startup` parses fine (empty list = run nothing).
     #[serde(default)]
     startup: Vec<String>,
@@ -1052,6 +1606,10 @@ struct RawConfig {
     // box with no separate setup.
     #[serde(default)]
     idle: RawIdle,
+    #[serde(default)]
+    fullscreen: RawFullscreen,
+    #[serde(default)]
+    lock: RawLock,
     // Optional section: a config omitting [theme] leaves the feature off --
     // no solve, no file write, no spawn. See `ThemeConfig::enable`.
     #[serde(default)]
@@ -1065,6 +1623,8 @@ struct RawConfig {
     indicators: RawIndicators,
     #[serde(default)]
     stack_indicator: RawStackIndicator,
+    #[serde(default)]
+    learn: RawLearn,
 }
 
 #[derive(Deserialize)]
@@ -1206,6 +1766,8 @@ struct RawWallpaper {
     luminance_scale: f32,
     #[serde(default = "default_interval_seconds")]
     interval_seconds: u64,
+    #[serde(default)]
+    shuffle: bool,
     #[serde(default = "default_sdr_reference_nits")]
     sdr_reference_nits: f32,
 }
@@ -1257,11 +1819,50 @@ struct RawLayout {
 struct RawAnimation {
     #[serde(default = "default_duration_ms")]
     duration_ms: u64,
+    #[serde(default)]
+    stack_switch: StackSwitch,
+    #[serde(default = "default_stack_duration_ms")]
+    stack_duration_ms: u64,
+    #[serde(default)]
+    stack_easing: Easing,
+    #[serde(default = "default_stack_perspective")]
+    stack_perspective: f32,
+    #[serde(default = "default_stack_dim")]
+    stack_dim: f32,
 }
 
 impl Default for RawAnimation {
     fn default() -> Self {
-        RawAnimation { duration_ms: default_duration_ms() }
+        RawAnimation {
+            duration_ms: default_duration_ms(),
+            stack_switch: StackSwitch::default(),
+            stack_duration_ms: default_stack_duration_ms(),
+            stack_easing: Easing::default(),
+            stack_perspective: default_stack_perspective(),
+            stack_dim: default_stack_dim(),
+        }
+    }
+}
+
+fn default_stack_duration_ms() -> u64 {
+    320
+}
+fn default_stack_perspective() -> f32 {
+    2.5
+}
+fn default_stack_dim() -> f32 {
+    0.35
+}
+
+fn resolve_stack_animation(raw: &RawAnimation) -> StackAnimationConfig {
+    let finite = |v: f32, default: f32| if v.is_finite() { v } else { default };
+    StackAnimationConfig {
+        stack_switch: raw.stack_switch,
+        duration: Duration::from_millis(raw.stack_duration_ms),
+        easing: raw.stack_easing,
+        // Below 1.5 the camera sits inside the window's own swing radius.
+        perspective: finite(raw.stack_perspective, default_stack_perspective()).clamp(1.5, 20.0),
+        dim: finite(raw.stack_dim, default_stack_dim()).clamp(0.0, 1.0),
     }
 }
 
@@ -1277,6 +1878,46 @@ struct RawInput {
     // to the reverse direction.
     #[serde(default)]
     mouse_follows_focus: bool,
+}
+
+#[derive(Deserialize)]
+struct RawFullscreen {
+    #[serde(default = "default_overlay_above")]
+    overlay_above: bool,
+    #[serde(default = "default_above_namespaces")]
+    above_namespaces: Vec<String>,
+}
+
+impl Default for RawFullscreen {
+    fn default() -> Self {
+        RawFullscreen { overlay_above: default_overlay_above(), above_namespaces: default_above_namespaces() }
+    }
+}
+
+fn default_overlay_above() -> bool {
+    true
+}
+
+fn default_above_namespaces() -> Vec<String> {
+    vec!["notifications".to_string()]
+}
+
+#[derive(Deserialize)]
+struct RawLock {
+    #[serde(default = "default_lock_color")]
+    color: String,
+    #[serde(default)]
+    command: String,
+}
+
+impl Default for RawLock {
+    fn default() -> Self {
+        RawLock { color: default_lock_color(), command: String::new() }
+    }
+}
+
+fn default_lock_color() -> String {
+    "#000000".into()
 }
 
 // Optional section: a config omitting `[idle]` parses fine, taking the
@@ -1379,6 +2020,18 @@ struct RawBarClock {
 }
 
 #[derive(Deserialize, Default, Clone)]
+struct RawBarLayers {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
+    show_when_empty: Option<bool>,
+    empty_label: Option<String>,
+    separator: Option<String>,
+    labels: Option<HashMap<String, String>>,
+    colors: Option<HashMap<String, String>>,
+}
+
+#[derive(Deserialize, Default, Clone)]
 struct RawBarMinimap {
     size: Option<f32>,
     min_size: Option<f32>,
@@ -1429,6 +2082,7 @@ struct RawBarCpu {
     size: Option<f32>,
     min_size: Option<f32>,
     max_size: Option<f32>,
+    min_chars: Option<u32>,
     interval_ms: Option<u64>,
     format: Option<String>,
     level_bar: Option<bool>,
@@ -1445,7 +2099,10 @@ struct RawBarCustom {
     size: Option<f32>,
     min_size: Option<f32>,
     max_size: Option<f32>,
+    min_chars: Option<u32>,
     exec: Option<String>,
+    icon: Option<String>,
+    icon_color: Option<String>,
     on_click: Option<String>,
     on_click_right: Option<String>,
     on_click_middle: Option<String>,
@@ -1460,10 +2117,39 @@ struct RawBarCustom {
 }
 
 #[derive(Deserialize, Default, Clone)]
+struct RawBarRings {
+    size: Option<f32>,
+    min_size: Option<f32>,
+    max_size: Option<f32>,
+    icon: Option<String>,
+    icon_color: Option<String>,
+    ring_width: Option<f32>,
+    ring_gap: Option<f32>,
+    on_click: Option<String>,
+    on_click_right: Option<String>,
+    on_click_middle: Option<String>,
+    on_scroll_up: Option<String>,
+    on_scroll_down: Option<String>,
+    ring: Option<Vec<RawBarRing>>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RawBarRing {
+    exec: Option<String>,
+    color: Option<String>,
+    nits: Option<f32>,
+    nits_track: Option<bool>,
+    emphasis_above: Option<f32>,
+    emphasis_color: Option<String>,
+    classes: Option<HashMap<String, String>>,
+}
+
+#[derive(Deserialize, Default, Clone)]
 struct RawBarMemory {
     size: Option<f32>,
     min_size: Option<f32>,
     max_size: Option<f32>,
+    min_chars: Option<u32>,
     interval_ms: Option<u64>,
     format: Option<String>,
     level_bar: Option<bool>,
@@ -1518,47 +2204,37 @@ struct RawBarSettings {
     map: Option<RawBarMap>,
 }
 
+/// `RawBarSettings` with each listed key taken from `over` first, then `self`, and the
+/// `extra` fields spelled out; the struct literal fails to compile if a key is missed.
+macro_rules! layered_settings {
+    ($self:ident, $over:ident; $($f:ident),* ; $($extra:tt)*) => {
+        RawBarSettings { $($f: $over.$f.clone().or_else(|| $self.$f.clone()),)* $($extra)* }
+    };
+}
+
+/// `RawBarSettings` copied key for key out of a `RawBar`.
+macro_rules! copy_settings {
+    ($src:ident; $($f:ident),*) => {
+        RawBarSettings { $($f: $src.$f.clone()),* }
+    };
+}
+
 impl RawBarSettings {
     /// `over`'s keys win; anything `over` leaves unset falls through to `self`.
     fn layered(&self, over: &RawBarSettings) -> RawBarSettings {
-        RawBarSettings {
-            top: over.top.or(self.top),
-            bottom: over.bottom.or(self.bottom),
-            left: over.left.or(self.left),
-            right: over.right.or(self.right),
-            top_thickness: over.top_thickness.or(self.top_thickness),
-            bottom_thickness: over.bottom_thickness.or(self.bottom_thickness),
-            left_thickness: over.left_thickness.or(self.left_thickness),
-            right_thickness: over.right_thickness.or(self.right_thickness),
-            top_lip_length: over.top_lip_length.or(self.top_lip_length),
-            bottom_lip_length: over.bottom_lip_length.or(self.bottom_lip_length),
-            left_lip_length: over.left_lip_length.or(self.left_lip_length),
-            right_lip_length: over.right_lip_length.or(self.right_lip_length),
-            inner_radius: over.inner_radius.or(self.inner_radius),
-            color: over.color.clone().or_else(|| self.color.clone()),
-            opacity: over.opacity.or(self.opacity),
-            backdrop_tonemap: over.backdrop_tonemap.or(self.backdrop_tonemap),
-            backdrop_blur: over.backdrop_blur.or(self.backdrop_blur),
-            refract: over.refract.or(self.refract),
+        layered_settings!(
+            self, over;
+            top, bottom, left, right, top_thickness, bottom_thickness, left_thickness, right_thickness,
+            top_lip_length, bottom_lip_length, left_lip_length, right_lip_length, inner_radius, color, opacity,
+            backdrop_tonemap, backdrop_blur, refract, font, font_size, padding, spacing, edge_padding,
+            text_color, accent, pill_color, pill_radius, pill_padding, edge_glow, edge_glow_nits,
+            edge_glow_length;
             modules: layer_modules(&self.modules, &over.modules),
-            font: over.font.clone().or_else(|| self.font.clone()),
-            font_size: over.font_size.or(self.font_size),
-            padding: over.padding.or(self.padding),
-            spacing: over.spacing.or(self.spacing),
-            edge_padding: over.edge_padding.or(self.edge_padding),
-            text_color: over.text_color.clone().or_else(|| self.text_color.clone()),
-            accent: over.accent.clone().or_else(|| self.accent.clone()),
-            pill_color: over.pill_color.clone().or_else(|| self.pill_color.clone()),
-            pill_radius: over.pill_radius.or(self.pill_radius),
-            pill_padding: over.pill_padding.or(self.pill_padding),
-            edge_glow: over.edge_glow.or(self.edge_glow),
-            edge_glow_nits: over.edge_glow_nits.or(self.edge_glow_nits),
-            edge_glow_length: over.edge_glow_length.or(self.edge_glow_length),
             map: match (&self.map, &over.map) {
                 (Some(b), Some(o)) => Some(b.layered(o)),
                 (b, o) => o.clone().or_else(|| b.clone()),
             },
-        }
+        )
     }
 }
 
@@ -1656,8 +2332,11 @@ struct RawBar {
     volume: Option<RawBarVolume>,
     network: Option<RawBarNetwork>,
     tray: Option<RawBarTray>,
+    layers: Option<RawBarLayers>,
     #[serde(default)]
     custom: HashMap<String, RawBarCustom>,
+    #[serde(default)]
+    rings: HashMap<String, RawBarRings>,
     // Singular to match the `[bar.output."<name>"]` header, same convention as
     // `[[output]]`.
     #[serde(default)]
@@ -1666,41 +2345,15 @@ struct RawBar {
 
 impl RawBar {
     fn settings(&self) -> RawBarSettings {
-        RawBarSettings {
-            top: self.top.clone(),
-            bottom: self.bottom.clone(),
-            left: self.left.clone(),
-            right: self.right.clone(),
-            top_thickness: self.top_thickness.clone(),
-            bottom_thickness: self.bottom_thickness.clone(),
-            left_thickness: self.left_thickness.clone(),
-            right_thickness: self.right_thickness.clone(),
-            top_lip_length: self.top_lip_length.clone(),
-            bottom_lip_length: self.bottom_lip_length.clone(),
-            left_lip_length: self.left_lip_length.clone(),
-            right_lip_length: self.right_lip_length.clone(),
-            inner_radius: self.inner_radius.clone(),
-            color: self.color.clone(),
-            opacity: self.opacity.clone(),
-            backdrop_tonemap: self.backdrop_tonemap.clone(),
-            backdrop_blur: self.backdrop_blur.clone(),
-            refract: self.refract.clone(),
-            modules: self.modules.clone(),
-            font: self.font.clone(),
-            font_size: self.font_size.clone(),
-            padding: self.padding.clone(),
-            spacing: self.spacing.clone(),
-            edge_padding: self.edge_padding.clone(),
-            text_color: self.text_color.clone(),
-            accent: self.accent.clone(),
-            pill_color: self.pill_color.clone(),
-            pill_radius: self.pill_radius.clone(),
-            pill_padding: self.pill_padding.clone(),
-            edge_glow: self.edge_glow.clone(),
-            edge_glow_nits: self.edge_glow_nits.clone(),
-            edge_glow_length: self.edge_glow_length.clone(),
-            map: self.map.clone(),
-        }
+        copy_settings!(
+            self;
+            top, bottom, left, right, top_thickness, bottom_thickness, left_thickness, right_thickness,
+            top_lip_length, bottom_lip_length, left_lip_length, right_lip_length, inner_radius, color, opacity,
+            backdrop_tonemap, backdrop_blur, refract, font, font_size, padding, spacing, edge_padding,
+            text_color, accent, pill_color, pill_radius, pill_padding, edge_glow, edge_glow_nits,
+            edge_glow_length,
+            modules, map
+        )
     }
 }
 
@@ -1750,11 +2403,85 @@ impl Config {
     }
 
     fn resolve(raw: RawConfig) -> Self {
-        let keybinds = raw
-            .keybinds
+        let mut problems = Vec::new();
+        let typing_timing = resolve_typing_timing(&raw.typing, &mut problems);
+        let (global_kb, global_mods, devices_raw) =
+            split_scopes(raw.keybinds, raw.modifiers, RawTypingTables { global: raw.typing.global, device: raw.typing.device });
+        let mut layers_raw: Vec<(String, RawLayer)> = raw.layer.into_iter().collect();
+        layers_raw.sort_by(|a, b| a.0.cmp(&b.0));
+        let layers_split: Vec<_> = layers_raw
             .into_iter()
-            .filter_map(|(chord, binding)| parse_chord(&chord, binding.into_chain()))
+            .map(|(name, l)| {
+                let (kb, mods, devices) = split_scopes(l.keybinds, l.modifiers, l.typing);
+                (name, l.priority, l.passthrough, l.when, l.remap, kb, mods, devices)
+            })
             .collect();
+        // Every modifier table, labelled for problem reports: the default device
+        // tables, then each layer's own table and device tables. One name space.
+        let mut mod_tables: Vec<(String, HashMap<String, RawModifier>)> =
+            devices_raw.iter().map(|d| (format!("modifiers.device.\"{}\"", d.selector), d.mods.clone())).collect();
+        for (name, _, _, _, _, _, mods, devices) in &layers_split {
+            mod_tables.push((format!("layer.{name}.modifiers"), mods.clone()));
+            for d in devices {
+                mod_tables.push((format!("layer.{name}.modifiers.device.\"{}\"", d.selector), d.mods.clone()));
+            }
+        }
+        let (vmods, mut roles) = crate::input_bindings::VirtualMods::from_scopes(global_mods, &mod_tables, &mut problems);
+        let mut roles = roles.drain(..);
+        let global = resolve_bind_table(global_kb.keybinds, &vmods, &mut problems);
+        let keybinds = global.keybinds;
+        let global_tables = crate::input_bindings::GlobalTables {
+            gestures: global.gestures,
+            analog: global.analog,
+            analog_timing: resolve_analog_timing(raw.analog, &mut problems),
+            pointer: global.pointer,
+            plain_keys: global.plain_keys,
+            typing: resolve_typing_table(global_kb.typing, "typing.global", &mut problems),
+        };
+        let mut device_scopes = Vec::new();
+        for d in devices_raw {
+            let role = roles.next().unwrap_or_default();
+            if let Some(scope) = make_scope(&d.selector, d.keybinds, d.typing, role, &vmods, "device table", &mut problems) {
+                device_scopes.push((d.selector, scope));
+            }
+        }
+        let mut layers = Vec::new();
+        for (name, priority, passthrough, when, layer_remap, kb, _mods, devices) in layers_split {
+            let own_roles = roles.next().unwrap_or_default();
+            let mut scopes: Vec<(String, crate::input_bindings::DeviceScope)> = Vec::new();
+            for d in devices {
+                let role = roles.next().unwrap_or_default();
+                let what = format!("layer.{name} device table");
+                if let Some(scope) = make_scope(&d.selector, d.keybinds, d.typing, role, &vmods, &what, &mut problems) {
+                    scopes.push((d.selector, scope));
+                }
+            }
+            scopes.sort_by(|a, b| a.1.selector.rank().cmp(&b.1.selector.rank()).then_with(|| a.0.cmp(&b.0)));
+            let mut scopes: Vec<_> = scopes.into_iter().map(|(_, s)| s).collect();
+            let own = resolve_bind_table(kb.keybinds, &vmods, &mut problems);
+            let own_typing = resolve_typing_table(kb.typing, &format!("layer.{name}.typing.global"), &mut problems);
+            scopes.push(crate::input_bindings::DeviceScope {
+                selector: crate::input_bindings::BindingSelector::Any,
+                keybinds: own.keybinds,
+                gestures: own.gestures,
+                analog: own.analog,
+                pointer: own.pointer,
+                modifiers: own_roles.0,
+                modifier_also: own_roles.1,
+                typing: own_typing,
+                plain_keys: own.plain_keys,
+            });
+            let when = resolve_when(&name, when, &mut problems);
+            let remap = crate::remap::RemapConfig::from_raw(layer_remap, &mut problems);
+            layers.push(crate::input_bindings::Layer { name, priority, passthrough, when, scopes, remap });
+        }
+        let timing = resolve_gesture_timing(raw.gestures, &mut problems);
+        let bindings = crate::input_bindings::InputBindings::new(device_scopes, global_tables, vmods, timing, typing_timing, layers, &mut problems);
+
+        let remap = crate::remap::RemapConfig::from_raw(raw.remap, &mut problems);
+        for problem in problems {
+            note_config_problem(problem);
+        }
 
         let outputs = raw
             .output
@@ -1776,13 +2503,16 @@ impl Config {
         // one so an out-of-range `sdr_white_nits` cannot drag the backdrop
         // reference somewhere the display never goes.
         let sdr_white_nits = raw.sdr_white_nits.clamp(80.0, 300.0);
-        Config {
+        let mut config = Config {
             visible_columns: raw.layout.visible_columns,
             diagnostics: DiagnosticsConfig { config_errors: raw.diagnostics.config_errors, watchdog_secs: raw.diagnostics.watchdog_secs },
             outer_gap: raw.layout.outer_gap,
             inner_gap: raw.layout.inner_gap,
             keybinds,
+            bindings,
+            remap,
             animation_duration: Duration::from_millis(raw.animation.duration_ms),
+            stack_animation: resolve_stack_animation(&raw.animation),
             startup: raw.startup,
             outputs,
             window_rules: resolve_window_rules(raw.rule, raw.layout.visible_columns),
@@ -1795,6 +2525,7 @@ impl Config {
                 luminance_scale: raw.wallpaper.luminance_scale.clamp(0.05, 4.0),
                 // Floored at 1: a zero interval would re-decode continuously.
                 interval_seconds: raw.wallpaper.interval_seconds.max(1),
+                shuffle: raw.wallpaper.shuffle,
                 sdr_reference_nits: raw.wallpaper.sdr_reference_nits.clamp(80.0, 10000.0),
             },
             sdr_white_nits,
@@ -1806,6 +2537,21 @@ impl Config {
                 screen_off_seconds: raw.idle.screen_off_seconds,
                 inhibit_when_fullscreen: raw.idle.inhibit_when_fullscreen,
             },
+            fullscreen: FullscreenConfig {
+                overlay_above: raw.fullscreen.overlay_above,
+                above_namespaces: raw.fullscreen.above_namespaces,
+            },
+            lock: LockConfig {
+                // Always opaque: the lock screen never shows what is behind it.
+                color: match parse_color(&raw.lock.color) {
+                    Some(c) => Color32F::new(c.r(), c.g(), c.b(), 1.0),
+                    None => {
+                        note_config_problem(format!("unparseable lock color {:?}; using black", raw.lock.color));
+                        Color32F::new(0.0, 0.0, 0.0, 1.0)
+                    }
+                },
+                command: raw.lock.command,
+            },
             theme: resolve_theme(raw.theme, sdr_white_nits),
             bar: resolve_bar(raw.bar),
             indicators: IndicatorsConfig {
@@ -1814,7 +2560,17 @@ impl Config {
                 color: resolve_indicator_color(&raw.indicators.color),
             },
             stack_indicator: resolve_stack_indicator(raw.stack_indicator),
+            learn: resolve_learn(raw.learn),
+        };
+        // The login screen runs no session: nothing to autostart, no screen
+        // blanking under the greeter, no user hook. Applied here so a config
+        // reload cannot bring any of them back.
+        if crate::greeter_mode() {
+            config.startup.clear();
+            config.idle.enabled = false;
+            config.theme.on_change = None;
         }
+        config
     }
 
     /// Re-read and re-merge every `*.toml` file under the user's config
@@ -1862,6 +2618,23 @@ impl Config {
         }
         placement
     }
+}
+
+/// The user's config directory merged into one table, with the file behind each
+/// key path, for the learn overlay: it explains and edits bindings by the TOML
+/// they were written in, which the resolved `Config` no longer carries. `None`
+/// when there is no config directory or it does not merge.
+pub(crate) fn load_raw_sources() -> Option<(PathBuf, toml::Table, std::collections::HashMap<String, PathBuf>)> {
+    let dir = config_dir()?;
+    let files = config_loader::discover_config_files(&dir);
+    let (table, prov) = config_loader::merge_all(&dir, &files).ok()?;
+    Some((dir, table, prov))
+}
+
+#[cfg(test)]
+pub(crate) fn config_loader_files_for_tests(dir: &std::path::Path) -> Option<(toml::Table, std::collections::HashMap<String, PathBuf>)> {
+    let files = config_loader::discover_config_files(dir);
+    config_loader::merge_all(dir, &files).ok()
 }
 
 /// `$XDG_CONFIG_HOME/rubix`, falling back to `~/.config/rubix`. The root
@@ -1947,28 +2720,52 @@ fn parse_transform(transform: &str) -> Option<Transform> {
     }
 }
 
+/// The keysym the standard evdev xkb keymap gives F13..F24 where it is not the
+/// F-key itself (symbols/inet): the F-key names then never match a key press.
+fn standard_keymap_f_key(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "F13" => "XF86Tools",
+        "F14" => "XF86Launch5",
+        "F15" => "XF86Launch6",
+        "F16" => "XF86Launch7",
+        "F17" => "XF86Launch8",
+        "F18" => "XF86Launch9",
+        "F20" => "XF86AudioMicMute",
+        "F21" => "XF86TouchpadToggle",
+        "F22" => "XF86TouchpadOn",
+        "F23" => "XF86TouchpadOff",
+        _ => return None,
+    })
+}
+
 /// Parse a chord like `"Alt+Return"` into a resolved [`Keybind`]. Modifier tokens
 /// are case-insensitive; the final token is an xkb keysym name. An unknown key
 /// name drops the bind (with a warning) rather than aborting startup.
-fn parse_chord(chord: &str, chain: Vec<NavAction>) -> Option<Keybind> {
+fn parse_chord(chord: &str, chain: Vec<NavAction>, vmod_names: &crate::input_bindings::VirtualMods) -> Option<Keybind> {
     let Some(action) = chain.first().cloned() else {
         note_config_problem(format!("chord '{chord}' has an empty action list; ignoring bind"));
         return None;
     };
-    let (mut logo, mut alt, mut ctrl, mut shift) = (false, false, false, false);
+    let mut mods = crate::input_bindings::ModKey::default();
     let mut keysym = None;
 
     for token in chord.split('+').map(str::trim) {
-        match token.to_ascii_lowercase().as_str() {
-            "super" | "logo" | "mod4" | "meta" => logo = true,
-            "alt" | "mod1" => alt = true,
-            "ctrl" | "control" => ctrl = true,
-            "shift" => shift = true,
-            _ => {
+        match crate::emit_key::RealMod::parse(token) {
+            Some(real) => mods.set(real),
+            None => {
+                if let Some(bit) = vmod_names.bit(token) {
+                    mods.vmods |= 1u64 << bit;
+                    continue;
+                }
                 let sym = keysym_from_name(token, KEYSYM_NO_FLAGS).raw();
                 if sym == 0 {
                     note_config_problem(format!("unknown key '{token}' in chord '{chord}'; ignoring bind"));
                     return None;
+                }
+                if let Some(real) = standard_keymap_f_key(token) {
+                    note_config_problem(format!(
+                        "'{token}' in chord '{chord}' never fires with the standard keymap; it produces {real} - bind \"{real}\""
+                    ));
                 }
                 keysym = Some(sym);
             }
@@ -1976,14 +2773,364 @@ fn parse_chord(chord: &str, chain: Vec<NavAction>) -> Option<Keybind> {
     }
 
     Some(Keybind {
-        logo,
-        alt,
-        ctrl,
-        shift,
+        mods,
         keysym: keysym?,
+        description: None,
         action,
-        chain,
+        chain: chain.into(),
     })
+}
+
+/// A layer's `when` entries. One with no fields would match every window, so
+/// it is reported and dropped rather than silently switching the layer on.
+fn resolve_when(layer: &str, raw: Vec<RawWindowMatch>, problems: &mut Vec<String>) -> Vec<WindowMatcher> {
+    let mut out = Vec::new();
+    for m in raw {
+        let matcher = WindowMatcher { app_id: m.app_id, title: m.title, effects_locked: m.effects_locked, fullscreen: m.fullscreen };
+        if matcher.is_empty() {
+            problems.push(format!("layer.{layer}: a `when` entry with no fields would match every window; ignoring it"));
+        } else {
+            out.push(matcher);
+        }
+    }
+    out
+}
+
+/// The first `EmitKey` in a chain whose text does not parse.
+fn bad_emit_key(chain: &[NavAction]) -> Option<String> {
+    chain.iter().find_map(|a| match a {
+        NavAction::EmitKey(text) => crate::emit_key::EmitKey::parse(text).err(),
+        _ => None,
+    })
+}
+
+/// The first `DeviceControl` in a chain whose device, control or value is malformed.
+fn bad_device_control(chain: &[NavAction]) -> Option<String> {
+    chain.iter().find_map(|a| match a {
+        NavAction::DeviceControl { device, control, value } => crate::device_control::value_problem(device, control, value),
+        _ => None,
+    })
+}
+
+/// One device selector's raw tables, from `[keybinds.device]` and `[modifiers.device]`.
+struct RawScope {
+    selector: String,
+    keybinds: HashMap<String, RawBinding>,
+    mods: HashMap<String, RawModifier>,
+    typing: HashMap<String, RawTypingKey>,
+}
+
+/// A table pair's global half: its chords and typing keys.
+struct RawGlobal {
+    keybinds: HashMap<String, RawBinding>,
+    typing: HashMap<String, RawTypingKey>,
+}
+
+/// Split a `[keybinds]` + `[modifiers]` pair into its global tables and one
+/// `RawScope` per distinct device selector text, sorted by selector.
+#[allow(clippy::type_complexity)]
+fn split_scopes(
+    keybinds: RawKeybinds,
+    modifiers: RawModifiers,
+    typing: RawTypingTables,
+) -> (RawGlobal, HashMap<String, RawModifier>, Vec<RawScope>) {
+    let mut by_selector: std::collections::BTreeMap<String, RawScope> = Default::default();
+    fn scope(map: &mut std::collections::BTreeMap<String, RawScope>, selector: String) -> &mut RawScope {
+        map.entry(selector.clone()).or_insert_with(|| RawScope {
+            selector,
+            keybinds: HashMap::new(),
+            mods: HashMap::new(),
+            typing: HashMap::new(),
+        })
+    }
+    for (selector, keybinds) in keybinds.device {
+        scope(&mut by_selector, selector).keybinds = keybinds;
+    }
+    for (selector, mods) in modifiers.device {
+        scope(&mut by_selector, selector).mods = mods;
+    }
+    for (selector, typing) in typing.device {
+        scope(&mut by_selector, selector).typing = typing;
+    }
+    (RawGlobal { keybinds: keybinds.global, typing: typing.global }, modifiers.global, by_selector.into_values().collect())
+}
+
+/// Resolve one device table; a selector that parses to nothing is reported and dropped.
+fn make_scope(
+    selector: &str,
+    keybinds: HashMap<String, RawBinding>,
+    typing: HashMap<String, RawTypingKey>,
+    roles: crate::input_bindings::ModifierRoles,
+    vmods: &crate::input_bindings::VirtualMods,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Option<crate::input_bindings::DeviceScope> {
+    let Some(parsed) = crate::input_bindings::BindingSelector::parse(selector) else {
+        problems.push(format!("{what} '{selector}' is not 'vendor:product' (hex), 'name:<text>' or a profile name; ignoring it"));
+        return None;
+    };
+    let t = resolve_bind_table(keybinds, vmods, problems);
+    let typing = resolve_typing_table(typing, &format!("{what} '{selector}' typing"), problems);
+    Some(crate::input_bindings::DeviceScope {
+        selector: parsed,
+        keybinds: t.keybinds,
+        gestures: t.gestures,
+        analog: t.analog,
+        pointer: t.pointer,
+        modifiers: roles.0,
+        modifier_also: roles.1,
+        typing,
+        plain_keys: t.plain_keys,
+    })
+}
+
+fn resolve_typing_timing(raw: &RawTyping, problems: &mut Vec<String>) -> crate::typing::TypingTiming {
+    use crate::typing::TypingTiming;
+    let d = TypingTiming::default();
+    let mut pick = |name: &str, value: Option<u64>, default: u64| match value {
+        Some(0) => {
+            problems.push(format!("typing.{name} must be above 0; using {default}"));
+            default
+        }
+        Some(v) => v,
+        None => default,
+    };
+    TypingTiming {
+        tapping_term_ms: pick("tapping_term_ms", raw.tapping_term_ms, d.tapping_term_ms),
+        long_ms: pick("long_ms", raw.long_ms, d.long_ms),
+        streak_ms: pick("streak_ms", raw.streak_ms, d.streak_ms),
+        dwell_ms: raw.dwell_ms.unwrap_or(d.dwell_ms),
+    }
+}
+
+/// Resolve one `[typing]` key table. Bad entries are reported and dropped; an
+/// entry with neither `hold` nor `long` is an explicit plain key.
+fn resolve_typing_table(
+    raw: HashMap<String, RawTypingKey>,
+    table: &str,
+    problems: &mut Vec<String>,
+) -> HashMap<u16, Option<crate::typing::TypingSpec>> {
+    use crate::typing::{TypingKind, TypingSpec};
+    let mut entries: Vec<_> = raw.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = HashMap::new();
+    for (name, key) in entries {
+        let Some(code) = crate::evdev_keys::key_code(&name) else {
+            problems.push(format!("{table}: unknown key '{name}'; ignoring it"));
+            continue;
+        };
+        let kind = match (&key.hold, &key.long) {
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                problems.push(format!("{table}: '{name}' sets both hold and long; pick one, ignoring the key"));
+                continue;
+            }
+            (Some(hold), None) => {
+                let held = crate::emit_key::modifier_code(hold).or_else(|| crate::evdev_keys::key_code(hold));
+                match held {
+                    Some(hold) => Some(TypingKind::HoldTap { hold }),
+                    None => {
+                        problems.push(format!("{table}: '{name}' hold = '{hold}' is not a key; ignoring it"));
+                        continue;
+                    }
+                }
+            }
+            (None, Some(long)) => match crate::emit_key::EmitKey::parse(long) {
+                Ok(alt) => Some(TypingKind::Long { alt }),
+                Err(e) => {
+                    problems.push(format!("{table}: '{name}' {e}; ignoring it"));
+                    continue;
+                }
+            },
+        };
+        let term = match kind {
+            Some(TypingKind::HoldTap { .. }) => key.tapping_term_ms,
+            _ => key.long_ms,
+        };
+        if kind.is_some() && term == Some(0) {
+            problems.push(format!("{table}: '{name}' has a zero term; ignoring the key"));
+            continue;
+        }
+        out.insert(code, kind.map(|kind| TypingSpec { kind, term_ms: term, streak_ms: key.streak_ms, dwell_ms: key.dwell_ms }));
+    }
+    out
+}
+
+/// Whether the config loader would accept `key = value` in a `[typing]` key
+/// table; the error is its message.
+pub(crate) fn validate_typing_entry(key: &str, value: &toml::Value) -> Result<(), String> {
+    let raw = RawTypingKey::deserialize(value.clone()).map_err(|e| e.to_string())?;
+    let mut problems = Vec::new();
+    let table = resolve_typing_table(HashMap::from([(key.to_owned(), raw)]), "typing", &mut problems);
+    if table.is_empty() || !problems.is_empty() { Err(problems.join("; ")) } else { Ok(()) }
+}
+
+struct BindTable {
+    keybinds: Vec<Keybind>,
+    gestures: Vec<crate::input_bindings::GestureBinding>,
+    analog: Vec<crate::input_bindings::AnalogBinding>,
+    pointer: Vec<crate::pointer_bindings::PointerBinding>,
+    plain_keys: Vec<(String, u16)>,
+}
+
+/// Resolve one table of `[keybinds]` entries: plain chords, gesture triggers
+/// (`"F17:Tap"`, which carry a `:`) and pointer triggers (`"M5+ScrollDown"`,
+/// whose last token names a wheel direction or a mouse button). Bad entries
+/// are reported and dropped.
+fn resolve_bind_table(
+    raw: HashMap<String, RawBinding>,
+    vmods: &crate::input_bindings::VirtualMods,
+    problems: &mut Vec<String>,
+) -> BindTable {
+    use crate::pointer_bindings::{is_drag_action, parse_pointer_trigger, PointerBinding, PointerTrigger};
+    let mut entries: Vec<_> = raw.into_iter().collect();
+    // Map order is arbitrary; first-match lookup must not depend on it.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut table = BindTable { keybinds: Vec::new(), gestures: Vec::new(), analog: Vec::new(), pointer: Vec::new(), plain_keys: Vec::new() };
+    for (chord, binding) in entries {
+        let (chain, description) = binding.into_parts();
+        if let Some(e) = bad_emit_key(&chain).or_else(|| bad_device_control(&chain)) {
+            problems.push(format!("keybinds: '{chord}': {e}; ignoring bind"));
+            continue;
+        }
+        if crate::input_bindings::is_analog_trigger(&chord) {
+            let mut binding = match crate::input_bindings::parse_analog_trigger(&chord, vmods) {
+                Ok(b) => b,
+                Err(e) => {
+                    problems.push(format!("keybinds: {e}; ignoring bind"));
+                    continue;
+                }
+            };
+            if chain.is_empty() {
+                problems.push(format!("chord '{chord}' has an empty action list; ignoring bind"));
+                continue;
+            }
+            binding.chain = chain;
+            binding.description = description;
+            table.analog.push(binding);
+        } else if chord.contains(':') {
+            let trigger = match crate::input_bindings::parse_gesture_trigger(&chord, vmods) {
+                Ok(t) => t,
+                Err(e) => {
+                    problems.push(format!("keybinds: {e}; ignoring bind"));
+                    continue;
+                }
+            };
+            if chain.is_empty() {
+                problems.push(format!("chord '{chord}' has an empty action list; ignoring bind"));
+                continue;
+            }
+            table.gestures.push(crate::input_bindings::GestureBinding {
+                mods: trigger.mods,
+                code: trigger.code,
+                gesture: trigger.gesture,
+                depth: trigger.depth,
+                chain,
+                description,
+            });
+        } else if let Some(parsed) = parse_pointer_trigger(&chord, vmods) {
+            let p = match parsed {
+                Ok(p) => p,
+                Err(e) => {
+                    problems.push(format!("keybinds: {e}; ignoring bind"));
+                    continue;
+                }
+            };
+            if chain.is_empty() {
+                problems.push(format!("chord '{chord}' has an empty action list; ignoring bind"));
+                continue;
+            }
+            let drag = matches!(p.trigger, PointerTrigger::Drag(_));
+            if drag && !chain.iter().any(is_drag_action) {
+                problems.push(format!("keybinds: '{chord}' is a drag trigger and needs SwapWindow or MoveWindow; ignoring bind"));
+                continue;
+            }
+            if !drag && chain.iter().any(is_drag_action) {
+                problems.push(format!("keybinds: SwapWindow and MoveWindow only work on a drag trigger ('{chord}'); they do nothing here"));
+            }
+            table.pointer.push(PointerBinding {
+                mods: p.mods,
+                trigger: p.trigger,
+                chain: chain.into(),
+                description,
+            });
+        } else if let Some(mut kb) = parse_chord(&chord, chain, vmods) {
+            kb.description = description;
+            // Evdev names and xkb keysym names agree for letters, digits and F-keys,
+            // which is where gesture roles live; others simply go unchecked.
+            if let Some(code) = chord.rsplit('+').next().and_then(crate::evdev_keys::key_code) {
+                table.plain_keys.push((chord.clone(), code));
+            }
+            table.keybinds.push(kb);
+        }
+    }
+    table
+}
+
+fn resolve_analog_timing(raw: RawAnalog, problems: &mut Vec<String>) -> crate::input_bindings::AnalogTiming {
+    use crate::analog::MAX_DEPTH;
+    fn clamp(value: u8, what: String, problems: &mut Vec<String>) -> u8 {
+        if value >= MAX_DEPTH {
+            problems.push(format!("analog: {what} must be below {MAX_DEPTH}; using {}", MAX_DEPTH - 1));
+            MAX_DEPTH - 1
+        } else {
+            value
+        }
+    }
+    let hysteresis = clamp(raw.hysteresis, "hysteresis".into(), problems);
+    let mut per_key = HashMap::new();
+    let mut hold_ms_per_key = HashMap::new();
+    let mut keys: Vec<_> = raw.key.into_iter().collect();
+    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, over) in keys {
+        let Some(code) = crate::evdev_keys::key_code(&name) else {
+            problems.push(format!("analog.key: unknown key '{name}'; ignoring it"));
+            continue;
+        };
+        if let Some(h) = over.hysteresis {
+            per_key.insert(code, clamp(h, format!("key '{name}' hysteresis"), problems));
+        }
+        if let Some(ms) = over.hold_ms {
+            hold_ms_per_key.insert(code, ms);
+        }
+    }
+    crate::input_bindings::AnalogTiming { hysteresis, per_key, hold_ms: raw.hold_ms, hold_ms_per_key }
+}
+
+fn resolve_gesture_timing(raw: RawGestures, problems: &mut Vec<String>) -> crate::input_bindings::GestureTiming {
+    use crate::input_bindings::{DEFAULT_DOUBLE_TAP_MS, DEFAULT_LONG_TAP_MS, DEFAULT_SCROLL_DISTANCE};
+    fn positive(value: u64, default: u64, what: String, problems: &mut Vec<String>) -> u64 {
+        if value == 0 {
+            problems.push(format!("gestures: {what} must be above 0; using {default}"));
+            default
+        } else {
+            value
+        }
+    }
+    let long = positive(raw.long_tap_ms, DEFAULT_LONG_TAP_MS, "long_tap_ms".into(), problems);
+    let double = positive(raw.double_tap_ms, DEFAULT_DOUBLE_TAP_MS, "double_tap_ms".into(), problems);
+    let scroll = positive(raw.scroll_distance as u64, DEFAULT_SCROLL_DISTANCE as u64, "scroll_distance".into(), problems) as u32;
+    let mut per_key = HashMap::new();
+    for (name, over) in raw.key {
+        let Some(code) = crate::evdev_keys::key_code(&name) else {
+            problems.push(format!("gestures.key: unknown key '{name}'; ignoring it"));
+            continue;
+        };
+        let l = over.long_tap_ms.map(|v| positive(v, long, format!("key '{name}' long_tap_ms"), problems));
+        let d = over.double_tap_ms.map(|v| positive(v, double, format!("key '{name}' double_tap_ms"), problems));
+        per_key.insert(code, (l, d));
+    }
+    let mut per_device = Vec::new();
+    for (selector, over) in raw.device {
+        let Some(parsed) = crate::input_bindings::BindingSelector::parse(&selector) else {
+            problems.push(format!("gestures.device '{selector}' is not 'vendor:product' (hex), 'name:<text>' or a profile name; ignoring it"));
+            continue;
+        };
+        let l = over.long_tap_ms.map(|v| positive(v, long, format!("device '{selector}' long_tap_ms"), problems));
+        let d = over.double_tap_ms.map(|v| positive(v, double, format!("device '{selector}' double_tap_ms"), problems));
+        per_device.push((selector, parsed, l, d));
+    }
+    crate::input_bindings::GestureTiming::new(long, double, scroll, per_key, per_device)
 }
 
 
@@ -2042,6 +3189,32 @@ pub struct WindowStyle {
     /// to this, so a 24 fps effect rebuilds (and damages) 24 times a second
     /// on a 165 Hz panel instead of 165. Clamped to [1, 240].
     pub effect_fps: u32,
+    /// How long the effect runs after the window enters this state before it
+    /// eases out to the steady border, in milliseconds. `0` loops forever.
+    pub effect_settle_ms: u32,
+    /// Dash length in logical pixels (`BorderEffect::Dashes`).
+    pub dash_length: f32,
+    /// Gap between dashes in logical pixels (`BorderEffect::Dashes`).
+    pub dash_gap: f32,
+    /// Crossfade time between the active and inactive look on a focus change,
+    /// in milliseconds. `0` switches instantly.
+    pub focus_fade_ms: u32,
+    /// A focus sweep in flight over this window, filled in per frame.
+    pub sweep: Option<crate::border_fx::SweepDraw>,
+    /// A sweep-to-effect handoff in flight over this window, filled in per frame.
+    pub handoff: Option<crate::border_fx::HandoffDraw>,
+}
+
+impl WindowStyle {
+    /// Whether the effect changes over time. A `Dashes` ring at the minimum speed
+    /// (what `effect_speed = 0` clamps to) is static, so it asks for no ticks.
+    pub fn effect_animates(&self) -> bool {
+        match self.effect {
+            BorderEffect::None => false,
+            BorderEffect::Dashes => self.effect_speed > crate::border_fx::STATIC_SPEED,
+            _ => true,
+        }
+    }
 }
 
 impl Default for DecorationConfig {
@@ -2109,6 +3282,52 @@ pub struct DecorationConfig {
     /// config that never asked for an effect pays a single bool test rather
     /// than a walk over every window resolving styles.
     pub any_effect: bool,
+    /// `[decoration.sharing]`: the look of a window being screen-shared.
+    /// `None` (table absent) is off.
+    pub sharing: Option<SharingConfig>,
+    pub focus_sweep: FocusSweepConfig,
+}
+
+/// Resolved `[decoration.sharing]`.
+pub struct SharingConfig {
+    pub style: StyleOverride,
+    /// Also dress every window on an output that is being captured whole.
+    pub include_monitor_shares: bool,
+}
+
+/// How the focus sweep travels.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SweepStyle {
+    /// Two heads leave the entry point in opposite directions and meet on the far side.
+    #[default]
+    Split,
+    /// One head goes clockwise all the way round.
+    Single,
+}
+
+/// Resolved `[decoration.focus_sweep]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FocusSweepConfig {
+    pub enabled: bool,
+    pub style: SweepStyle,
+    pub duration_ms: u32,
+    /// Tail length as a fraction of the perimeter.
+    pub length: f32,
+    /// `None` follows the window's active colour.
+    pub color: Option<Color32F>,
+    /// `None` picks a level above the border's own.
+    pub nits: Option<f32>,
+    pub easing: Easing,
+    pub min_interval_ms: u32,
+    /// Anchor the active effect where the sweep ends and grow it out from there.
+    pub handoff: bool,
+    pub grow_ms: u32,
+}
+
+impl Default for FocusSweepConfig {
+    fn default() -> Self {
+        resolve_focus_sweep(RawFocusSweep::default())
+    }
 }
 
 /// A conditional override. `app_id`/`title` are case-insensitive substring
@@ -2155,10 +3374,14 @@ pub struct StyleOverride {
     pub effect_luminance_nits: Option<Option<f32>>,
     pub effect_depth: Option<f32>,
     pub effect_fps: Option<u32>,
+    pub effect_settle_ms: Option<u32>,
+    pub dash_length: Option<f32>,
+    pub dash_gap: Option<f32>,
+    pub focus_fade_ms: Option<u32>,
 }
 
 impl StyleOverride {
-    fn apply(&self, style: &mut WindowStyle) {
+    pub(crate) fn apply(&self, style: &mut WindowStyle) {
         if let Some(color) = self.color {
             style.color = color;
         }
@@ -2197,6 +3420,18 @@ impl StyleOverride {
         }
         if let Some(fps) = self.effect_fps {
             style.effect_fps = fps;
+        }
+        if let Some(ms) = self.effect_settle_ms {
+            style.effect_settle_ms = ms;
+        }
+        if let Some(length) = self.dash_length {
+            style.dash_length = length;
+        }
+        if let Some(gap) = self.dash_gap {
+            style.dash_gap = gap;
+        }
+        if let Some(ms) = self.focus_fade_ms {
+            style.focus_fade_ms = ms;
         }
     }
 }
@@ -2247,6 +3482,44 @@ fn matches_app_id_and_title(
 ) -> bool {
     rule_app_id.as_ref().is_none_or(|n| contains_ignore_case(app_id, n))
         && rule_title.as_ref().is_none_or(|n| contains_ignore_case(title, n))
+}
+
+/// What a [`WindowMatcher`] looks at: one window's identity and state.
+pub struct WindowFacts<'a> {
+    pub app_id: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub effects_locked: bool,
+    pub fullscreen: bool,
+}
+
+/// A window condition with the same matchers as `[[decoration.rule]]`
+/// (`app_id` and `title` substrings via `matches_app_id_and_title`,
+/// `effects_locked`), plus `fullscreen`. All set fields must match; an unset
+/// field is no constraint, so an empty matcher matches every window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowMatcher {
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub effects_locked: Option<bool>,
+    pub fullscreen: Option<bool>,
+}
+
+impl WindowMatcher {
+    pub fn matches(&self, w: &WindowFacts) -> bool {
+        matches_app_id_and_title(&self.app_id, &self.title, w.app_id, w.title)
+            && self.effects_locked.is_none_or(|locked| locked == w.effects_locked)
+            && self.fullscreen.is_none_or(|full| full == w.fullscreen)
+    }
+
+    /// No field set: matches every window.
+    pub fn is_empty(&self) -> bool {
+        self.app_id.is_none() && self.title.is_none() && self.effects_locked.is_none() && self.fullscreen.is_none()
+    }
+
+    /// Whether a title or app id change can change the answer.
+    pub fn watches_identity(&self) -> bool {
+        self.app_id.is_some() || self.title.is_some()
+    }
 }
 
 impl BorderRule {
@@ -2499,6 +3772,18 @@ struct RawDecoration {
     effect_depth: f32,
     #[serde(default = "default_effect_fps")]
     effect_fps: u32,
+    #[serde(default)]
+    effect_settle_ms: u32,
+    #[serde(default = "default_dash_length")]
+    dash_length: f32,
+    #[serde(default = "default_dash_gap")]
+    dash_gap: f32,
+    #[serde(default)]
+    focus_fade_ms: u32,
+    #[serde(default)]
+    sharing: Option<RawSharing>,
+    #[serde(default)]
+    focus_sweep: RawFocusSweep,
     // Stacked-group overrides, layered over the resolved active/inactive style
     // for windows in a stacked group. All optional: unset falls back to the
     // non-stacked value, so an untouched config looks the same.
@@ -2546,6 +3831,14 @@ struct RawDecoration {
     stacked_effect_depth: Option<f32>,
     #[serde(default)]
     stacked_effect_fps: Option<u32>,
+    #[serde(default)]
+    stacked_effect_settle_ms: Option<u32>,
+    #[serde(default)]
+    stacked_dash_length: Option<f32>,
+    #[serde(default)]
+    stacked_dash_gap: Option<f32>,
+    #[serde(default)]
+    stacked_focus_fade_ms: Option<u32>,
     // Singular to match the `[[decoration.rule]]` array-of-tables header
     // exactly, same convention as `[[output]]`.
     #[serde(default)]
@@ -2586,6 +3879,12 @@ impl Default for RawDecoration {
             inactive_effect_luminance_nits: None,
             effect_depth: default_effect_depth(),
             effect_fps: default_effect_fps(),
+            effect_settle_ms: 0,
+            dash_length: default_dash_length(),
+            dash_gap: default_dash_gap(),
+            focus_fade_ms: 0,
+            sharing: None,
+            focus_sweep: RawFocusSweep::default(),
             stacked_active_color: None,
             stacked_active_luminance_nits: None,
             stacked_active_glow_margin: None,
@@ -2608,6 +3907,10 @@ impl Default for RawDecoration {
             stacked_effect_speed: None,
             stacked_effect_depth: None,
             stacked_effect_fps: None,
+            stacked_effect_settle_ms: None,
+            stacked_dash_length: None,
+            stacked_dash_gap: None,
+            stacked_focus_fade_ms: None,
             rule: Vec::new(),
         }
     }
@@ -2665,6 +3968,109 @@ struct RawBorderRule {
     effect_depth: Option<f32>,
     #[serde(default)]
     effect_fps: Option<u32>,
+    #[serde(default)]
+    effect_settle_ms: Option<u32>,
+    #[serde(default)]
+    dash_length: Option<f32>,
+    #[serde(default)]
+    dash_gap: Option<f32>,
+    #[serde(default)]
+    focus_fade_ms: Option<u32>,
+}
+
+/// `[decoration.sharing]`: one stateless set of keys, applied over whatever the
+/// window would otherwise wear.
+#[derive(Deserialize, Default)]
+struct RawSharing {
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    luminance_nits: Option<f32>,
+    #[serde(default)]
+    glow_margin: Option<u32>,
+    #[serde(default)]
+    glow_falloff: Option<f32>,
+    #[serde(default)]
+    effect: Option<BorderEffect>,
+    #[serde(default)]
+    effect_speed: Option<f32>,
+    #[serde(default)]
+    effect_luminance_nits: Option<f32>,
+    #[serde(default)]
+    effect_depth: Option<f32>,
+    #[serde(default)]
+    effect_fps: Option<u32>,
+    #[serde(default)]
+    dash_length: Option<f32>,
+    #[serde(default)]
+    dash_gap: Option<f32>,
+    #[serde(default)]
+    include_monitor_shares: bool,
+}
+
+#[derive(Deserialize)]
+struct RawFocusSweep {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    style: SweepStyle,
+    #[serde(default = "default_sweep_duration_ms")]
+    duration_ms: u32,
+    #[serde(default = "default_sweep_length")]
+    length: f32,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    nits: Option<f32>,
+    #[serde(default = "default_sweep_easing")]
+    easing: Easing,
+    #[serde(default)]
+    min_interval_ms: u32,
+    #[serde(default)]
+    handoff: bool,
+    #[serde(default = "default_sweep_grow_ms")]
+    grow_ms: u32,
+}
+
+impl Default for RawFocusSweep {
+    fn default() -> Self {
+        RawFocusSweep {
+            enabled: false,
+            style: SweepStyle::default(),
+            duration_ms: default_sweep_duration_ms(),
+            length: default_sweep_length(),
+            color: None,
+            nits: None,
+            easing: default_sweep_easing(),
+            min_interval_ms: 0,
+            handoff: false,
+            grow_ms: default_sweep_grow_ms(),
+        }
+    }
+}
+
+fn default_sweep_grow_ms() -> u32 {
+    300
+}
+
+fn default_sweep_duration_ms() -> u32 {
+    450
+}
+
+fn default_sweep_length() -> f32 {
+    0.15
+}
+
+fn default_sweep_easing() -> Easing {
+    Easing::EaseOut
+}
+
+fn default_dash_length() -> f32 {
+    12.0
+}
+
+fn default_dash_gap() -> f32 {
+    8.0
 }
 
 fn default_border_width() -> u32 {
@@ -2814,6 +4220,36 @@ fn resolve_effect_fps(v: u32) -> u32 {
     v.clamp(1, 240)
 }
 
+/// Dashes shorter than a pixel alias into noise; a zero gap is a solid ring.
+fn resolve_dash_length(v: f32) -> f32 {
+    if v.is_nan() { default_dash_length() } else { v.clamp(1.0, 1000.0) }
+}
+
+fn resolve_dash_gap(v: f32) -> f32 {
+    if v.is_nan() { default_dash_gap() } else { v.clamp(0.0, 1000.0) }
+}
+
+fn resolve_focus_sweep(raw: RawFocusSweep) -> FocusSweepConfig {
+    FocusSweepConfig {
+        enabled: raw.enabled,
+        style: raw.style,
+        duration_ms: raw.duration_ms.clamp(1, 10_000),
+        length: if raw.length.is_nan() { default_sweep_length() } else { raw.length.clamp(0.02, 0.5) },
+        color: raw.color.as_deref().and_then(|c| {
+            let parsed = parse_color(c);
+            if parsed.is_none() {
+                note_config_problem(format!("unparseable focus_sweep color {c:?}; following the active color"));
+            }
+            parsed
+        }),
+        nits: resolve_luminance(raw.nits),
+        easing: raw.easing,
+        min_interval_ms: raw.min_interval_ms,
+        handoff: raw.handoff,
+        grow_ms: raw.grow_ms.min(10_000),
+    }
+}
+
 /// A resolved `[bar]` from the table's body (no `[bar]` header), for tests in
 /// other modules that cannot see the private raw structs.
 #[cfg(test)]
@@ -2832,12 +4268,12 @@ fn resolve_bar(raw: RawBar) -> BarConfig {
             (name, resolved)
         })
         .collect();
-    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.volume, &raw.network, &raw.tray, &raw.custom);
+    let module_configs = resolve_bar_module_configs(&raw.clock, &raw.cpu, &raw.memory, &raw.minimap, &raw.volume, &raw.network, &raw.tray, &raw.layers, &raw.custom, &raw.rings);
     let mut defaults = defaults;
     let mut outputs: HashMap<String, BarOutputConfig> = outputs;
-    prune_undefined_custom(&mut defaults.modules, &module_configs.custom, "");
+    prune_undefined_custom(&mut defaults.modules, &module_configs, "");
     for (name, cfg) in outputs.iter_mut() {
-        prune_undefined_custom(&mut cfg.modules, &module_configs.custom, &format!(" for output {name}"));
+        prune_undefined_custom(&mut cfg.modules, &module_configs, &format!(" for output {name}"));
     }
     BarConfig { enabled: raw.enabled, defaults, outputs, module_configs }
 }
@@ -2853,7 +4289,9 @@ fn resolve_bar_module_configs(
     volume: &Option<RawBarVolume>,
     network: &Option<RawBarNetwork>,
     tray: &Option<RawBarTray>,
+    layers: &Option<RawBarLayers>,
     custom: &HashMap<String, RawBarCustom>,
+    rings: &HashMap<String, RawBarRings>,
 ) -> BarModuleConfigs {
     let (network_cfg, network_menu) = resolve_bar_network(network);
     let interval = |ms: Option<u64>| ms.unwrap_or(DEFAULT_MODULE_INTERVAL_MS).max(100);
@@ -2863,16 +4301,19 @@ fn resolve_bar_module_configs(
     let minimap = minimap.clone().unwrap_or_default();
     let volume = volume.clone().unwrap_or_default();
     let tray = tray.clone().unwrap_or_default();
+    let layers = layers.clone().unwrap_or_default();
     let size = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(1.0);
     let emphasis_above = |v: Option<f32>| v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
     let emphasis_color = |name: &str, text: &Option<String>| {
-        text.as_deref().and_then(|t| {
-            let parsed = parse_color(t);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar {name} emphasis_color {t:?}; using the accent"));
-            }
-            parsed
-        })
+        parse_color_or_note(text.as_deref(), |t| format!("unparseable bar {name} emphasis_color {t:?}; using the accent"))
+    };
+    let icon_color = |name: &str, text: &Option<String>| match text.as_deref() {
+        None => BarIconColor::Text,
+        Some("original") => BarIconColor::Original,
+        Some(t) => parse_color(t).map(BarIconColor::Fixed).unwrap_or_else(|| {
+            note_config_problem(format!("unparseable bar {name} icon_color {t:?}; using the text color"));
+            BarIconColor::Text
+        }),
     };
     let mut custom_out = std::collections::BTreeMap::new();
     for (name, raw) in custom {
@@ -2899,12 +4340,64 @@ fn resolve_bar_module_configs(
                 on_click_middle: raw.on_click_middle.clone().filter(|c| !c.trim().is_empty()),
                 on_scroll_up: raw.on_scroll_up.clone().filter(|c| !c.trim().is_empty()),
                 on_scroll_down: raw.on_scroll_down.clone().filter(|c| !c.trim().is_empty()),
+                icon: raw.icon.clone().filter(|c| !c.trim().is_empty()),
+                icon_color: icon_color(&format!("custom.{name}"), &raw.icon_color),
+                min_chars: raw.min_chars.unwrap_or(0),
                 level_bar: raw.level_bar.unwrap_or(false),
                 level_bar_nits: resolve_luminance(raw.level_bar_nits),
                 level_bar_nits_track: raw.level_bar_nits_track.unwrap_or(true),
                 emphasis_above: emphasis_above(raw.emphasis_above),
                 emphasis_color: emphasis_color(&format!("custom.{name}"), &raw.emphasis_color),
                 classes,
+            },
+        );
+    }
+    let clean = |v: &Option<String>| v.clone().filter(|c| !c.trim().is_empty());
+    let mut rings_out = std::collections::BTreeMap::new();
+    for (name, raw) in rings {
+        let mut ring_cfgs = Vec::new();
+        for raw_ring in raw.ring.iter().flatten() {
+            let exec = raw_ring.exec.clone().unwrap_or_default();
+            if exec.trim().is_empty() {
+                note_config_problem(format!("a ring in bar.rings.{name} has no exec; skipping it"));
+                continue;
+            }
+            let mut classes = std::collections::BTreeMap::new();
+            for (class, text) in raw_ring.classes.iter().flatten() {
+                match parse_color(text) {
+                    Some(c) => {
+                        classes.insert(class.clone(), c);
+                    }
+                    None => note_config_problem(format!("unparseable color {text:?} for class {class:?} in bar.rings.{name}; skipping it")),
+                }
+            }
+            ring_cfgs.push(BarRingConfig {
+                exec,
+                color: parse_color_or_note(raw_ring.color.as_deref(), |t| format!("unparseable color {t:?} in bar.rings.{name}; using the accent")),
+                nits: resolve_luminance(raw_ring.nits),
+                nits_track: raw_ring.nits_track.unwrap_or(false),
+                emphasis_above: emphasis_above(raw_ring.emphasis_above),
+                emphasis_color: emphasis_color(&format!("rings.{name}"), &raw_ring.emphasis_color),
+                classes,
+            });
+        }
+        if ring_cfgs.is_empty() {
+            note_config_problem(format!("bar.rings.{name} has no [[bar.rings.{name}.ring]] with an exec; ignoring it"));
+            continue;
+        }
+        rings_out.insert(
+            name.clone(),
+            BarRingsConfig {
+                rings: ring_cfgs,
+                icon: clean(&raw.icon),
+                icon_color: icon_color(&format!("rings.{name}"), &raw.icon_color),
+                ring_width: raw.ring_width.filter(|v| v.is_finite()).unwrap_or(2.5).max(0.5),
+                ring_gap: raw.ring_gap.filter(|v| v.is_finite()).unwrap_or(1.0).max(0.0),
+                on_click: clean(&raw.on_click),
+                on_click_right: clean(&raw.on_click_right),
+                on_click_middle: clean(&raw.on_click_middle),
+                on_scroll_up: clean(&raw.on_scroll_up),
+                on_scroll_down: clean(&raw.on_scroll_down),
             },
         );
     }
@@ -2930,6 +4423,7 @@ fn resolve_bar_module_configs(
         length("volume".into(), volume.size, volume.min_size, volume.max_size),
         length("network".into(), net.size, net.min_size, net.max_size),
         length("tray".into(), tray.size, tray.min_size, tray.max_size),
+        length("layers".into(), layers.size, layers.min_size, layers.max_size),
     ]
     .into_iter()
     .filter(|(_, l)| *l != ModuleLength::default())
@@ -2940,11 +4434,18 @@ fn resolve_bar_module_configs(
             lengths.insert(name, l);
         }
     }
+    for (name, raw) in rings {
+        let (name, l) = length(format!("rings.{name}"), raw.size, raw.min_size, raw.max_size);
+        if l != ModuleLength::default() {
+            lengths.insert(name, l);
+        }
+    }
     BarModuleConfigs {
         lengths,
         network: network_cfg,
         menus,
         custom: custom_out,
+        rings: rings_out,
         minimap: BarMinimapConfig {
             max_depth: minimap.max_depth,
             cell_width: size(minimap.cell_width, 8.0),
@@ -2971,11 +4472,30 @@ fn resolve_bar_module_configs(
         cpu: BarCpuConfig {
             interval_ms: interval(cpu.interval_ms),
             format: cpu.format.unwrap_or_else(|| "\u{2699} {usage}%".to_string()),
+            min_chars: cpu.min_chars.unwrap_or(DEFAULT_CPU_MIN_CHARS),
             level_bar: cpu.level_bar.unwrap_or(true),
             level_bar_nits: resolve_luminance(cpu.level_bar_nits),
             level_bar_nits_track: cpu.level_bar_nits_track.unwrap_or(true),
             emphasis_above: emphasis_above(cpu.emphasis_above),
             emphasis_color: emphasis_color("cpu", &cpu.emphasis_color),
+        },
+        layers: BarLayersConfig {
+            show_when_empty: layers.show_when_empty.unwrap_or(false),
+            empty_label: layers.empty_label.clone().unwrap_or_else(|| "base".to_string()),
+            separator: layers.separator.clone().unwrap_or_else(|| " ".to_string()),
+            labels: layers.labels.iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            colors: layers
+                .colors
+                .iter()
+                .flatten()
+                .filter_map(|(name, text)| match BarPaletteColor::parse(text) {
+                    Some(c) => Some((name.clone(), c)),
+                    None => {
+                        note_config_problem(format!("bar.layers.colors.{name} {text:?} is not a theme color name or a hex color; using the text color"));
+                        None
+                    }
+                })
+                .collect(),
         },
         tray: BarTrayConfig {
             slots: tray.slots.unwrap_or(5).clamp(1, 64),
@@ -2986,12 +4506,8 @@ fn resolve_bar_module_configs(
             step: size(volume.step, 5.0),
             max_volume: size(volume.max_volume, 100.0),
             show_percent: volume.show_percent.unwrap_or(true),
-            muted_color: volume.muted_color.as_deref().and_then(|t| {
-                let parsed = parse_color(t);
-                if parsed.is_none() {
-                    note_config_problem(format!("unparseable bar volume muted_color {t:?}; using the muted palette color"));
-                }
-                parsed
+            muted_color: parse_color_or_note(volume.muted_color.as_deref(), |t| {
+                format!("unparseable bar volume muted_color {t:?}; using the muted palette color")
             }),
             level_bar_nits: resolve_luminance(volume.level_bar_nits),
             level_bar_nits_track: volume.level_bar_nits_track.unwrap_or(true),
@@ -2999,6 +4515,7 @@ fn resolve_bar_module_configs(
         memory: BarMemoryConfig {
             interval_ms: interval(memory.interval_ms),
             format: memory.format.unwrap_or_else(|| "\u{25A6} {used}G".to_string()),
+            min_chars: memory.min_chars.unwrap_or(DEFAULT_MEMORY_MIN_CHARS),
             level_bar: memory.level_bar.unwrap_or(true),
             level_bar_nits: resolve_luminance(memory.level_bar_nits),
             level_bar_nits_track: memory.level_bar_nits_track.unwrap_or(true),
@@ -3055,12 +4572,8 @@ fn resolve_bar_network(raw: &Option<RawBarNetwork>) -> (BarNetworkConfig, Vec<Ba
         show_rates: raw.show_rates.unwrap_or(false),
         level_bar_nits: resolve_luminance(raw.level_bar_nits),
         level_bar_nits_track: raw.level_bar_nits_track.unwrap_or(true),
-        muted_color: raw.muted_color.as_deref().and_then(|t| {
-            let parsed = parse_color(t);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar network muted_color {t:?}; using the muted palette color"));
-            }
-            parsed
+        muted_color: parse_color_or_note(raw.muted_color.as_deref(), |t| {
+            format!("unparseable bar network muted_color {t:?}; using the muted palette color")
         }),
         on_click: clean(&raw.on_click),
         status_interval_s: raw.status_interval_s.unwrap_or(30).max(1),
@@ -3076,7 +4589,9 @@ fn resolve_bar_slots(raw: Option<&RawBarSlots>, default: BarSlots, edge: &str, s
             .iter()
             .filter(|n| {
                 let known = crate::bar_modules::KNOWN_MODULES.contains(&n.as_str())
-                    || n.strip_prefix(crate::bar_custom::CUSTOM_PREFIX).is_some_and(|r| !r.is_empty());
+                    || [crate::bar_custom::CUSTOM_PREFIX, crate::bar_custom::RINGS_PREFIX]
+                        .iter()
+                        .any(|p| n.strip_prefix(p).is_some_and(|r| !r.is_empty()));
                 if !known {
                     note_config_problem(format!("bar{scope}: unknown module {n:?} in {edge}; skipping it"));
                 }
@@ -3088,15 +4603,20 @@ fn resolve_bar_slots(raw: Option<&RawBarSlots>, default: BarSlots, edge: &str, s
     BarSlots { start: keep(&raw.start), center: keep(&raw.center), end: keep(&raw.end) }
 }
 
-/// Drops `custom.<name>` references that no `[bar.custom.<name>]` defines.
-fn prune_undefined_custom(lists: &mut BarModuleLists, custom: &std::collections::BTreeMap<String, BarCustomConfig>, scope: &str) {
+/// Drops `custom.<name>` and `rings.<name>` references that no table defines.
+fn prune_undefined_custom(lists: &mut BarModuleLists, configs: &BarModuleConfigs, scope: &str) {
     for slots in [&mut lists.top, &mut lists.bottom, &mut lists.left, &mut lists.right] {
         for names in [&mut slots.start, &mut slots.center, &mut slots.end] {
             names.retain(|n| {
-                let Some(instance) = n.strip_prefix(crate::bar_custom::CUSTOM_PREFIX) else { return true };
-                let defined = custom.contains_key(instance);
+                let (table, defined) = if let Some(i) = n.strip_prefix(crate::bar_custom::CUSTOM_PREFIX) {
+                    (format!("[bar.custom.{i}] table with an exec"), configs.custom.contains_key(i))
+                } else if let Some(i) = n.strip_prefix(crate::bar_custom::RINGS_PREFIX) {
+                    (format!("[bar.rings.{i}] table with a ring"), configs.rings.contains_key(i))
+                } else {
+                    return true;
+                };
                 if !defined {
-                    note_config_problem(format!("bar{scope}: {n:?} has no [bar.custom.{instance}] table with an exec; skipping it"));
+                    note_config_problem(format!("bar{scope}: {n:?} has no {table}; skipping it"));
                 }
                 defined
             });
@@ -3121,13 +4641,7 @@ fn resolve_bar_modules(raw: &Option<RawBarModules>, scope: &str) -> BarModuleLis
 
 fn resolve_bar_style(raw: &RawBarSettings, scope: &str) -> BarStyle {
     let color = |name: &str, text: &Option<String>| {
-        text.as_deref().and_then(|t| {
-            let parsed = parse_color(t);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar {name} {t:?}{scope}; using the default"));
-            }
-            parsed
-        })
+        parse_color_or_note(text.as_deref(), |t| format!("unparseable bar {name} {t:?}{scope}; using the default"))
     };
     let non_negative = |v: Option<f32>, default: f32| v.filter(|v| v.is_finite()).unwrap_or(default).max(0.0);
     let pill = color("pill_color", &raw.pill_color).map(|color| BarPill {
@@ -3183,13 +4697,7 @@ fn resolve_bar_settings(raw: &RawBarSettings, scope: &str) -> BarOutputConfig {
             backdrop_blur: raw.backdrop_blur.unwrap_or(false),
             refract: raw.refract.unwrap_or(false),
         },
-        color: raw.color.as_deref().and_then(|text| {
-            let parsed = parse_color(text);
-            if parsed.is_none() {
-                note_config_problem(format!("unparseable bar color {text:?}{scope}; using the theme color"));
-            }
-            parsed
-        }),
+        color: parse_color_or_note(raw.color.as_deref(), |t| format!("unparseable bar color {t:?}{scope}; using the theme color")),
         modules: resolve_bar_modules(&raw.modules, scope),
         style: resolve_bar_style(raw, scope),
         edge_glow: raw.edge_glow.unwrap_or(true),
@@ -3245,6 +4753,17 @@ fn resolve_search_sources(raw: Option<&[String]>) -> Vec<SearchSource> {
     out
 }
 
+/// `parse_color` on an optional value, recording `problem(text)` when it is set but unparseable.
+fn parse_color_or_note(text: Option<&str>, problem: impl FnOnce(&str) -> String) -> Option<Color32F> {
+    text.and_then(|t| {
+        let parsed = parse_color(t);
+        if parsed.is_none() {
+            note_config_problem(problem(t));
+        }
+        parsed
+    })
+}
+
 fn resolve_indicator_color(text: &str) -> Color32F {
     parse_color(text).unwrap_or_else(|| {
         note_config_problem(format!("unparseable indicators color {text:?}; falling back to white"));
@@ -3262,6 +4781,41 @@ fn resolve_color(text: &str, fallback: Color32F) -> Color32F {
     }
 }
 
+/// A `StyleOverride` from raw values: `nits` is [border, effect] luminance, `flags` is
+/// [backdrop_tonemap, backdrop_blur, refract], `effect_knobs` is (speed, depth, fps) and
+/// `timing` is (settle_ms, dash_length, dash_gap, focus_fade_ms).
+fn resolved_style(
+    color: Option<Color32F>,
+    nits: [Option<f32>; 2],
+    glow_margin: Option<u32>,
+    glow_falloff: Option<f32>,
+    opacity: Option<f32>,
+    flags: [Option<bool>; 3],
+    effect: Option<BorderEffect>,
+    effect_knobs: (Option<f32>, Option<f32>, Option<u32>),
+    timing: (Option<u32>, Option<f32>, Option<f32>, Option<u32>),
+) -> StyleOverride {
+    StyleOverride {
+        color,
+        luminance_nits: nits[0].map(|n| resolve_luminance(Some(n))),
+        glow_margin,
+        glow_falloff,
+        opacity: opacity.map(resolve_opacity),
+        backdrop_tonemap: flags[0],
+        backdrop_blur: flags[1],
+        refract: flags[2],
+        effect,
+        effect_speed: effect_knobs.0.map(resolve_effect_speed),
+        effect_luminance_nits: nits[1].map(|n| resolve_luminance(Some(n))),
+        effect_depth: effect_knobs.1.map(resolve_effect_depth),
+        effect_fps: effect_knobs.2.map(resolve_effect_fps),
+        effect_settle_ms: timing.0,
+        dash_length: timing.1.map(resolve_dash_length),
+        dash_gap: timing.2.map(resolve_dash_gap),
+        focus_fade_ms: timing.3,
+    }
+}
+
 fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConfig {
     let active_fallback = parse_color(&default_active_color()).expect("built-in color parses");
     let inactive_fallback = parse_color(&default_inactive_color()).expect("built-in color parses");
@@ -3274,40 +4828,28 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
                 text.map(|c| resolve_color(&c, fallback))
             };
             BorderRule {
-                active: StyleOverride {
-                    color: color(r.active_color, active_fallback),
-                    luminance_nits: r.active_luminance_nits.map(|n| resolve_luminance(Some(n))),
-                    glow_margin: r.active_glow_margin,
-                    glow_falloff: r.glow_falloff,
-                    opacity: r.active_opacity.map(resolve_opacity),
-                    backdrop_tonemap: r.active_backdrop_tonemap,
-                    backdrop_blur: r.active_backdrop_blur,
-                    refract: r.active_refract,
-                    effect: r.active_effect,
-                    effect_speed: r.effect_speed.map(resolve_effect_speed),
-                    effect_luminance_nits: r
-                        .active_effect_luminance_nits
-                        .map(|n| resolve_luminance(Some(n))),
-                    effect_depth: r.effect_depth.map(resolve_effect_depth),
-                    effect_fps: r.effect_fps.map(resolve_effect_fps),
-                },
-                inactive: StyleOverride {
-                    color: color(r.inactive_color, inactive_fallback),
-                    luminance_nits: r.inactive_luminance_nits.map(|n| resolve_luminance(Some(n))),
-                    glow_margin: r.inactive_glow_margin,
-                    glow_falloff: r.glow_falloff,
-                    opacity: r.inactive_opacity.map(resolve_opacity),
-                    backdrop_tonemap: r.inactive_backdrop_tonemap,
-                    backdrop_blur: r.inactive_backdrop_blur,
-                    refract: r.inactive_refract,
-                    effect: r.inactive_effect,
-                    effect_speed: r.effect_speed.map(resolve_effect_speed),
-                    effect_luminance_nits: r
-                        .inactive_effect_luminance_nits
-                        .map(|n| resolve_luminance(Some(n))),
-                    effect_depth: r.effect_depth.map(resolve_effect_depth),
-                    effect_fps: r.effect_fps.map(resolve_effect_fps),
-                },
+                active: resolved_style(
+                    color(r.active_color, active_fallback),
+                    [r.active_luminance_nits, r.active_effect_luminance_nits],
+                    r.active_glow_margin,
+                    r.glow_falloff,
+                    r.active_opacity,
+                    [r.active_backdrop_tonemap, r.active_backdrop_blur, r.active_refract],
+                    r.active_effect,
+                    (r.effect_speed, r.effect_depth, r.effect_fps),
+                    (r.effect_settle_ms, r.dash_length, r.dash_gap, r.focus_fade_ms),
+                ),
+                inactive: resolved_style(
+                    color(r.inactive_color, inactive_fallback),
+                    [r.inactive_luminance_nits, r.inactive_effect_luminance_nits],
+                    r.inactive_glow_margin,
+                    r.glow_falloff,
+                    r.inactive_opacity,
+                    [r.inactive_backdrop_tonemap, r.inactive_backdrop_blur, r.inactive_refract],
+                    r.inactive_effect,
+                    (r.effect_speed, r.effect_depth, r.effect_fps),
+                    (r.effect_settle_ms, r.dash_length, r.dash_gap, r.focus_fade_ms),
+                ),
                 app_id: r.app_id,
                 title: r.title,
                 effects_locked: r.effects_locked,
@@ -3315,38 +4857,46 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
         })
         .collect::<Vec<BorderRule>>();
 
-    let stacked_active = StyleOverride {
-        color: raw.stacked_active_color.as_deref().map(|c| resolve_color(c, active_fallback)),
-        luminance_nits: raw.stacked_active_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        glow_margin: raw.stacked_active_glow_margin,
-        glow_falloff: raw.stacked_glow_falloff,
-        opacity: raw.stacked_active_opacity.map(resolve_opacity),
-        backdrop_tonemap: raw.stacked_active_backdrop_tonemap,
-        backdrop_blur: raw.stacked_active_backdrop_blur,
-        refract: raw.stacked_active_refract,
-        effect: raw.stacked_active_effect,
-        effect_speed: raw.stacked_effect_speed.map(resolve_effect_speed),
-        effect_luminance_nits: raw.stacked_active_effect_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        effect_depth: raw.stacked_effect_depth.map(resolve_effect_depth),
-        effect_fps: raw.stacked_effect_fps.map(resolve_effect_fps),
-    };
-    let stacked_inactive = StyleOverride {
-        color: raw.stacked_inactive_color.as_deref().map(|c| resolve_color(c, inactive_fallback)),
-        luminance_nits: raw.stacked_inactive_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        glow_margin: raw.stacked_inactive_glow_margin,
-        glow_falloff: raw.stacked_glow_falloff,
-        opacity: raw.stacked_inactive_opacity.map(resolve_opacity),
-        backdrop_tonemap: raw.stacked_inactive_backdrop_tonemap,
-        backdrop_blur: raw.stacked_inactive_backdrop_blur,
-        refract: raw.stacked_inactive_refract,
-        effect: raw.stacked_inactive_effect,
-        effect_speed: raw.stacked_effect_speed.map(resolve_effect_speed),
-        effect_luminance_nits: raw.stacked_inactive_effect_luminance_nits.map(|n| resolve_luminance(Some(n))),
-        effect_depth: raw.stacked_effect_depth.map(resolve_effect_depth),
-        effect_fps: raw.stacked_effect_fps.map(resolve_effect_fps),
-    };
+    let stacked_active = resolved_style(
+        raw.stacked_active_color.as_deref().map(|c| resolve_color(c, active_fallback)),
+        [raw.stacked_active_luminance_nits, raw.stacked_active_effect_luminance_nits],
+        raw.stacked_active_glow_margin,
+        raw.stacked_glow_falloff,
+        raw.stacked_active_opacity,
+        [raw.stacked_active_backdrop_tonemap, raw.stacked_active_backdrop_blur, raw.stacked_active_refract],
+        raw.stacked_active_effect,
+        (raw.stacked_effect_speed, raw.stacked_effect_depth, raw.stacked_effect_fps),
+        (raw.stacked_effect_settle_ms, raw.stacked_dash_length, raw.stacked_dash_gap, raw.stacked_focus_fade_ms),
+    );
+    let stacked_inactive = resolved_style(
+        raw.stacked_inactive_color.as_deref().map(|c| resolve_color(c, inactive_fallback)),
+        [raw.stacked_inactive_luminance_nits, raw.stacked_inactive_effect_luminance_nits],
+        raw.stacked_inactive_glow_margin,
+        raw.stacked_glow_falloff,
+        raw.stacked_inactive_opacity,
+        [raw.stacked_inactive_backdrop_tonemap, raw.stacked_inactive_backdrop_blur, raw.stacked_inactive_refract],
+        raw.stacked_inactive_effect,
+        (raw.stacked_effect_speed, raw.stacked_effect_depth, raw.stacked_effect_fps),
+        (raw.stacked_effect_settle_ms, raw.stacked_dash_length, raw.stacked_dash_gap, raw.stacked_focus_fade_ms),
+    );
+
+    let sharing = raw.sharing.map(|s| SharingConfig {
+        style: resolved_style(
+            s.color.as_deref().map(|c| resolve_color(c, active_fallback)),
+            [s.luminance_nits, s.effect_luminance_nits],
+            s.glow_margin,
+            s.glow_falloff,
+            None,
+            [None, None, None],
+            s.effect,
+            (s.effect_speed, s.effect_depth, s.effect_fps),
+            (None, s.dash_length, s.dash_gap, None),
+        ),
+        include_monitor_shares: s.include_monitor_shares,
+    });
 
     let any_effect = raw.active_effect != BorderEffect::None
+        || sharing.as_ref().is_some_and(|s| s.style.effect.is_some_and(|e| e != BorderEffect::None))
         || stacked_active.effect.is_some_and(|e| e != BorderEffect::None)
         || stacked_inactive.effect.is_some_and(|e| e != BorderEffect::None)
         || raw.inactive_effect != BorderEffect::None
@@ -3372,6 +4922,12 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
             effect_luminance_nits: resolve_luminance(raw.active_effect_luminance_nits),
             effect_depth: resolve_effect_depth(raw.effect_depth),
             effect_fps: resolve_effect_fps(raw.effect_fps),
+            effect_settle_ms: raw.effect_settle_ms,
+            dash_length: resolve_dash_length(raw.dash_length),
+            dash_gap: resolve_dash_gap(raw.dash_gap),
+            focus_fade_ms: raw.focus_fade_ms,
+            sweep: None,
+            handoff: None,
         },
         inactive: WindowStyle {
             color: resolve_color(&raw.inactive_color, inactive_fallback),
@@ -3387,6 +4943,12 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
             effect_luminance_nits: resolve_luminance(raw.inactive_effect_luminance_nits),
             effect_depth: resolve_effect_depth(raw.effect_depth),
             effect_fps: resolve_effect_fps(raw.effect_fps),
+            effect_settle_ms: raw.effect_settle_ms,
+            dash_length: resolve_dash_length(raw.dash_length),
+            dash_gap: resolve_dash_gap(raw.dash_gap),
+            focus_fade_ms: raw.focus_fade_ms,
+            sweep: None,
+            handoff: None,
         },
         rules,
         stacked_active,
@@ -3404,6 +4966,8 @@ fn resolve_decoration(raw: RawDecoration, sdr_white_nits: f32) -> DecorationConf
         refract_facet_size: raw.refract_facet_size.clamp(4.0, 2000.0),
         refract_dispersion: raw.refract_dispersion.clamp(0.0, 1.0),
         any_effect,
+        sharing,
+        focus_sweep: resolve_focus_sweep(raw.focus_sweep),
     }
 }
 

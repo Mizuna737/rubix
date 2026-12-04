@@ -144,6 +144,33 @@ Within each group, windows are arranged in a **binary split tree** (similar to i
 - **Animation direction** encodes spatial meaning — sliding left means "moving right in the grid"
 - Frame pacing tied to monitor refresh rate via Smithay's `DrmBackend`
 
+### Border effects
+
+Borders can carry time-dependent light, all off by default and configured in
+`[decoration]` (see `config/default/decoration.toml`; implementation in
+`src/border_fx.rs` and the ring shader in `src/decoration.rs`):
+
+- **Focus crossfade** (`focus_fade_ms`) blends the losing window to its inactive
+  look and the gaining window to its active one; an interrupted fade continues
+  from where it is.
+- **Settling effects** (`effect_settle_ms`) let an effect run for a while after
+  focus changes, then ease out to the steady border so a quiet screen is idle.
+- **Focus sweep** (`[decoration.focus_sweep]`) sends a one-shot light round the
+  new window's border, entering on the side that faces the previous window. This
+  is the same principle as the slide animations: motion encodes where focus came
+  from, so the eye can follow it without hunting.
+  With `handoff = true` the active effect is anchored where the sweep ends and
+  grows out from there over `grow_ms` (a perimeter mask opening both ways), in
+  place of the effect's share of the crossfade; the steady border still
+  crossfades. With no sweep it grows from the entry point at once. Settling
+  counts from focus gain as ever, so a short `effect_settle_ms` wins.
+- **Screen-share border** (`[decoration.sharing]`) marks windows the ScreenCast
+  portal is capturing, from cast start to stop.
+- **Dashes** is an effect (marching ants) usable anywhere an effect is.
+
+Fullscreen windows never get a border, and nothing animated is scheduled once
+its animation has finished: fades and sweeps tick at 60 Hz only while live.
+
 ---
 
 ## Input Handling
@@ -164,6 +191,26 @@ Example default bindings (configurable):
 | Zoom out (Square → Grid) | `Super + Shift + F` |
 | Window switcher overlay | `Super + Space` |
 | Move window to group | `Super + Shift + H/J/K/L` |
+
+### Session lock
+
+`ext-session-lock-v1` (src/session_lock.rs): a locker such as `swaylock` is
+bound with `Spawn` (no built-in locker). While locked, every output, capture
+and screenshare shows only lock surfaces over the `[lock] color`; input goes
+only to the lock surface (VT switching aside) and no binding, gesture or IPC
+action runs. If the locker dies the session stays locked and a new locker can
+take over; only the owning locker's `unlock_and_destroy` unlocks. `get_state`
+reports `locked`.
+
+`rubix --start-locked` boots into this state: locked, with no locker, before
+the first frame on any output, so only the `[lock] color` is ever scanned out
+or captured. The `[lock] command` (required; Rubix exits 1 without it) is
+spawned once the socket is published and respawned if it exits without
+unlocking (0.5s, doubling to 8s, reset after a 30s run). Startup commands wait
+for the first unlock; the bar, wallpaper, IPC and the rest start as usual but
+draw nothing while locked. After the first unlock the boot lock is over: no
+respawns, and later locks follow the normal rules. IPC `quit` works while
+locked; there is no IPC unlock. `screen_status` outputs carry `primary`.
 
 ---
 

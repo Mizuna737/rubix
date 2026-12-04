@@ -1,0 +1,11 @@
+--- a/.zprofile
++++ b/.zprofile
+@@ -2,7 +2,7 @@
+ 
+ # Graphical session launcher on tty1. Default to Rubix; fall back to Awesome or
+ # a plain shell so a broken compositor never strands the login.
+-if [[ -z $DISPLAY ]] && [[ -z $WAYLAND_DISPLAY ]] && [[ $(tty) == /dev/tty1 ]]; then
++if [[ -z $RUBIX_SESSION ]] && [[ -z $DISPLAY ]] && [[ -z $WAYLAND_DISPLAY ]] && [[ $(tty) == /dev/tty1 ]]; then
+     print -n "Session: [R]ubix (default)  [A]wesome  [S]hell  — auto-Rubix in 5s: "
+     read -t 5 -k 1 choice
+     print

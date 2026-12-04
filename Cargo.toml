@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "apps/rubixInput"]
+
 [package]
 name = "rubix"
 version = "0.1.0"
@@ -65,16 +68,25 @@ smithay = { version = "0.7", default-features = false, features = [
 # back to the connector id (e.g. "DP-1"), which is fine for first-light.
 smithay-drm-extras = { version = "0.1", default-features = false }
 toml = "0.8"
+# Comment-preserving config edits for the learn overlay (src/config_writeback.rs). Already
+# in the tree under `toml` 0.8; named directly to get its document editor.
+toml_edit = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xcursor = "0.3"
 zbus = "5"
 libpulse-binding = "2.30.1"
+# Device-control client (src/device_control.rs): protocol types and the blocking socket
+# client for peripheral addons. A path dependency while the kit is unpublished; it becomes
+# a git or crates.io dependency once it is. default-features off drops the kit's own Rubix
+# IPC client, which is the wrong direction for Rubix itself.
+rubix_device_kit = { path = "../rubixDeviceKit", default-features = false }
 resvg = { version = "0.47", default-features = false }
 freedesktop-icons = { version = "0.4", default-features = false }
 # Fuzzy subsequence scoring for the map's search (src/map_search.rs): the matcher behind
 # helix and nucleo, with word-start and consecutive-run bonuses.
 nucleo-matcher = "0.3"
+smallvec = "1"
 
 # Rubix pins a fork of Smithay. Two deltas, in order:
 #

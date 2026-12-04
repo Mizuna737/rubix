@@ -6,10 +6,9 @@
 //! `copy_framebuffer` -> `map_texture`), but reading back into an owned `Vec<u8>`
 //! instead of a client's `wl_shm` buffer, and offering a whole-window variant
 //! that renders a `Window`'s own element list at its natural size rather than
-//! cropping a region out of an output. `screencopy.rs` itself is untouched --
-//! this module duplicates the small element-building/readback logic instead of
-//! exporting from it, so the live wlr-screencopy path (xdpw's backing
-//! implementation) can't be perturbed by portal changes.
+//! cropping a region out of an output. This module builds its own element
+//! lists but shares the offscreen render/readback tail with `screencopy.rs`
+//! via `screencopy::render_to_cpu`.
 //!
 //! `Xrgb8888` is a deliberate match for the M2 PipeWire format
 //! (`SPA_VIDEO_FORMAT_BGRx`): both are 4 bytes/px with B,G,R,X byte order in
@@ -23,18 +22,17 @@ use std::sync::{Arc, Mutex};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::{
     backend::{
-        allocator::Fourcc,
         renderer::{
-            damage::OutputDamageTracker,
             element::{surface::WaylandSurfaceRenderElement, AsRenderElements, RenderElement},
             gles::GlesRenderbuffer,
-            Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture, TextureMapping,
+            Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture,
         },
     },
-    utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Scale, Size, Transform},
+    utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Scale, Size},
 };
 
 use crate::cursor::RubixRenderElement;
+pub(crate) use crate::screencopy::OffscreenCache;
 use crate::state::RubixState;
 
 /// Shared latest-frame slot: the capture cadence (loop thread) writes into it,
@@ -84,11 +82,17 @@ pub fn target_size(state: &RubixState, target: &CaptureTarget) -> Option<(u32, u
 }
 
 /// Render `target` and read it back into an owned, top-down `Xrgb8888` buffer.
+///
+/// `cache` is the session's persistent offscreen + damage tracker. With
+/// `skip_if_undamaged`, a frame identical to the previous one returns `Ok(None)`
+/// (callers pass it only once a first full frame has been delivered).
 pub fn capture_frame<R>(
     state: &RubixState,
     renderer: &mut R,
     target: &CaptureTarget,
-) -> Result<FrameBuffer, String>
+    cache: &mut Option<OffscreenCache>,
+    skip_if_undamaged: bool,
+) -> Result<Option<FrameBuffer>, String>
 where
     R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesRenderbuffer> + Bind<GlesRenderbuffer>,
     R::TextureId: Texture + Clone + Send + 'static,
@@ -96,8 +100,12 @@ where
     R: crate::rounding::GlesAccess,
 {
     match target {
-        CaptureTarget::Monitor(name) => capture_monitor(state, renderer, name),
-        CaptureTarget::Window(id) => capture_window(state, renderer, *id),
+        CaptureTarget::Monitor(name) => {
+            capture_monitor(state, renderer, name, cache, skip_if_undamaged)
+        }
+        CaptureTarget::Window(id) => {
+            capture_window(state, renderer, *id, cache, skip_if_undamaged)
+        }
     }
 }
 
@@ -108,7 +116,9 @@ fn capture_monitor<R>(
     state: &RubixState,
     renderer: &mut R,
     output_name: &str,
-) -> Result<FrameBuffer, String>
+    cache: &mut Option<OffscreenCache>,
+    skip_if_undamaged: bool,
+) -> Result<Option<FrameBuffer>, String>
 where
     R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesRenderbuffer> + Bind<GlesRenderbuffer>,
     R::TextureId: Texture + Clone + Send + 'static,
@@ -147,12 +157,11 @@ where
             include_wallpaper: false,
             cursor: crate::compose::CursorMode::Hidden,
             suppress_chrome: false,
+            include_tweens: false,
         },
-        Vec::new(),
-        Vec::new(),
     );
 
-    render_and_readback(renderer, phys, &elements)
+    render_and_readback(renderer, cache, skip_if_undamaged, phys, &elements)
 }
 
 /// Renders a single window's own surface tree at its natural size,
@@ -162,7 +171,13 @@ where
 /// shifted so that geometry's top-left lands at (0, 0) in the capture --
 /// exactly mirroring how `Space::render_elements_for_region` derives
 /// `render_location = position - geometry.loc` for mapped windows.
-fn capture_window<R>(state: &RubixState, renderer: &mut R, id: u32) -> Result<FrameBuffer, String>
+fn capture_window<R>(
+    state: &RubixState,
+    renderer: &mut R,
+    id: u32,
+    cache: &mut Option<OffscreenCache>,
+    skip_if_undamaged: bool,
+) -> Result<Option<FrameBuffer>, String>
 where
     R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesRenderbuffer> + Bind<GlesRenderbuffer>,
     R::TextureId: Texture + Clone + Send + 'static,
@@ -174,6 +189,10 @@ where
     let scale = 1.0_f64;
 
     let phys = Size::<i32, Physical>::from((geo.size.w.max(1), geo.size.h.max(1)));
+    if state.session_lock.is_locked() {
+        let cover = crate::session_lock::cover_element(state, "portal-window", phys);
+        return render_and_readback(renderer, cache, skip_if_undamaged, phys, &[cover]);
+    }
     let origin: Point<i32, smithay::utils::Logical> = Point::from((0, 0)) - geo.loc;
     let loc = origin.to_physical_precise_round(scale);
 
@@ -198,61 +217,52 @@ where
         })
         .collect();
 
-    render_and_readback(renderer, phys, &elements)
+    render_and_readback(renderer, cache, skip_if_undamaged, phys, &elements)
 }
 
-/// Shared render-to-offscreen + readback tail: create an offscreen sized to
-/// `phys`, render `elements` into it (`Normal` transform -- capture targets
-/// are content, not a physical display), read the whole thing back, and
-/// normalize to top-down (GL readback is bottom-up; see `screencopy.rs`'s
-/// `write_shm` for the same normalization on the live wlr-screencopy path).
+/// Render `elements` through the shared offscreen helper and copy the readback
+/// straight into an owned top-down buffer (one pass, rows reversed only when
+/// the GL readback is bottom-up; see `screencopy::source_row`).
 fn render_and_readback<R>(
     renderer: &mut R,
+    cache: &mut Option<OffscreenCache>,
+    skip_if_undamaged: bool,
     phys: Size<i32, Physical>,
     elements: &[RubixRenderElement<R>],
-) -> Result<FrameBuffer, String>
+) -> Result<Option<FrameBuffer>, String>
 where
     R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesRenderbuffer> + Bind<GlesRenderbuffer>,
     R::TextureId: Texture + Clone + Send + 'static,
     RubixRenderElement<R>: RenderElement<R>,
     R: crate::rounding::GlesAccess,
 {
-    let scale = 1.0_f64;
-    let buffer_size = Size::<i32, BufferCoord>::from((phys.w, phys.h));
-    let mut target =
-        renderer.create_buffer(Fourcc::Xrgb8888, buffer_size).map_err(|e| format!("create_buffer: {e:?}"))?;
-
     let width = phys.w.max(0) as u32;
     let height = phys.h.max(0) as u32;
     let stride = width * 4;
+    let region = Rectangle::<i32, BufferCoord>::new(Point::from((0, 0)), (phys.w, phys.h).into());
 
-    let (mapping_flipped, mapped): (bool, Vec<u8>) = {
-        let mut fb = renderer.bind(&mut target).map_err(|e| format!("bind: {e:?}"))?;
-        let mut damage_tracker = OutputDamageTracker::new(phys, scale, Transform::Normal);
-        damage_tracker
-            .render_output(renderer, &mut fb, 0, elements, [0.0, 0.0, 0.0, 1.0])
-            .map_err(|e| format!("render_output: {e:?}"))?;
-
-        let region = Rectangle::<i32, BufferCoord>::new(Point::from((0, 0)), (phys.w, phys.h).into());
-        let mapping =
-            renderer.copy_framebuffer(&fb, region, Fourcc::Xrgb8888).map_err(|e| format!("copy_framebuffer: {e:?}"))?;
-        let mapping_flipped = mapping.flipped();
-        crate::screencopy::log_readback_orientation("portal", mapping_flipped);
-        let src = renderer.map_texture(&mapping).map_err(|e| format!("map_texture: {e:?}"))?;
-        (mapping_flipped, src.to_vec())
-    };
-
-    let mut data = vec![0u8; (stride as usize) * (height as usize)];
-    let src_stride = stride as usize;
-    let rows = height as usize;
-    for y in 0..rows {
-        let src_row = crate::screencopy::source_row(y, rows, mapping_flipped);
-        let s = src_row * src_stride;
-        let d = y * src_stride;
-        if s + src_stride <= mapped.len() && d + src_stride <= data.len() {
-            data[d..d + src_stride].copy_from_slice(&mapped[s..s + src_stride]);
-        }
-    }
-
-    Ok(FrameBuffer { data, width, height, stride })
+    crate::screencopy::render_to_cpu(
+        renderer,
+        cache,
+        phys,
+        smithay::utils::Transform::Normal,
+        elements,
+        [0.0, 0.0, 0.0, 1.0],
+        region,
+        skip_if_undamaged,
+        "portal",
+        |src, mapping_flipped| {
+            let row = stride as usize;
+            let rows = height as usize;
+            let mut data = vec![0u8; row * rows];
+            for y in 0..rows {
+                let s = crate::screencopy::source_row(y, rows, mapping_flipped) * row;
+                let d = y * row;
+                if s + row <= src.len() {
+                    data[d..d + row].copy_from_slice(&src[s..s + row]);
+                }
+            }
+            Ok(FrameBuffer { data, width, height, stride })
+        },
+    )
 }

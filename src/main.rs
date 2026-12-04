@@ -5,8 +5,10 @@ mod watchdog;
 mod bar;
 mod bar_audio;
 mod bar_custom;
+mod bar_rings;
 mod bar_geometry;
 mod bar_icons;
+mod bar_layers;
 mod bar_layout;
 mod bar_map;
 mod map_search;
@@ -24,9 +26,35 @@ mod bar_scene;
 mod color_management;
 mod compose;
 mod config;
+mod config_writeback;
+mod learn;
+mod learn_rows;
+mod learn_runtime;
+mod learn_scene;
 mod cursor;
+mod border_fx;
 mod decoration;
+mod device_profile;
+mod devices;
+mod emit_key;
+mod evdev_keys;
+mod key_fates;
+mod remap;
+mod analog;
+mod analog_devices;
+mod depth_gesture;
+mod device_control;
+mod gesture;
+mod typing;
+mod input_bindings;
+mod input_ipc;
+mod layers;
+mod layer_runtime;
+mod pointer_bindings;
+mod pointer_drag;
+mod pointer_input;
 mod edid;
+mod color_math;
 mod wallpaper;
 mod focus;
 mod grabs;
@@ -43,7 +71,9 @@ mod portal;
 mod rounding;
 mod foreign_toplevel;
 mod screencopy;
+mod session_lock;
 mod stack;
+mod stack_anim;
 mod state;
 mod text;
 mod udev;
@@ -56,6 +86,93 @@ use smithay::reexports::{
 use smithay::xwayland::{X11Wm, XWayland, XWaylandEvent};
 use std::process::Stdio;
 pub use state::RubixState;
+
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+static GREETER_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `rubix --greeter`: compositor for a login greeter. Set once in `main`
+/// before the config is read; every session-only subsystem checks it.
+pub(crate) fn greeter_mode() -> bool {
+    GREETER_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What `main` was asked to start, after the client subcommands are ruled out.
+#[derive(Debug, PartialEq)]
+enum Launch {
+    /// A normal session, optionally spawning one command (`-c`, nested dev).
+    Session(Option<String>),
+    /// `--start-locked`: a normal session that boots locked; see `session_lock`.
+    StartLocked,
+    /// `--greeter -- <command> [args...]`: run the command, exit when it does.
+    Greeter(Vec<String>),
+    Help,
+}
+
+const USAGE: &str = "usage: rubix [-c|--command <cmd>]
+       rubix --start-locked
+       rubix --greeter -- <command> [args...]
+       rubix screen on|off|toggle|status [OUTPUT]
+       rubix idle poke
+       rubix palette ...
+       rubix theme ...";
+
+/// `None` for anything that is not a known launch form, so a mistyped
+/// subcommand prints usage instead of starting a second compositor.
+fn parse_launch(args: &[String]) -> Option<Launch> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        [] => Some(Launch::Session(None)),
+        ["-c" | "--command", command] => Some(Launch::Session(Some(command.to_string()))),
+        ["--start-locked"] => Some(Launch::StartLocked),
+        ["-h" | "--help"] => Some(Launch::Help),
+        ["--greeter", rest @ ..] => {
+            let command = rest.strip_prefix(&["--"]).unwrap_or(rest);
+            (!command.is_empty()).then(|| Launch::Greeter(command.iter().map(|a| a.to_string()).collect()))
+        }
+        _ => None,
+    }
+}
+
+/// Spawn the greeter and stop the event loop when it exits, whatever its
+/// status, so greetd can start the chosen session right away.
+fn spawn_greeter(
+    event_loop: &EventLoop<RubixState>,
+    command: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use smithay::reexports::calloop::channel;
+    // No XWayland runs here; an inherited DISPLAY would point at someone else's.
+    let mut child = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .env_remove("DISPLAY")
+        .spawn()
+        .map_err(|e| format!("greeter: failed to spawn {:?}: {e}", command[0]))?;
+    tracing::info!("startup: greeter {:?} spawned at {:.3}s", command[0], since_start());
+    let (tx, rx) = channel::channel::<std::io::Result<std::process::ExitStatus>>();
+    event_loop
+        .handle()
+        .insert_source(rx, |event, _, data: &mut RubixState| {
+            if let channel::Event::Msg(status) = event {
+                match status {
+                    Ok(status) => tracing::info!("greeter exited ({status}) at {:.3}s; shutting down", since_start()),
+                    Err(e) => tracing::warn!("greeter wait failed ({e}); shutting down"),
+                }
+                data.loop_signal.stop();
+            }
+        })
+        .map_err(|e| format!("greeter: failed to register exit watch: {e}"))?;
+    std::thread::Builder::new()
+        .name("greeter-wait".into())
+        .spawn(move || {
+            let _ = tx.send(child.wait());
+        })?;
+    Ok(())
+}
+
+/// Seconds since `main` started, for the `startup:` timeline log lines.
+pub(crate) fn since_start() -> f64 {
+    PROCESS_START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
 
 /// Which rendering/input backend to drive.
 enum Backend {
@@ -171,7 +288,9 @@ fn init_config_watch(event_loop: &EventLoop<RubixState>) {
 /// evicting the dead server's windows, so it takes a bare `LoopHandle`
 /// rather than the `EventLoop` itself -- that's all a respawn from deep in
 /// an event callback has access to.
-pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, display_handle: &DisplayHandle) {
+/// Returns the X display number reserved at spawn: its listening sockets
+/// exist from this point, so X clients may connect (and block) before Ready.
+pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, display_handle: &DisplayHandle) -> Option<u32> {
     // Append, not truncate -- tracing already holds the same path open for
     // its own writer (see `open_log_file`), and a respawn must not stomp on
     // what it already wrote.
@@ -191,9 +310,10 @@ pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, displ
         Ok(pair) => pair,
         Err(e) => {
             tracing::warn!("failed to spawn XWayland ({e}); X11 app support disabled");
-            return;
+            return None;
         }
     };
+    let reserved_display = xwayland.display_number();
 
     let loop_handle = loop_handle.clone();
     let display_handle = display_handle.clone();
@@ -208,54 +328,20 @@ pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, displ
                     // Spawned clients get DISPLAY set explicitly from xdisplay at
                     // spawn time (see NavAction::Spawn in input.rs).
                     data.xdisplay = Some(display_number);
-                    tracing::info!("XWayland ready on :{display_number}");
+                    tracing::info!("startup: XWayland ready on :{display_number} at {:.3}s", since_start());
 
-                    // Push the live display number into the systemd --user
-                    // manager on EVERY Ready, respawns included. The startup
+                    // Pushed on EVERY Ready, respawns included: the startup
                     // command's `import-environment` only ever runs once, so a
                     // respawn onto a new display number (Xwayland is spawned
                     // with -terminate, so this is routine) left every session
                     // unit pointing at a dead server: teams-for-notif restarted
-                    // 1320 times overnight against a stale DISPLAY=:0. A
-                    // subprocess, not set_var -- Ready fires mid-event-loop
-                    // with other threads alive, where a global set_var is UB.
-                    let display = format!("DISPLAY=:{display_number}");
-                    let mut cmd = std::process::Command::new("systemctl");
-                    cmd.args(["--user", "set-environment", &display]);
-                    spawn_reaped(cmd);
-                    // Same value for D-Bus-activated services (portals, and
-                    // anything else launched by activation rather than by unit).
-                    let mut cmd = std::process::Command::new("dbus-update-activation-environment");
-                    cmd.args(["--systemd", &display]);
-                    spawn_reaped(cmd);
+                    // 1320 times overnight against a stale DISPLAY=:0.
+                    push_display_env(display_number);
                     // A clean Ready means the new server is up and stable enough
                     // to have started the WM -- forgive whatever rapid-exit count
                     // a prior crash burst left behind, so it doesn't count against
                     // a later, unrelated crash burst hours from now.
                     data.xwayland_respawn_attempts = 0;
-
-                    // Fire configured startup commands once ever, now that the
-                    // compositor is fully up: the Wayland socket is published
-                    // (children inherit WAYLAND_DISPLAY) and XWayland is ready
-                    // (DISPLAY set explicitly, as in NavAction::Spawn). Gated on
-                    // `xwayland_started_once` rather than relying on `Ready`
-                    // being one-shot: a crash-respawn (see XwmHandler::disconnected
-                    // in xwayland.rs) fires `Ready` again, and replaying the
-                    // startup set on top of Max's running session would relaunch
-                    // his whole session over itself.
-                    if !data.xwayland_started_once {
-                        data.xwayland_started_once = true;
-                        for command in &data.config.startup {
-                            let mut cmd = std::process::Command::new("sh");
-                            cmd.arg("-c").arg(command);
-                            cmd.env("DISPLAY", format!(":{display_number}"));
-                            // Newly launched apps pick up the current wallpaper
-                            // theme this way; see `RubixState::theme_env`.
-                            cmd.envs(data.theme_env.iter().cloned());
-                            spawn_reaped(cmd);
-                            tracing::info!("ran startup command: {command}");
-                        }
-                    }
                 }
                 Err(e) => {
                     tracing::warn!("failed to start X11 WM on XWayland :{display_number} ({e})");
@@ -268,8 +354,47 @@ pub(crate) fn init_xwayland(loop_handle: &LoopHandle<'static, RubixState>, displ
     });
 
     match registered {
-        Ok(_) => tracing::info!("XWayland spawn requested"),
-        Err(e) => tracing::warn!("failed to register XWayland source ({e}); X11 app support disabled"),
+        Ok(_) => {
+            tracing::info!("XWayland spawn requested on :{reserved_display}");
+            Some(reserved_display)
+        }
+        Err(e) => {
+            tracing::warn!("failed to register XWayland source ({e}); X11 app support disabled");
+            None
+        }
+    }
+}
+
+/// Point the systemd --user manager and D-Bus activation at X display `n`.
+/// A subprocess, not set_var: this runs mid-event-loop with other threads
+/// alive, where a global set_var is UB.
+fn push_display_env(n: u32) {
+    let display = format!("DISPLAY=:{n}");
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["--user", "set-environment", &display]);
+    spawn_reaped(cmd);
+    // Same value for D-Bus-activated services (portals, and anything else
+    // launched by activation rather than by unit).
+    let mut cmd = std::process::Command::new("dbus-update-activation-environment");
+    cmd.args(["--systemd", &display]);
+    spawn_reaped(cmd);
+}
+
+/// Run the configured `startup` commands, once, right after the Wayland socket
+/// is published. Not tied to XWayland Ready: DISPLAY is known at spawn, and a
+/// respawn must never relaunch the whole session over itself. The startup
+/// wallpaper's theme is usually still decoding, so `theme_env` is often empty
+/// here; the theme file and `on_change` hook still follow when it lands.
+pub(crate) fn run_startup_commands(data: &RubixState, display: Option<u32>) {
+    for command in &data.config.startup {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(command);
+        if let Some(n) = display {
+            cmd.env("DISPLAY", format!(":{n}"));
+        }
+        cmd.envs(data.theme_env.iter().cloned());
+        spawn_reaped(cmd);
+        tracing::info!("startup: ran startup command at {:.3}s: {command}", since_start());
     }
 }
 
@@ -319,7 +444,10 @@ fn open_log_file() -> Option<std::fs::File> {
         let _ = std::fs::rename(&path, path.with_extension("log.1"));
     }
     let _ = std::fs::write(&marker, std::process::id().to_string());
-    std::fs::File::create(path).ok()
+    // Append mode, so Xwayland's stderr (appended to the same file) lands
+    // after our lines instead of being overwritten at our write offset.
+    std::fs::File::create(&path).ok()?;
+    std::fs::OpenOptions::new().append(true).open(path).ok()
 }
 
 /// Rotated `rubix.log.N` files kept besides the live one.
@@ -824,6 +952,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // loop / backend bring-up -- see the module doc above
     // `handle_screen_subcommand`. `-c`/`--command` (below, after full
     // bring-up) is untouched by this.
+    since_start();
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = handle_screen_subcommand(&cli_args) {
         std::process::exit(code);
@@ -836,6 +965,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(code) = handle_theme_subcommand(&cli_args) {
         std::process::exit(code);
+    }
+    let launch = match parse_launch(&cli_args) {
+        Some(Launch::Help) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Some(launch) => launch,
+        None => {
+            eprintln!("rubix: unrecognized arguments {cli_args:?}\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if matches!(launch, Launch::Greeter(_)) {
+        GREETER_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     use tracing_subscriber::fmt::writer::MakeWriterExt;
@@ -862,12 +1005,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let display: Display<RubixState> = Display::new()?;
     let config = crate::config::Config::load();
+    let start_locked = matches!(launch, Launch::StartLocked);
+    if start_locked && config.lock.command.trim().is_empty() {
+        tracing::error!("--start-locked needs [lock] command; refusing to boot an unlocked session");
+        eprintln!("rubix: --start-locked needs [lock] command in the config");
+        mark_clean_exit();
+        std::process::exit(1);
+    }
     let mut data = RubixState::new(&mut event_loop, display, config);
+    // Before any backend exists, so no frame precedes the lock.
+    if start_locked {
+        data.start_locked();
+    }
 
     // Problems noticed while parsing the config above. Deliberately deferred
     // rather than reported inline: at this point neither sink can receive
     // anything. The notification daemon is usually itself in the `startup` list
-    // (fired from the XWayland-ready hook below), and no IPC client has had a
+    // (fired once the socket is published, below), and no IPC client has had a
     // chance to connect, let alone subscribe. Reporting now would mean the one
     // diagnostic a user most needs -- "your config did not parse" -- is the one
     // guaranteed to be dropped. A few seconds is enough for both sinks to exist.
@@ -876,14 +1030,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `[theme] enable = true` gets its palette extracted on the very first
     // decode, instead of only from the next wallpaper change.
     data.wallpaper.set_theme_params(data.theme_params());
-    // Decoded here, before the backend starts, so the first frame drawn already
-    // has a wallpaper rather than flashing black. Failures join the config
-    // problems above and ride the same deferred report.
-    data.wallpaper.set_cap_blur(data.config.bar.wants_blur());
-    startup_problems.extend(
-        data.wallpaper
-            .resolve(&data.config.wallpaper, &data.config.outputs, &data.config.decoration),
-    );
     // Slideshow plumbing: a channel for images decoded on worker threads, and
     // the timer that asks for the next swap. Both are inert when the wallpaper
     // is a single file.
@@ -894,7 +1040,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .handle()
             .insert_source(rx, |event, _, data: &mut RubixState| {
                 if let channel::Event::Msg(message) = event {
-                    data.wallpaper.receive_prefetch(message);
+                    if let Some(problem) = data.wallpaper.receive_prefetch(message) {
+                        data.report_config_diagnostics(vec![problem]);
+                    }
+                    data.nudge_paced_all();
                 }
             })
             .is_ok()
@@ -906,6 +1055,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::warn!("wallpaper decode channel failed; slideshow will decode inline");
         }
     }
+    // Decoded on a worker so it overlaps backend bring-up instead of delaying
+    // it; outputs show the background colour until it lands. Path problems
+    // join the config problems above and ride the same deferred report.
+    data.wallpaper.set_cap_blur(data.config.bar.wants_blur());
+    startup_problems.extend(data.wallpaper.resolve_in_background(
+        &data.config.wallpaper,
+        &data.config.outputs,
+        &data.config.decoration,
+    ));
     {
         use smithay::reexports::calloop::channel;
         let (tx, rx) = channel::channel::<()>();
@@ -938,14 +1096,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Backend::Winit => {
             tracing::info!("starting winit (nested) backend");
             crate::winit::init_winit(&mut event_loop, &mut data)?;
+            data.analog_init(None);
         }
         Backend::Udev => {
             tracing::info!("starting udev (TTY/DRM) backend");
             crate::udev::init_udev(&mut event_loop, &mut data)?;
         }
     }
+    tracing::info!(
+        "startup: backend up, socket {} published at {:.3}s",
+        data.socket_name.to_string_lossy(),
+        since_start()
+    );
 
-    init_xwayland(&event_loop.handle(), &data.display_handle);
+    // Session-only subsystems. The greeter gets none of them: no X11, no
+    // session environment pushes or autostart (startup is also emptied in
+    // `Config::resolve`, with idle blanking and the theme hook), no portal
+    // and no device-control addons. Its tray module is refused in
+    // `bar_modules::build_module`.
+    let greeter = match &launch {
+        Launch::Greeter(command) => Some(command),
+        _ => None,
+    };
+    if let Some(command) = greeter {
+        spawn_greeter(&event_loop, command)?;
+    } else {
+        let reserved_display = init_xwayland(&event_loop.handle(), &data.display_handle);
+        if let Some(n) = reserved_display {
+            push_display_env(n);
+        }
+        // Before the first dispatch, which renders the first frame and can
+        // block for seconds on a cold GL shader cache.
+        if let Some(boot) = &mut data.session_lock.boot {
+            // Held until the first unlock: startup commands launch the
+            // user's session services, which belong behind the login.
+            boot.deferred_startup = Some(reserved_display);
+        } else {
+            run_startup_commands(&data, reserved_display);
+        }
+        if start_locked {
+            data.boot_locker_spawn();
+        }
+    }
 
     init_config_watch(&event_loop);
 
@@ -955,16 +1147,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ipc_clients = crate::ipc::init_ipc(&event_loop, data.xdisplay);
 
-    crate::portal::init_portal(&event_loop);
+    if greeter.is_none() {
+        crate::portal::init_portal(&event_loop);
+        crate::device_control::init(&event_loop);
+    }
 
     // Optional startup command for nested dev (`rubix -c <cmd>`). No default
     // spawn: launchers (rofi via Super+space) and the config `startup` hook
     // cover normal session bring-up, so an empty desktop is the right default.
-    let mut args = std::env::args().skip(1);
-    let flag = args.next();
-    let arg = args.next();
-
-    if let (Some("-c") | Some("--command"), Some(command)) = (flag.as_deref(), arg) {
+    if let Launch::Session(Some(command)) = &launch {
         let mut cmd = std::process::Command::new(command);
         cmd.envs(data.theme_env.iter().cloned());
         spawn_reaped(cmd);
@@ -981,9 +1172,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A bounded timeout wakes an idle loop so the watchdog heartbeat keeps beating.
     event_loop.run(Some(std::time::Duration::from_secs(1)), &mut data, move |data| {
         watchdog::pet();
+        data.ipc_events_wanted = ipc_clients.as_ref().is_some_and(crate::ipc::events_wanted);
+        if let Some(clients) = &ipc_clients {
+            let (devices, depth) = crate::ipc::input_watch(clients);
+            data.input_ipc.set_watch(devices, depth);
+        }
+        data.capture_expire();
         data.space.refresh();
         data.popups.cleanup();
         let _ = data.display_handle.flush_clients();
+        // Before the snapshot below, so a layer change it causes is in it.
+        if data.layers_dirty || data.ipc_dirty {
+            // Focus, layout and window-set changes restyle borders and move windows
+            // without any client committing.
+            data.nudge_paced_all();
+            data.layers_dirty = false;
+            data.layers_sync(false);
+        }
         if std::mem::take(&mut data.ipc_dirty) {
             if let Some(clients) = &ipc_clients {
                 crate::ipc::broadcast_snapshot(data, clients);
@@ -1014,6 +1219,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // over IPC, and on every slideshow advance -- never on every frame.
         if let Some((path, theme)) = data.wallpaper.take_theme_update() {
             data.apply_theme_update(&path, &theme, ipc_clients.as_ref());
+            data.nudge_paced_all();
+        }
+        // State events for addons: drained every cycle, one line each, in order.
+        if !data.pending_ipc_events.is_empty() {
+            let events = std::mem::take(&mut data.pending_ipc_events);
+            if let Some(clients) = &ipc_clients {
+                crate::ipc::broadcast_events(clients, events);
+            }
+        }
+        if !data.input_ipc.results.is_empty() {
+            let results = std::mem::take(&mut data.input_ipc.results);
+            if let Some(clients) = &ipc_clients {
+                crate::ipc::send_capture_results(clients, results);
+            }
+        }
+        if let Some(clients) = &ipc_clients {
+            let events = std::mem::take(&mut data.input_ipc.events);
+            crate::ipc::broadcast_input(clients, events);
         }
         // Chord echo: drained every cycle like the other discrete IPC events
         // above, not coalesced -- a listen-mode editor needs one message per
@@ -1028,6 +1251,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
 
+    tracing::info!("event loop stopped at {:.3}s; exiting", since_start());
     mark_clean_exit();
     Ok(())
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::{parse_launch, Launch};
+
+    fn parse(args: &[&str]) -> Option<Launch> {
+        parse_launch(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn known_forms_parse_and_unknown_ones_do_not() {
+        assert_eq!(parse(&[]), Some(Launch::Session(None)));
+        assert_eq!(parse(&["-c", "kitty"]), Some(Launch::Session(Some("kitty".into()))));
+        assert_eq!(
+            parse(&["--greeter", "--", "regreet", "--x"]),
+            Some(Launch::Greeter(vec!["regreet".into(), "--x".into()]))
+        );
+        assert_eq!(parse(&["--greeter", "regreet"]), Some(Launch::Greeter(vec!["regreet".into()])));
+        assert_eq!(parse(&["--greeter", "--"]), None);
+        assert_eq!(parse(&["--greeter"]), None);
+        assert_eq!(parse(&["--start-locked"]), Some(Launch::StartLocked));
+        assert_eq!(parse(&["--start-locked", "-c", "x"]), None);
+        assert_eq!(parse(&["-c"]), None);
+        assert_eq!(parse(&["outputs"]), None);
+        assert_eq!(parse(&["--bogus"]), None);
+    }
 }

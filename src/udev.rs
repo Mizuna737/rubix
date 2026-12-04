@@ -44,7 +44,7 @@ use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Buffer as _, Fourcc, Modifier};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
-use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement};
+use smithay::backend::drm::compositor::{FrameError, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::{
     Colorspace, ConnectorColorState, DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata,
     DrmEventTime, DrmNode,
@@ -59,13 +59,13 @@ use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::utils::select_dmabuf_feedback;
 use smithay::backend::renderer::utils::{with_renderer_surface_state, DamageBag};
 use smithay::backend::renderer::element::{
-    Element, Id, Kind, RenderElement, RenderElementPresentationState,
+    Id, Kind, RenderElementPresentationState,
     RenderElementStates, RenderingReason, default_primary_scanout_output_compare,
 };
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture, Uniform};
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiRenderer};
-use smithay::backend::renderer::{Bind, Color32F, Frame, ImportDma, Offscreen, Renderer};
+use smithay::backend::renderer::{Bind, ImportDma, Offscreen, Renderer};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{all_gpus, primary_gpu, UdevBackend, UdevEvent};
@@ -81,20 +81,21 @@ use smithay::desktop::space::SpaceRenderElements;
 use smithay::desktop::utils::{
     surface_primary_scanout_output, update_surface_primary_scanout_output, OutputPresentationFeedback,
 };
-use smithay::desktop::{layer_map_for_output, Window};
+use smithay::desktop::{layer_map_for_output, Space, Window};
 use smithay::output::{Mode as WlMode, Output, PhysicalProperties, Subpixel};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
-use smithay::reexports::drm::control::{connector, crtc, ModeTypeFlags};
+use smithay::reexports::drm::control::{connector, crtc, Device as ControlDevice, ModeTypeFlags};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use smithay::reexports::drm::Device as BaseDrmDevice;
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::utils::{
-    Buffer as BufferCoord, DeviceFd, Physical, Point, Rectangle, Scale, Size, Transform,
+    Buffer as BufferCoord, DeviceFd, Physical, Point, Rectangle, Size, Transform,
 };
 
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
@@ -200,6 +201,9 @@ pub(crate) struct UdevData {
     /// pending" -- the latter is a fresh, working backend and must not be
     /// torn down a second time.
     next_device_generation: u64,
+    /// Seat fds whose `Session::close` was deferred because something still
+    /// held a clone when `device_removed` ran. Retried by `release_seat_fd`.
+    stale_seat_fds: Vec<DeviceFd>,
 }
 
 /// Per-DRM-device state: the output manager (owns the DRM device + allocator),
@@ -225,11 +229,17 @@ pub(crate) struct BackendData {
     /// Stamped from `UdevData::next_device_generation` at `device_added`.
     /// See that field's doc comment.
     generation: u64,
+    /// The fd the seat session handed out for this device. Held only so
+    /// `device_removed` can give it back via `Session::close` once every other
+    /// clone is gone; see `release_seat_fd`.
+    session_fd: DeviceFd,
 }
 
 /// Per-CRTC (per-monitor) state: the smithay `Output`, its global, and the
 /// `DrmOutput` we scan out through.
 pub(crate) struct SurfaceData {
+    /// Whether a flip has completed yet, so the first one is logged.
+    presented_once: bool,
     /// The logical output mapped into the space.
     ///
     /// `pub(crate)` -- see `UdevData::backends`.
@@ -263,25 +273,13 @@ pub(crate) struct SurfaceData {
     /// `surface` borrow `udev_data.backends` -- disjoint fields, but a bare
     /// `&mut UdevData` here would re-merge them). `None` only until the first
     /// successful compile; `Some` forever after (compile failure is handled
-    /// by returning an `Err` from `render_surface_hdr` and falling back to
+    /// by returning an `Err` from `ensure_hdr_resources` and falling back to
     /// SDR for that frame, WITHOUT caching a failure -- see there).
     hdr_shaders: Option<HdrShaders>,
     /// HDR Phase 2 linear offscreen + its damage tracker, sized to the
     /// output's current mode. Re-created only when the mode size changes
-    /// (`render_surface_hdr`'s resize check) -- never per frame.
+    /// (`ensure_hdr_resources`'s resize check) -- never per frame.
     hdr_offscreen: Option<HdrOffscreen>,
-    /// Damage tracking for the HDR composite, which `DrmOutput::render_frame`
-    /// cannot do for us: it only ever sees the finished offscreen, not the
-    /// elements that went into it.
-    ///
-    /// Without this the HDR path never came to rest. `encode_pass` built its
-    /// texture element with a fresh `Id` every frame, so `render_frame` always
-    /// found damage, always queued a flip, and the flip's VBlank always
-    /// scheduled another render -- a full-output composite every vblank on a
-    /// completely idle desktop. SDR never had the problem because its elements
-    /// carry stable ids and an idle frame reports no damage, which is exactly
-    /// why HDR measured several times dearer.
-    hdr_damage_tracker: Option<OutputDamageTracker>,
     /// Stable id for the encode element, minted once per surface.
     hdr_encode_id: Id,
     /// Damage accumulated into the offscreen, handed to the encode element so
@@ -324,6 +322,15 @@ pub(crate) struct SurfaceData {
     /// against. When the desired value changes, the failure budget resets --
     /// a new intent deserves a fresh set of attempts.
     color_state_failed_for: Option<bool>,
+    /// When `render` last ran for this output; paces `nudge_paced` so a client
+    /// re-committing from its frame callback cannot spin the pipeline.
+    last_render: Instant,
+    /// Ongoing run of transient (non-context-loss) render failures on this
+    /// output; see `transient_failure_step`.
+    transient_failures: Option<TransientStreak>,
+    /// When a flip was last queued and not yet acked by its VBlank. The VBlank
+    /// renders again by itself, so a content nudge arriving meanwhile is redundant.
+    flip_pending_since: Option<Instant>,
     /// Authoritative per-output screen power state (Phase 3 -- was a single
     /// `RubixState::screen_off` global in Phase 1, moved here so one output
     /// can be off while another stays lit). `true` = CRTC atomically disabled
@@ -453,7 +460,7 @@ fn get_surface_dmabuf_feedback(
 struct HdrOffscreen {
     texture: GlesTexture,
     /// Buffer-space size the texture was created at (mode.size verbatim --
-    /// see `render_surface_hdr`'s resize check for why not
+    /// see `ensure_hdr_resources`'s resize check for why not
     /// `current_transform().transform_size(mode.size)`).
     size: Size<i32, BufferCoord>,
     /// Drives the decode pass (`OutputDamageTracker::new`, `Transform::
@@ -462,6 +469,18 @@ struct HdrOffscreen {
     /// `copy_output` for the proven prior art of this exact "re-render into
     /// an offscreen of output size" pattern).
     damage_tracker: OutputDamageTracker,
+}
+
+impl HdrOffscreen {
+    /// Forget what the offscreen was last known to hold, so the next decode
+    /// pass repaints and reports the whole output.
+    fn reset_tracker(&mut self) {
+        self.damage_tracker = OutputDamageTracker::new(
+            Size::<i32, Physical>::from((self.size.w, self.size.h)),
+            1.0,
+            Transform::Normal,
+        );
+    }
 }
 
 /// Entry point for the TTY/DRM backend. Mirrors `winit::init_winit`'s signature
@@ -505,6 +524,7 @@ pub fn init_udev(
         loop_handle: event_loop.handle(),
         active: true,
         next_device_generation: 0,
+        stale_seat_fds: Vec::new(),
     }));
 
     // Give `RubixState` a handle back into the renderer, so `DmabufHandler::dmabuf_imported`
@@ -538,7 +558,7 @@ pub fn init_udev(
                 }
                 UdevEvent::Changed { device_id } => {
                     if let Ok(node) = DrmNode::from_dev_id(device_id) {
-                        device_changed(&udev, data, node);
+                        device_changed(&udev, data, node, false);
                     }
                 }
                 UdevEvent::Removed { device_id } => {
@@ -565,8 +585,30 @@ pub fn init_udev(
         .insert_source(libinput_backend, move |event, _, data| {
             // Filter out the session-add/removed device events smithay surfaces;
             // Rubix's `process_input_event` handles the rest exactly as winit.
-            if let InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. } = &event {
-                return;
+            match &event {
+                InputEvent::DeviceAdded { device } => {
+                    use smithay::reexports::input::{AsRaw, DeviceCapability};
+                    data.device_added(crate::devices::NodeInfo {
+                        node: device.sysname().to_owned(),
+                        // libinput reports the ids as u32; USB ids always fit in 16 bits.
+                        vendor: device.id_vendor() as u16,
+                        product: device.id_product() as u16,
+                        name: device.name().into_owned(),
+                        group: crate::devices::usb_group(device.sysname()).unwrap_or(device.device_group().as_raw() as usize as u64),
+                        keyboard: device.has_capability(DeviceCapability::Keyboard),
+                        pointer: device.has_capability(DeviceCapability::Pointer),
+                        typing_keys: crate::devices::has_typing_keys(|k| device.keyboard_has_key(u32::from(k)).unwrap_or(false)),
+                        virtual_node: crate::devices::is_virtual_node(device.sysname()),
+                    });
+                    // A node whose open was deferred until libinput claimed it.
+                    data.analog_rescan();
+                    return;
+                }
+                InputEvent::DeviceRemoved { device } => {
+                    data.device_removed(device.sysname());
+                    return;
+                }
+                _ => {}
             }
             data.process_input_event(event);
             // A VT-switch chord sets `pending_vt` inside `process_input_event`
@@ -588,10 +630,12 @@ pub fn init_udev(
         let mut libinput_context = libinput_context;
         event_loop
             .handle()
-            .insert_source(notifier, move |event, _, _data| match event {
+            .insert_source(notifier, move |event, _, data| match event {
                 SessionEvent::PauseSession => {
                     tracing::info!("session paused (VT switched away)");
                     libinput_context.suspend();
+                    // Analog nodes are session fds too: hand them back.
+                    data.analog_close_all();
                     let mut guard = udev.borrow_mut();
                     guard.active = false;
                     for backend in guard.backends.values_mut() {
@@ -603,6 +647,7 @@ pub fn init_udev(
                     if let Err(e) = libinput_context.resume() {
                         tracing::error!("failed to resume libinput: {e:?}");
                     }
+                    data.analog_rescan();
                     let nodes: Vec<(DrmNode, Vec<crtc::Handle>)> = {
                         let mut guard = udev.borrow_mut();
                         guard.active = true;
@@ -626,6 +671,13 @@ pub fn init_udev(
                 }
             })
             .map_err(|e| format!("failed to register session notifier: {e}"))?;
+    }
+
+    // ---- analog evdev nodes (libinput ignores axis-only devices) ----
+    {
+        let mut session = udev.borrow().session.clone();
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK;
+        data.analog_init(Some(Box::new(move |path| session.open(path, flags).ok())));
     }
 
     // Publish our socket so spawned clients connect to us, not a host compositor.
@@ -659,7 +711,9 @@ fn device_added(
         path,
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
     )?;
-    let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    release_stale_seat_fds(udev_data);
+    let session_fd = DeviceFd::from(fd);
+    let fd = DrmDeviceFd::new(session_fd.clone());
 
     let (drm, drm_notifier) = DrmDevice::new(fd.clone(), true)?;
     let gbm = GbmDevice::new(fd)?;
@@ -751,25 +805,65 @@ fn device_added(
             registration_token,
             path: path.to_path_buf(),
             generation,
+            session_fd,
         },
     );
 
     drop(guard);
-    device_changed(udev, data, node);
+    device_changed(udev, data, node, true);
     Ok(())
 }
 
+/// Logs a loop-blocking step that took long enough to be a visible stall, so a
+/// freeze reports which phase caused it.
+const SLOW_STEP: Duration = Duration::from_millis(50);
+
+fn log_if_slow(what: &str, started: Instant) {
+    let elapsed = started.elapsed();
+    if elapsed >= SLOW_STEP {
+        tracing::info!("slow step: {what} took {} ms", elapsed.as_millis());
+    }
+}
+
+/// `get_connector` with the forced probe turned off. The scanner always forces
+/// one per connector per uevent, which re-reads EDID over DDC; on NVIDIA with
+/// the flaky HDMI strip that blocks the whole loop for seconds. The kernel has
+/// already re-probed by the time the hotplug uevent reaches us.
+struct CachedProbeDevice<'a>(&'a DrmDevice);
+
+impl AsFd for CachedProbeDevice<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+impl BaseDrmDevice for CachedProbeDevice<'_> {}
+impl ControlDevice for CachedProbeDevice<'_> {
+    fn get_connector(
+        &self,
+        handle: connector::Handle,
+        _force_probe: bool,
+    ) -> std::io::Result<connector::Info> {
+        self.0.get_connector(handle, false)
+    }
+}
+
 /// Re-scan a device's connectors, creating/tearing down outputs to match.
-fn device_changed(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode) {
+/// `force_probe` is for the first scan of a device, whose connectors the kernel
+/// may not have probed yet; later scans follow a hotplug uevent and must not.
+fn device_changed(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, force_probe: bool) {
+    let scan_start = Instant::now();
     let scan = {
         let mut guard = udev.borrow_mut();
         let Some(backend) = guard.backends.get_mut(&node) else {
             return;
         };
-        match backend
-            .drm_scanner
-            .scan_connectors(backend.drm_output_manager.device())
-        {
+        let device = backend.drm_output_manager.device();
+        let result = if force_probe {
+            backend.drm_scanner.scan_connectors(device)
+        } else {
+            backend.drm_scanner.scan_connectors(&CachedProbeDevice(device))
+        };
+        match result {
             Ok(scan) => scan,
             Err(e) => {
                 tracing::warn!("connector scan failed on {node}: {e}");
@@ -777,19 +871,28 @@ fn device_changed(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: Drm
             }
         }
     };
+    log_if_slow("connector scan", scan_start);
 
     for event in scan {
+        let step_start = Instant::now();
         match event {
             DrmScanEvent::Connected {
                 connector,
                 crtc: Some(crtc),
-            } => connector_connected(udev, data, node, connector, crtc),
+            } => {
+                connector_connected(udev, data, node, connector, crtc);
+                log_if_slow("connector connected handler", step_start);
+            }
             DrmScanEvent::Disconnected {
                 crtc: Some(crtc), ..
-            } => connector_disconnected(udev, data, node, crtc),
+            } => {
+                connector_disconnected(udev, data, node, crtc);
+                log_if_slow("connector disconnected handler", step_start);
+            }
             _ => {}
         }
     }
+    log_if_slow("device change total", scan_start);
 }
 
 /// A DRM device went away: tear down its outputs, drop it from the renderer, and
@@ -809,9 +912,48 @@ fn device_removed(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: Drm
     let mut guard = udev.borrow_mut();
     let udev_data = &mut *guard;
     if let Some(backend) = udev_data.backends.remove(&node) {
-        udev_data.gpus.as_mut().remove_node(&backend.render_node);
-        udev_data.loop_handle.remove(backend.registration_token);
+        let render_node = backend.render_node;
+        let token = backend.registration_token;
+        let session_fd = backend.session_fd.clone();
+        // Drop the DRM/GBM/allocator clones of the fd before trying to hand it
+        // back to the seat.
+        drop(backend);
+        udev_data.gpus.as_mut().remove_node(&render_node);
+        udev_data.loop_handle.remove(token);
+        release_seat_fd(udev_data, session_fd);
         tracing::info!("removed DRM device {node}");
+    }
+}
+
+/// Hand a DRM device fd back to the seat session.
+///
+/// `LibSeatSession::open` records the libseat device in a map keyed by raw fd,
+/// and only `Session::close` releases it with seatd/logind -- merely dropping
+/// the fd does not. Without this, the seat still considers the device open by
+/// this client, so reopening the same path (`device_added` during context-loss
+/// recovery) fails with EINVAL until the process restarts.
+///
+/// `Session::close` needs the sole owner of the fd, so it only runs once every
+/// other clone (DrmDevice, GBM, EGL display, renderer) has dropped; otherwise
+/// the fd is parked in `stale_seat_fds` and retried.
+fn release_seat_fd(udev_data: &mut UdevData, fd: DeviceFd) {
+    let owned: Result<OwnedFd, DeviceFd> = fd.try_into();
+    match owned {
+        Ok(owned) => {
+            if let Err(e) = udev_data.session.close(owned) {
+                tracing::warn!("failed to release DRM device fd to the seat: {e}");
+            }
+        }
+        Err(fd) => {
+            tracing::warn!("DRM device fd is still referenced elsewhere; deferring seat release");
+            udev_data.stale_seat_fds.push(fd);
+        }
+    }
+}
+
+fn release_stale_seat_fds(udev_data: &mut UdevData) {
+    for fd in std::mem::take(&mut udev_data.stale_seat_fds) {
+        release_seat_fd(udev_data, fd);
     }
 }
 
@@ -886,8 +1028,9 @@ fn recover_from_context_loss(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState
                 tracing::error!(
                     "context-loss recovery for {node} gave up after {} attempts: {e}. \
                      The GPU is not recoverable without a reboot. The compositor is \
-                     still running and input still works -- press the key bound to \
-                     Quit to exit cleanly to a TTY.",
+                     still running and input still works -- invoke the RecoverGpu \
+                     action (over the IPC socket or a binding) to try again, or press \
+                     the key bound to Quit to exit cleanly to a TTY.",
                     data.gpu_recovery_failures,
                 );
                 // Deliberately no `schedule_gpu_recovery` here: giving up must not
@@ -914,6 +1057,89 @@ fn recover_from_context_loss(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState
             schedule_gpu_recovery(udev, node, delay);
         }
     }
+}
+
+/// How long transient render failures may persist before the device is
+/// rebuilt anyway.
+const TRANSIENT_REBUILD_AFTER: Duration = Duration::from_secs(10);
+const TRANSIENT_LOG_EVERY: Duration = Duration::from_secs(5);
+
+/// A run of consecutive transient render failures on one output.
+#[derive(Debug, Clone, Copy)]
+struct TransientStreak {
+    since: Instant,
+    last_logged: Instant,
+    count: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TransientVerdict {
+    Retry { delay: Duration, log: bool },
+    Rebuild,
+}
+
+/// Account one more transient failure: retry delay (100ms doubling to 1s), and
+/// whether to log it (first of the streak, then every `TRANSIENT_LOG_EVERY`).
+/// `Rebuild` once the streak has outlasted `TRANSIENT_REBUILD_AFTER`.
+fn transient_failure_step(streak: &mut Option<TransientStreak>, now: Instant) -> TransientVerdict {
+    let first = streak.is_none();
+    let s = streak.get_or_insert(TransientStreak { since: now, last_logged: now, count: 0 });
+    s.count = s.count.saturating_add(1);
+    if now.duration_since(s.since) >= TRANSIENT_REBUILD_AFTER {
+        return TransientVerdict::Rebuild;
+    }
+    let log = first || now.duration_since(s.last_logged) >= TRANSIENT_LOG_EVERY;
+    if log {
+        s.last_logged = now;
+    }
+    let delay = Duration::from_millis(100u64 << (s.count - 1).min(4)).min(Duration::from_secs(1));
+    TransientVerdict::Retry { delay, log }
+}
+
+/// `FrameError` -> `SwapBuffersError`, except that buffer allocation / dmabuf
+/// export / framebuffer export failures are transient. Smithay maps them to
+/// `ContextLost`, but a GBM allocation failing under VRAM pressure leaves the
+/// EGL context intact, and a rebuild would only allocate more.
+fn classify_frame_error<A, B, F>(err: FrameError<A, B, F>) -> SwapBuffersError
+where
+    A: std::error::Error + Send + Sync + 'static,
+    B: std::error::Error + Send + Sync + 'static,
+    F: std::error::Error + Send + Sync + 'static,
+{
+    match err {
+        FrameError::Allocator(e) => SwapBuffersError::TemporaryFailure(Box::new(e)),
+        FrameError::AsDmabufError(e) => SwapBuffersError::TemporaryFailure(Box::new(e)),
+        FrameError::FramebufferExport(e) => SwapBuffersError::TemporaryFailure(Box::new(e)),
+        other => other.into(),
+    }
+}
+
+/// The `RecoverGpu` action: re-arm context-loss recovery by hand. Resets the
+/// failure count; if recovery had given up it is rescheduled immediately, and
+/// if none was pending the first backend is rebuilt. A retry already in flight
+/// is left alone (a second timer would double every later retry).
+pub(crate) fn recover_gpu(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState) {
+    let exhausted = data.pending_gpu_recovery.is_some()
+        && crate::state::gpu_recovery_exhausted(data.gpu_recovery_failures, GPU_RECOVERY_ATTEMPT_LIMIT);
+    data.gpu_recovery_failures = 0;
+    let node = match &data.pending_gpu_recovery {
+        Some((node, _, _)) if exhausted => *node,
+        Some(_) => {
+            tracing::info!("RecoverGpu: a recovery attempt is already in flight");
+            return;
+        }
+        None => {
+            let guard = udev.borrow();
+            let Some((node, backend)) = guard.backends.iter().min_by_key(|(n, _)| n.dev_id()) else {
+                tracing::warn!("RecoverGpu: no GPU backend to recover");
+                return;
+            };
+            data.pending_gpu_recovery = Some((*node, backend.path.clone(), backend.generation));
+            *node
+        }
+    };
+    tracing::info!("RecoverGpu: re-arming recovery for {node}");
+    schedule_gpu_recovery(udev, node, Duration::ZERO);
 }
 
 /// Backoff delay for the Nth (1-indexed) consecutive context-loss recovery
@@ -1144,7 +1370,6 @@ fn connector_connected(
             hdr_capable: output_hdr,
             hdr_shaders: None,
             hdr_offscreen: None,
-            hdr_damage_tracker: None,
             hdr_encode_id: Id::new(),
             hdr_encode_damage: DamageBag::default(),
             hdr_last_nits: None,
@@ -1154,7 +1379,11 @@ fn connector_connected(
             color_state_deferred: false,
             color_state_failures: 0,
             color_state_failed_for: None,
+            last_render: Instant::now(),
+            transient_failures: None,
+            flip_pending_since: None,
             power_off: false,
+            presented_once: false,
             last_scanout_promoted: None,
             last_scanout_candidate: None,
             dmabuf_feedback,
@@ -1504,7 +1733,8 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     // rescheduling -- the render loop for this crtc stays fully quiet until
     // `set_screen_power(.., true)` wakes it back up with its own
     // `schedule_render` call.
-    if backend.surfaces.get(&crtc).is_some_and(|s| s.power_off) {
+    let powered_off = backend.surfaces.get(&crtc).is_some_and(|s| s.power_off);
+    if powered_off && data.pending_screencopy.is_empty() {
         return;
     }
 
@@ -1524,14 +1754,26 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
         return;
     };
 
+    // A capture of a dark output still gets its frame (offscreen only, no
+    // commit); otherwise grim blocks until the screen wakes.
+    if powered_off {
+        let sc_output = surface.output.clone();
+        crate::screencopy::fulfill_pending(data, &mut renderer, &sc_output);
+        return;
+    }
+
     let animating = data.step_animations();
     // Read alongside `step_animations`, before the surface `guard` is
     // dropped: `border_tick_interval` takes `&self` on `RubixState`, and
     // reading it later would fight the same borrow discipline this whole
     // function already respects for `surface`/`guard`.
-    let border_tick = data.border_tick_interval();
+    let border_tick = data.border_tick_interval(&surface.output);
 
+    surface.last_render = Instant::now();
     let result = render_surface(surface, &mut renderer, data);
+    if matches!(result, Ok(true)) {
+        surface.flip_pending_since = Some(Instant::now());
+    }
 
     // Service any screencopy captures against the frame we just rendered, using
     // this surface's live renderer (re-renders into its own offscreen buffer).
@@ -1544,6 +1786,19 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     // (as opposed to a repeat while recovery is already pending) -- that is
     // the signal to arm the recovery timer below, once `guard` has dropped.
     let mut trigger_recovery = false;
+    let mut heartbeat = false;
+
+    let mut retry_delay: Option<Duration> = None;
+
+    if !matches!(result, Err(_)) {
+        if let Some(streak) = surface.transient_failures.take() {
+            tracing::info!(
+                "render on {crtc:?} recovered after {} transient failures over {:?}",
+                streak.count,
+                streak.since.elapsed(),
+            );
+        }
+    }
 
     let reschedule = match result {
         Ok(true) => {
@@ -1556,11 +1811,39 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
             false
         }
         Ok(false) => {
-            // Nothing to draw -- no flip, so nothing wakes us. Arm a heartbeat.
-            true
+            // Nothing to draw -- no flip, so nothing wakes us. Content changes arrive as
+            // nudges (commits, input, model changes); this is only the safety net below.
+            heartbeat = true;
+            false
         }
         Err(ref err) => {
-            if matches!(err, SwapBuffersError::ContextLost(_)) {
+            // A `TemporaryFailure` (including buffer-allocation failures, see
+            // `classify_frame_error`) keeps the device and retries with
+            // backoff; only a streak that outlasts `TRANSIENT_REBUILD_AFTER`
+            // is promoted to a rebuild, since the GL reset status is not
+            // queried to tell a genuinely dead context apart.
+            let mut lost = matches!(err, SwapBuffersError::ContextLost(_));
+            if matches!(err, SwapBuffersError::TemporaryFailure(_)) {
+                match transient_failure_step(&mut surface.transient_failures, Instant::now()) {
+                    TransientVerdict::Retry { delay, log } => {
+                        if log {
+                            let streak = surface.transient_failures.as_ref();
+                            tracing::warn!(
+                                "render error on {crtc:?}: {err} (transient, {} so far, retrying in {delay:?})",
+                                streak.map_or(0, |s| s.count),
+                            );
+                        }
+                        retry_delay = Some(delay);
+                    }
+                    TransientVerdict::Rebuild => {
+                        tracing::warn!(
+                            "render on {crtc:?} has failed transiently for over {TRANSIENT_REBUILD_AFTER:?}: {err} -- rebuilding {node}"
+                        );
+                        lost = true;
+                    }
+                }
+            }
+            if lost {
                 // The EGL context behind this device is gone -- a page-flip
                 // that took the context with it, a driver reset, a flaky
                 // panel dropping mid-modeset. Smithay's own error text says
@@ -1583,10 +1866,10 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
                 } else {
                     tracing::debug!("render error on {crtc:?}: {err} (recovery already pending)");
                 }
-            } else {
+            } else if !matches!(err, SwapBuffersError::TemporaryFailure(_)) {
                 tracing::warn!("render error on {crtc:?}: {err}");
             }
-            !matches!(err, SwapBuffersError::ContextLost(_))
+            !lost
         }
     };
 
@@ -1595,25 +1878,9 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
         || (border_tick.is_some() && !matches!(&result, Ok(true)));
 
     let frame_duration = surface.frame_duration;
-    // Send frame callbacks so clients keep producing content.
-    let start = data.start_time;
     let output = surface.output.clone();
-    data.space.elements().for_each(|window| {
-        window.send_frame(&output, start.elapsed(), Some(Duration::ZERO), |_, _| {
-            Some(output.clone())
-        })
-    });
-    // Layer-shell surfaces (waybar, etc.) need frame callbacks too, or they
-    // paint their first buffer and freeze -- they're rendered above but were
-    // never told to produce their next frame.
-    {
-        let map = layer_map_for_output(&output);
-        for layer in map.layers() {
-            layer.send_frame(&output, start.elapsed(), Some(Duration::ZERO), |_, _| {
-                Some(output.clone())
-            });
-        }
-    }
+    send_frames(&data.space, &output, data.start_time.elapsed());
+    crate::session_lock::send_lock_frames(data, &output, data.start_time.elapsed());
 
     drop(guard);
 
@@ -1625,14 +1892,18 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
         schedule_gpu_recovery(udev, node, gpu_recovery_backoff(data.gpu_recovery_failures));
     }
 
+    if heartbeat && !reschedule {
+        schedule_render(udev, node, crtc, IDLE_HEARTBEAT);
+    }
+
     if reschedule {
         // A window tween wants the next vblank; a border effect wants only its
         // own tick. When both are live the tween's rate wins, since it is
         // always the faster of the two.
-        let delay = if animating {
-            frame_duration
-        } else {
-            border_tick.unwrap_or(frame_duration)
+        let delay = match retry_delay {
+            Some(delay) => delay,
+            None if animating => frame_duration,
+            None => border_tick.unwrap_or(frame_duration),
         };
         schedule_render(udev, node, crtc, delay);
     }
@@ -1643,6 +1914,51 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     if let Some(delay) = data.bar_wake_delay(&output.name()) {
         schedule_render(udev, node, crtc, delay);
     }
+}
+
+/// The plain z-ordered element list for `output`: what the SDR path hands to
+/// `render_frame` and the HDR fast path decodes with one renderer-wide program.
+fn build_sdr_elements<'a>(
+    state: &RubixState,
+    renderer: &mut RubixRenderer<'a>,
+    output: &Output,
+    hdr_output: bool,
+    sdr_tonemap: bool,
+    suppress_chrome: bool,
+) -> Vec<RubixRenderElement<RubixRenderer<'a>>> {
+    // Rounding needs to know which texture program each window element would
+    // otherwise be drawn with, because there is only one program slot per draw.
+    // On an `hdr = true` output this whole element list is drawn by
+    // `hdr_decode_pass` with the SDR decode installed renderer-wide, so a
+    // rounded element must use the rounding variant of *that* decode rather
+    // than the plain one. (The HDR-content path does its own, per-window
+    // tagging in `gather_hdr_composite_elements`.)
+    let space_mode = if hdr_output {
+        crate::rounding::SpaceMode::Fixed(RoundMode::Decode(DecodeKind::Sdr))
+    } else if sdr_tonemap {
+        crate::rounding::SpaceMode::TonemapSdr
+    } else {
+        crate::rounding::SpaceMode::Fixed(RoundMode::Plain)
+    };
+
+    // Ghost + reveal-tween elements are built inside compose from
+    // `active_ghosts`/`active_scales` (populated by `step_animations` right
+    // before this call, same frame), between top/overlay and the space. See
+    // `tween_elements` for the coordinate-space caveat.
+    crate::compose::compose_output_elements(
+        state,
+        renderer,
+        output,
+        crate::compose::ComposeOptions {
+            scale: 1.0,
+            space_mode,
+            wrap: crate::compose::WrapMode::Sdr { tonemap: sdr_tonemap },
+            include_wallpaper: true,
+            include_tweens: true,
+            cursor: crate::compose::CursorMode::OutputLocal,
+            suppress_chrome,
+        },
+    )
 }
 
 /// The pure scan-out step, factored out so `render` can hold disjoint borrows of
@@ -1660,7 +1976,6 @@ fn render_surface(
     // ~L599-656), which would double-render every layer surface if combined
     // with our own pass below. `Space::render_elements_for_region` gives the
     // space's contribution alone.
-    let scale = 1.0_f64;
 
     // Cheap (no renderer work), computed once and reused for cursor
     // suppression, chrome clearing, connector color state, and the HDR
@@ -1676,60 +1991,8 @@ fn render_surface(
     //
     // Only for `!surface.hdr`: an HDR output has the linear pipeline and does
     // this properly through the decode/encode passes instead.
-    let sdr_tonemap =
-        sdr_tonemap_needed(surface.hdr, output_has_hdr_content(state, &surface.output));
-    // Swap in the frame due now. A still wallpaper -- every wallpaper today --
-    // returns false without touching anything; the call is here so that landing
-    // an animated decoder is a change to wallpaper.rs alone. When it does
-    // change, `MemoryRenderBuffer`'s damage bag carries the new frame's damage
-    // into the tracker without anything else needing to know.
-    state.wallpaper.advance_all(std::time::Instant::now());
-
-    // Rounding needs to know which texture program each window element would
-    // otherwise be drawn with, because there is only one program slot per draw.
-    // On an `hdr = true` output this whole element list is drawn by
-    // `render_surface_hdr` with the SDR decode installed renderer-wide, so a
-    // rounded element must use the rounding variant of *that* decode rather
-    // than the plain one. (The z-run path below does its own, per-window
-    // tagging -- this branch only ever runs when no HDR client is present.)
-    let space_mode = if surface.hdr {
-        crate::rounding::SpaceMode::Fixed(RoundMode::Decode(DecodeKind::Sdr))
-    } else if sdr_tonemap {
-        crate::rounding::SpaceMode::TonemapSdr
-    } else {
-        crate::rounding::SpaceMode::Fixed(RoundMode::Plain)
-    };
-
-    // Decorated ghost + reveal-tween elements, built from `active_ghosts`/
-    // `active_scales` (populated by `step_animations` right before this call,
-    // same frame). Rendered between top/overlay and the space so tween
-    // windows stay above tiled windows but below chrome-style layer surfaces.
-    // See `tween_elements` for the coordinate-space caveat (`pos` is not
-    // region-local).
-    let (tween_elements, tween_backdrops) = crate::rounding::tween_elements(
-        state,
-        renderer,
-        &surface.output,
-        scale,
-        space_mode,
-        sdr_tonemap,
-    );
-
-    let elements: Vec<RubixRenderElement<RubixRenderer<'_>>> = crate::compose::compose_output_elements(
-        &*state,
-        renderer,
-        &surface.output,
-        crate::compose::ComposeOptions {
-            scale,
-            space_mode,
-            wrap: crate::compose::WrapMode::Sdr { tonemap: sdr_tonemap },
-            include_wallpaper: true,
-            cursor: crate::compose::CursorMode::OutputLocal,
-            suppress_chrome: fullscreen_kind.is_some(),
-        },
-        tween_elements,
-        tween_backdrops,
-    );
+    let has_hdr_content = output_has_hdr_content(state, &surface.output);
+    let sdr_tonemap = sdr_tonemap_needed(surface.hdr, has_hdr_content);
 
     // Track when exclusive fullscreen last went away, independent of whether a
     // colour change is wanted right now -- a manual HDR toggle seconds later
@@ -1791,6 +2054,12 @@ fn render_surface(
                 set_sdr_output_properties(&surface.drm_output)
             };
             if staged {
+                // Idle desktop: nothing else would damage this frame, and an empty frame
+                // never commits the staged state.
+                surface.drm_output.with_compositor(|comp| comp.reset_buffer_ages());
+                if let Some(offscreen) = surface.hdr_offscreen.as_mut() {
+                    offscreen.reset_tracker();
+                }
                 surface.applied_connector_hdr = Some(desired_connector_hdr);
                 surface.applied_connector_fullscreen = fullscreen_kind.is_some();
                 surface.fullscreen_gone_at = None;
@@ -1849,8 +2118,8 @@ fn render_surface(
     // renderer work) run first so the common case (no HDR content anywhere,
     // e.g. every normal desktop frame) takes the exact proven fast path with
     // zero extra cost. Only when it's actually needed is the more expensive
-    // per-window gather (`gather_hdr_composite_elements`) done and the z-run
-    // decode (`render_surface_hdr_zrun`) used instead.
+    // per-window gather (`gather_hdr_composite_elements`) done and per-element
+    // programs used instead of the one renderer-wide decode.
     // The HDR composite path renders into a 16F offscreen and hands
     // `render_frame` a single texture element, which makes direct scanout
     // structurally impossible. Under exclusive fullscreen the connector
@@ -1879,82 +2148,79 @@ fn render_surface(
     //                   would misrender badly. It MUST go through decode+encode.
     let fullscreen_needs_conversion = matches!(fullscreen_kind, Some(DecodeKind::WindowsScrgb));
     if surface.hdr && (fullscreen_kind.is_none() || fullscreen_needs_conversion) {
-        // Ask whether anything actually changed before compositing.
+        // `DrmOutput::render_frame` cannot say whether anything changed on this
+        // path: it only ever sees the finished offscreen as one texture
+        // element. So the decode pass itself reports the damage: the list is
+        // built once and rendered through the offscreen's own damage tracker,
+        // which draws only what changed (opaque-culled) and returns the
+        // damage that drives both the encode pass and the "nothing changed"
+        // early return. An idle desktop costs a geometry walk, and an
+        // animated border costs its edge strips, not a full 4K redraw.
         //
-        // `DrmOutput::render_frame` cannot answer this for the HDR path: it
-        // only ever sees the finished offscreen as one texture element, never
-        // the elements that went into it. So the HDR path has to do its own
-        // element-level damage tracking, and until now it did none -- which is
-        // why it never came to rest. The encode element carried a fresh `Id`
-        // every frame, so `render_frame` always found damage, always queued a
-        // flip, and the flip's VBlank always scheduled another render: a
-        // full-output composite every vblank on an idle desktop.
-        //
-        // `damage_output` computes the damage without drawing anything, so an
-        // unchanged frame costs a geometry walk instead of a 16-bit float
-        // composite plus an encode pass.
-        let tracker = surface
-            .hdr_damage_tracker
-            .get_or_insert_with(|| OutputDamageTracker::from_output(&surface.output));
-        // A change in SDR white repaints everything, for the reason on
-        // `hdr_last_nits`. Checked before the damage query so the query still
-        // runs and keeps its own bookkeeping in step.
-        let nits_changed = surface.hdr_last_nits != Some(state.sdr_white_nits);
-        let hdr_damage: Option<Vec<Rectangle<i32, Physical>>> = match tracker.damage_output(1, &elements) {
-            Ok((Some(damage), _)) if !damage.is_empty() => Some(damage.clone()),
-            Ok(_) => None,
-            Err(err) => {
-                // No mode: nothing sensible to draw. Treat as no damage rather
-                // than compositing blind.
-                tracing::warn!("HDR damage query failed on {:?}: {err:?}", surface.output.name());
-                None
-            }
-        };
-        let output_size = surface
-            .output
-            .current_mode()
-            .map(|m| Size::<i32, Physical>::from((m.size.w, m.size.h)));
-        let hdr_damage = match (nits_changed, output_size) {
-            (true, Some(size)) => Some(vec![Rectangle::new(Point::from((0, 0)), size)]),
-            _ => hdr_damage,
-        };
-        let Some(hdr_damage) = hdr_damage else {
-            // Nothing changed. No flip, so the caller arms a heartbeat instead
-            // of being woken by a VBlank -- the render loop comes to rest.
-            //
-            // Presentation feedback is deliberately left alone: it is only
-            // taken when a frame is actually being built, so there is nothing
-            // here to present or discard, and taking it just to discard it
-            // would destroy callbacks a later frame will honour.
-            return Ok(false);
-        };
-        // Buffer coordinates for the encode element. The offscreen is the
-        // output's own size at scale 1, so this is a relabel, not a transform.
-        surface.hdr_encode_damage.add(
-            hdr_damage
-                .iter()
-                .map(|r| Rectangle::<i32, BufferCoords>::new(
-                    (r.loc.x, r.loc.y).into(),
-                    (r.size.w, r.size.h).into(),
-                )),
-        );
-        // Built up front so a failure inside the HDR pipeline still leaves
-        // something to discard -- see the `.take()` in `encode_pass`.
-        let mut hdr_feedback = Some(take_frame_feedback(state, &surface.output, None));
-        surface.hdr_last_nits = Some(state.sdr_white_nits);
-        let hdr_result = if output_has_hdr_content(state, &surface.output) {
-            let composite_elements =
-                gather_hdr_composite_elements(state, renderer, &surface.output, scale, sdr_tonemap);
-            render_surface_hdr_zrun(surface, renderer, &composite_elements, state.sdr_white_nits, &mut hdr_feedback)
+        // Elements carry their own decode program when HDR content is present
+        // (each draws through its own `RoundedElement`, so z-order is kept
+        // exactly and there is no per-run program swap to partition for);
+        // otherwise one SDR decode is installed for the whole pass.
+        let hdr_elements = if has_hdr_content {
+            gather_hdr_composite_elements(state, renderer, &surface.output, 1.0, sdr_tonemap)
         } else {
-            render_surface_hdr(surface, renderer, &elements, state.sdr_white_nits, &mut hdr_feedback)
+            build_sdr_elements(
+                state,
+                renderer,
+                &surface.output,
+                true,
+                sdr_tonemap,
+                fullscreen_kind.is_some(),
+            )
         };
-        // Anything still here was never queued. Discard explicitly: the SDR
-        // fallback below builds its own, and a silently dropped callback leaves
-        // the client waiting forever.
-        if let Some(mut leftover) = hdr_feedback.take() {
-            leftover.discarded();
-        }
+        // A change in SDR white repaints everything, for the reason on
+        // `hdr_last_nits`.
+        let nits_changed = surface.hdr_last_nits != Some(state.sdr_white_nits);
+        let hdr_result = match ensure_hdr_resources(surface, renderer) {
+            Ok(shaders) => hdr_decode_pass(
+                surface,
+                renderer,
+                &shaders,
+                &hdr_elements,
+                state.sdr_white_nits,
+                has_hdr_content,
+                nits_changed,
+            )
+            .and_then(|damage| {
+                let Some(damage) = damage else {
+                    // Nothing changed. No flip, so the caller arms a heartbeat
+                    // instead of being woken by a VBlank -- the render loop
+                    // comes to rest. Presentation feedback is deliberately left
+                    // alone: it is only taken when a frame is actually being
+                    // built, and taking it just to discard it would destroy
+                    // callbacks a later frame will honour.
+                    return Ok(false);
+                };
+                // Buffer coordinates for the encode element. The offscreen is
+                // the output's own size at scale 1, so this is a relabel, not a
+                // transform.
+                surface.hdr_encode_damage.add(damage.iter().map(|r| {
+                    Rectangle::<i32, BufferCoords>::new(
+                        (r.loc.x, r.loc.y).into(),
+                        (r.size.w, r.size.h).into(),
+                    )
+                }));
+                surface.hdr_last_nits = Some(state.sdr_white_nits);
+                // Taken only now that there is a frame to present; kept in an
+                // Option so a failure inside `encode_pass` still leaves
+                // something to discard -- see the `.take()` there.
+                let mut hdr_feedback = Some(take_frame_feedback(state, &surface.output, None));
+                let presented = encode_pass(surface, renderer, &shaders, &mut hdr_feedback);
+                // Anything still here was never queued. Discard explicitly: the
+                // SDR fallback below builds its own, and a silently dropped
+                // callback leaves the client waiting forever.
+                if let Some(mut leftover) = hdr_feedback.take() {
+                    leftover.discarded();
+                }
+                presented
+            }),
+            Err(err) => Err(err),
+        };
         match hdr_result {
             Ok(presented) => return Ok(presented),
             Err(err) => {
@@ -1965,6 +2231,17 @@ fn render_surface(
             }
         }
     }
+    // The SDR path below leaves the HDR offscreen untouched (fullscreen bypass
+    // or a failed frame), so its damage tracker would go on believing the
+    // offscreen still shows the last composite. Start over on the next one.
+    if surface.hdr {
+        if let Some(offscreen) = surface.hdr_offscreen.as_mut() {
+            offscreen.reset_tracker();
+        }
+    }
+
+    let elements =
+        build_sdr_elements(state, renderer, &surface.output, surface.hdr, sdr_tonemap, fullscreen_kind.is_some());
 
     // Let the primary plane take a fullscreen buffer whose format differs from
     // the swapchain's.
@@ -1995,7 +2272,7 @@ fn render_surface(
         .render_frame(renderer, &elements, [0.1, 0.1, 0.1, 1.0], frame_flags)
         .map_err(|err| match err {
             smithay::backend::drm::compositor::RenderFrameError::PrepareFrame(e) => {
-                SwapBuffersError::from(e)
+                classify_frame_error(e)
             }
             smithay::backend::drm::compositor::RenderFrameError::RenderFrame(
                 OutputDamageTrackerError::Rendering(e),
@@ -2063,30 +2340,13 @@ fn render_surface(
     // `render_surface`'s `Result<bool, _>` return type, which the HDR
     // early-returns above depend on. Feedback is sent only from this, the
     // plain `render_frame` path: the HDR composite path
-    // (`render_surface_hdr[_zrun]`) already returned above, and its output is
+    // (`hdr_decode_pass`) already returned above, and its output is
     // a single opaque texture element that can never be scanned out, so
     // there's nothing meaningful to select between there.
-    state.space.elements().for_each(|window| {
-        window.with_surfaces(|wl_surface, states| {
-            update_surface_primary_scanout_output(
-                wl_surface,
-                &surface.output,
-                states,
-                None,
-                &frame.states,
-                default_primary_scanout_output_compare,
-            );
-        });
-        if let Some(fb) = surface.dmabuf_feedback.as_ref() {
-            window.send_dmabuf_feedback(&surface.output, surface_primary_scanout_output, |wl_surface, _| {
-                select_dmabuf_feedback(wl_surface, &frame.states, &fb.render_feedback, &fb.scanout_feedback)
-            });
-        }
-    });
-    {
-        let map = layer_map_for_output(&surface.output);
-        for layer in map.layers() {
-            layer.with_surfaces(|wl_surface, states| {
+    // Windows and layer surfaces are different types with the same two calls.
+    macro_rules! update_scanout_feedback {
+        ($surf:expr) => {
+            $surf.with_surfaces(|wl_surface, states| {
                 update_surface_primary_scanout_output(
                     wl_surface,
                     &surface.output,
@@ -2097,11 +2357,17 @@ fn render_surface(
                 );
             });
             if let Some(fb) = surface.dmabuf_feedback.as_ref() {
-                layer.send_dmabuf_feedback(&surface.output, surface_primary_scanout_output, |wl_surface, _| {
+                $surf.send_dmabuf_feedback(&surface.output, surface_primary_scanout_output, |wl_surface, _| {
                     select_dmabuf_feedback(wl_surface, &frame.states, &fb.render_feedback, &fb.scanout_feedback)
                 });
             }
-        }
+        };
+    }
+    for window in state.space.elements() {
+        update_scanout_feedback!(window);
+    }
+    for layer in layer_map_for_output(&surface.output).layers() {
+        update_scanout_feedback!(layer);
     }
 
     if frame.is_empty {
@@ -2115,7 +2381,7 @@ fn render_surface(
     surface
         .drm_output
         .queue_frame(Some(feedback))
-        .map_err(Into::<SwapBuffersError>::into)?;
+        .map_err(classify_frame_error)?;
     Ok(true)
 }
 
@@ -2124,6 +2390,19 @@ fn render_surface(
 /// window's bbox must actually contain the whole output geometry, which is
 /// the same condition `DrmCompositor` requires for primary-plane promotion.
 /// Cheap -- no renderer work, just `Space`/surface-state lookups.
+/// Frame callbacks for every window and layer surface on `output`, so clients
+/// keep producing content. Layer surfaces (bars, wallpapers) need them too, or
+/// they paint their first buffer and freeze.
+pub(crate) fn send_frames(space: &Space<Window>, output: &Output, elapsed: Duration) {
+    space.elements().for_each(|window| {
+        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()))
+    });
+    let map = layer_map_for_output(output);
+    for layer in map.layers() {
+        layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+    }
+}
+
 /// Gather this frame's presentation-feedback callbacks for `output`.
 ///
 /// Every surface that contributed to the frame and whose primary scan-out
@@ -2190,6 +2469,10 @@ fn fullscreen_candidate_id(state: &RubixState, output: &Output) -> Option<u32> {
 }
 
 fn fullscreen_scanout_target(state: &RubixState, output: &Output, hdr_capable: bool) -> Option<DecodeKind> {
+    // The lock screen composites; no window's buffer may reach a plane.
+    if state.session_lock.is_locked() {
+        return None;
+    }
     let output_geo = state.space.output_geometry(output)?;
     state.fullscreen_windows.iter().find_map(|id| {
         if !state.is_fullscreen_on(*id, output) {
@@ -2276,7 +2559,7 @@ pub(crate) fn output_has_hdr_content(state: &RubixState, output: &Output) -> boo
 /// z-order as `render_surface`'s plain `elements` (cursor, overlay, top,
 /// ghosts, scaled, space, backdrops, bottom, background, wallpaper). Unlike
 /// the per-window gather this replaces, no element is tagged for a
-/// caller-side partition any more -- `render_surface_hdr_zrun` installs
+/// caller-side partition any more -- `hdr_decode_pass` installs
 /// nothing itself, so every element here must already carry its own decode
 /// program (see `RoundedElement`), installed via `draw`'s
 /// `gles.override_default_tex_program` call.
@@ -2312,23 +2595,12 @@ fn gather_hdr_composite_elements<'a>(
     // already logged the compile failure once.
     let round = crate::rounding::round_shaders(renderer.as_mut());
 
-    // Decorated ghost + reveal-tween elements. `SpaceMode::HdrComposite`
-    // resolves each to its own declared `DecodeKind` the same way an
-    // ordinary window is, rather than the fixed `Decode(Sdr)` this branch
-    // used to hardcode for ghosts -- full parity means a ghost or reveal
-    // copy of an HDR client must decode as HDR here too. `decorate_window`'s
-    // `needs_program` is unconditional under `HdrComposite`, so every
-    // returned element already carries its own program; nothing here needs
-    // to re-wrap them.
-    let (tween_elements, tween_backdrops) = crate::rounding::tween_elements(
-        state,
-        renderer,
-        output,
-        scale,
-        crate::rounding::SpaceMode::HdrComposite,
-        wallpaper_sdr_tonemap,
-    );
-
+    // Ghost + reveal-tween elements are built inside compose: under
+    // `SpaceMode::HdrComposite` each resolves to its own declared `DecodeKind`
+    // the same way an ordinary window does (a ghost or reveal copy of an HDR
+    // client must decode as HDR too), and `decorate_window`'s `needs_program`
+    // is unconditional, so they already carry their program and are not
+    // re-wrapped.
     let elements = crate::compose::compose_output_elements(
         state,
         renderer,
@@ -2339,19 +2611,17 @@ fn gather_hdr_composite_elements<'a>(
             wrap: crate::compose::WrapMode::HdrComposite { round: &round, wallpaper_sdr_tonemap },
             include_wallpaper: true,
             cursor: crate::compose::CursorMode::OutputLocal,
+            include_tweens: true,
             // No fullscreen suppression on this pass today -- exclusive
             // fullscreen takes the direct-scanout path instead.
             suppress_chrome: false,
         },
-        tween_elements,
-        tween_backdrops,
     );
     crate::decoration::prune_ring_cache(state);
     elements
 }
 
-/// Shared HDR resource prep for both the fast (`render_surface_hdr`) and
-/// slow (`render_surface_hdr_zrun`) decode paths: compile the two remaining HDR
+/// Shared HDR resource prep for the decode pass: compile the two remaining HDR
 /// shaders once (cached on `SurfaceData::hdr_shaders` forever after) and
 /// (re)allocate the linear 16F offscreen when the output's mode size has
 /// changed (or on first use) -- never per frame either way. Any failure
@@ -2486,155 +2756,67 @@ fn encode_pass(
     Ok(true)
 }
 
-/// HDR Phase 2/1b's fast-path linear-light pipeline for one `hdr = true`
-/// output with no HDR-declared surfaces on it -- the common case (plain
-/// desktop use). Single decode pass over the SAME `elements` `render_surface`
-/// already built, via `OutputDamageTracker::render_output`, with the
-/// renderer-global texture-program override set to `DECODE_SDR` (now
-/// carrying the `sdr_white_nits` uniform -- Phase 1b moved the BT.709-
-/// >BT.2020 + nits scaling out of the encode shader and into this one) and
-/// the solid-color transform set to `sdr_solid_transform(sdr_white_nits)`
-/// (ditto). Both overrides are cleared immediately after the render call,
-/// win or lose. Then the shared [`encode_pass`].
-fn render_surface_hdr<'a>(
+/// The decode half of the HDR pipeline: `elements` -> linear 16F offscreen,
+/// through the offscreen's own damage tracker (age 1, since the texture
+/// persists between frames). Returns the damage the tracker found, `None` when
+/// nothing changed (nothing was drawn). `force_full` repaints everything.
+///
+/// Solids are never HDR, so one renderer-wide solid-color transform
+/// (`sdr_solid_transform`, live nits) serves the whole pass. Texture programs
+/// come one of two ways:
+/// - `per_element_programs`: HDR content is present, so no single decode fits.
+///   Every element is a `RoundedElement` (or a shader-supplying type like
+///   `BorderRing`) built by `gather_hdr_composite_elements`, and installs its
+///   own program inside its own `draw`; this function installs none.
+/// - otherwise the SDR decode (carrying `sdr_white_nits`) is set renderer-wide
+///   around the render call.
+/// Both renderer-wide overrides are cleared afterwards, win or lose, so they
+/// never leak into the next frame or other outputs sharing this renderer.
+///
+/// Any failure resets the tracker: it records the new element state before
+/// drawing, so after an error it would claim an offscreen that was not updated.
+fn hdr_decode_pass<'a>(
     surface: &mut SurfaceData,
     renderer: &mut RubixRenderer<'a>,
+    shaders: &HdrShaders,
     elements: &[RubixRenderElement<RubixRenderer<'a>>],
     sdr_white_nits: f32,
-    feedback: &mut Option<OutputPresentationFeedback>,
-) -> Result<bool, String> {
-    let shaders = ensure_hdr_resources(surface, renderer)?;
-
-    // --- decode pass: elements -> linear 16F offscreen ----------------------
+    per_element_programs: bool,
+    force_full: bool,
+) -> Result<Option<Vec<Rectangle<i32, Physical>>>, String> {
     {
         let gles: &mut GlesRenderer = renderer.as_mut();
-        gles.set_default_tex_program_override(Some((
-            shaders.decode_sdr.clone(),
-            vec![Uniform::new("sdr_white_nits", sdr_white_nits)],
-        )));
+        if !per_element_programs {
+            gles.set_default_tex_program_override(Some((
+                shaders.decode_sdr.clone(),
+                vec![Uniform::new("sdr_white_nits", sdr_white_nits)],
+            )));
+        }
         gles.set_solid_color_transform(Some(Box::new(sdr_solid_transform(sdr_white_nits))));
     }
-    let decode_result: Result<(), String> = (|| {
-        let offscreen = surface.hdr_offscreen.as_mut().expect("just ensured above");
+    let offscreen = surface.hdr_offscreen.as_mut().expect("just ensured above");
+    if force_full {
+        offscreen.reset_tracker();
+    }
+    let result: Result<Option<Vec<Rectangle<i32, Physical>>>, String> = (|| {
         let mut fb = renderer
             .bind(&mut offscreen.texture)
             .map_err(|e| format!("HDR offscreen bind: {e:?}"))?;
         offscreen
             .damage_tracker
-            .render_output(renderer, &mut fb, 0, elements, [0.0, 0.0, 0.0, 1.0])
-            .map(|_| ())
+            .render_output(renderer, &mut fb, 1, elements, [0.0, 0.0, 0.0, 1.0])
+            .map(|r| r.damage.filter(|d| !d.is_empty()).cloned())
             .map_err(|e| format!("HDR decode render_output: {e:?}"))
     })();
-    // Always clear both overrides, win or lose -- they must never leak into
-    // the next frame or into other (non-HDR) outputs sharing this renderer
-    // (there is exactly one `GlesRenderer` behind `RubixRenderer<'_>` on
-    // Rubix's single-GPU zero-copy configuration).
     {
         let gles: &mut GlesRenderer = renderer.as_mut();
         gles.set_default_tex_program_override(None);
         gles.set_solid_color_transform(None);
     }
-    decode_result?;
-
-    encode_pass(surface, renderer, &shaders, feedback)
-}
-
-/// HDR Phase 1b's slow-path pipeline: used only when [`output_has_hdr_content`]
-/// found at least one HDR-declared surface on this output. Each surface is
-/// decoded through its own transfer function into a shared linear offscreen:
-///
-/// 1. Bind the offscreen and open ONE `MultiFrame`; set the SDR solid-color
-///    transform (live nits) for the whole pass -- solids are never HDR, so a
-///    single renderer-wide transform serves every element.
-/// 2. Clear once, then draw `elements` back-to-front. Each element installs
-///    its own texture program as part of its own `draw` (see
-///    `RoundedElement::draw`'s `swap_round_program`) -- this function does not
-///    touch the program slot itself at all.
-/// 3. Drop the frame -- which discards whatever program the last element left
-///    installed with it -- clear the solid transform, then the shared
-///    [`encode_pass`].
-///
-/// This was several render passes until the fork gained
-/// `MultiFrame::render_frame_mut`. Without it the override could only be set
-/// renderer-wide, so elements had to be grouped into maximal contiguous runs of
-/// equal `DecodeKind`, each run taking its own frame with its own override and
-/// only the first clearing. That machinery existed solely to work around the
-/// missing accessor and is gone; the ordering it went to some trouble to
-/// preserve is now just a single reverse.
-///
-/// The program itself now travels with the element instead: every element in
-/// `elements` is a `RoundedElement` (or a plain shader-supplying type like
-/// `BorderRing`) built by `gather_hdr_composite_elements`, and its own `draw`
-/// installs whatever program it was built with via
-/// `gles.override_default_tex_program` before painting. This function no
-/// longer touches that slot at all -- there is no renderer-level default
-/// program for this pass any more, so an element that carried none would
-/// simply inherit whatever the previous element left active.
-///
-/// Still draws every element with full damage: the offscreen is redrawn
-/// completely every frame. That is the remaining cost, and it is what makes
-/// HDR compositing several times dearer than SDR at idle -- see the
-/// damage-aware HDR work, which this collapse is the prerequisite for.
-fn render_surface_hdr_zrun<'a>(
-    surface: &mut SurfaceData,
-    renderer: &mut RubixRenderer<'a>,
-    elements: &[RubixRenderElement<RubixRenderer<'a>>],
-    sdr_white_nits: f32,
-    feedback: &mut Option<OutputPresentationFeedback>,
-) -> Result<bool, String> {
-    let shaders = ensure_hdr_resources(surface, renderer)?;
-
-    {
-        let gles: &mut GlesRenderer = renderer.as_mut();
-        gles.set_solid_color_transform(Some(Box::new(sdr_solid_transform(sdr_white_nits))));
+    if result.is_err() {
+        offscreen.reset_tracker();
     }
-    let decode_result: Result<(), String> = (|| {
-        let offscreen = surface.hdr_offscreen.as_mut().expect("just ensured above");
-        let mut fb = renderer
-            .bind(&mut offscreen.texture)
-            .map_err(|e| format!("HDR z-run offscreen bind: {e:?}"))?;
-        let size = Size::<i32, Physical>::from((offscreen.size.w, offscreen.size.h));
-        let full_rect = Rectangle::new(Point::from((0, 0)), size);
-
-        let mut frame = renderer
-            .render(&mut fb, size, Transform::Normal)
-            .map_err(|e| format!("HDR z-run render: {e:?}"))?;
-        frame
-            .clear(Color32F::new(0.0, 0.0, 0.0, 1.0), &[full_rect])
-            .map_err(|e| format!("HDR z-run clear: {e:?}"))?;
-
-        // Back-to-front. Each element installs its own decode program inside
-        // its own `draw` (see `RoundedElement::draw`'s `swap_round_program`)
-        // -- this loop no longer touches the program slot itself.
-        //
-        // This was several render passes until now: elements were grouped into
-        // maximal runs of equal DecodeKind and each run got its own frame with
-        // the decode installed renderer-wide, purely because the override could
-        // not be set per element -- `MultiFrame` did not expose the `GlesFrame`
-        // doing the work. Our fork patch adds `render_frame_mut`, so the
-        // program can be swapped between draws inside one frame and the run
-        // machinery has no reason to exist.
-        for elem in elements.iter().rev() {
-            let dst = elem.geometry(Scale::from(1.0));
-            let src = elem.src();
-            let damage = [Rectangle::new(Point::from((0, 0)), dst.size)];
-            let opaque_regions = elem.opaque_regions(Scale::from(1.0));
-            elem.draw(&mut frame, src, dst, &damage, &opaque_regions, None)
-                .map_err(|e| format!("HDR z-run draw: {e:?}"))?;
-        }
-        drop(frame);
-        Ok(())
-    })();
-    {
-        // The tex override now lives on the frame and dies with it. Only the
-        // solid transform is still renderer-wide: solids are never HDR, so one
-        // transform serves the whole pass.
-        let gles: &mut GlesRenderer = renderer.as_mut();
-        gles.set_solid_color_transform(None);
-    }
-    decode_result?;
-
-    encode_pass(surface, renderer, &shaders, feedback)
+    result
 }
 
 /// VBlank handler: a queued flip completed. Ack it to the `DrmOutput`, then
@@ -2656,6 +2838,15 @@ fn frame_finish(
         let frame_duration = surface.frame_duration;
         match surface.drm_output.frame_submitted() {
             Ok(feedback) => {
+                surface.flip_pending_since = None;
+                if !surface.presented_once {
+                    surface.presented_once = true;
+                    tracing::info!(
+                        "startup: first frame presented on {} at {:.3}s",
+                        surface.output.name(),
+                        crate::since_start()
+                    );
+                }
                 // wp_presentation: the frame is on screen now, so every callback
                 // collected for it gets its `presented` event.
                 //
@@ -2697,6 +2888,39 @@ fn frame_finish(
     schedule_render(udev, node, crtc, delay);
 }
 
+/// How long an output with nothing to draw waits before rendering anyway. Redraws are
+/// event-driven; this only bounds the damage of a state change that forgot to nudge.
+const IDLE_HEARTBEAT: Duration = Duration::from_secs(1);
+
+/// Request a repaint of `outputs` (`None` = every live CRTC) without letting a burst of
+/// requests run the pipeline faster than the refresh rate: skipped while a queued flip's
+/// VBlank is about to render anyway, otherwise delayed until `last_render` + 0.6 frame --
+/// the same lead the VBlank handler uses. Content nudges (client commits, pointer motion,
+/// model changes) go through here; rare one-shot triggers use `nudge_all_renders`.
+pub(crate) fn nudge_paced(udev: &Rc<RefCell<UdevData>>, outputs: Option<&[Output]>) {
+    let now = Instant::now();
+    let targets: Vec<(DrmNode, crtc::Handle, Duration)> = {
+        let Ok(guard) = udev.try_borrow() else { return };
+        guard
+            .backends
+            .iter()
+            .flat_map(|(node, backend)| backend.surfaces.iter().map(move |(crtc, s)| (*node, *crtc, s)))
+            .filter(|(_, _, s)| !s.power_off)
+            .filter(|(_, _, s)| outputs.is_none_or(|list| list.contains(&s.output)))
+            .filter(|(_, _, s)| {
+                !s.flip_pending_since.is_some_and(|t| now.duration_since(t) < s.frame_duration * 4)
+            })
+            .map(|(node, crtc, s)| {
+                let due = s.last_render + s.frame_duration.mul_f64(0.6);
+                (node, crtc, due.saturating_duration_since(now))
+            })
+            .collect()
+    };
+    for (node, crtc, delay) in targets {
+        schedule_render(udev, node, crtc, delay);
+    }
+}
+
 /// Force an immediate repaint of every live CRTC. Used by screencopy: a capture
 /// must produce the *next* frame even when the screen is idle, or the client
 /// blocks forever. Collect the (node, crtc) targets under a short borrow, then
@@ -2727,7 +2951,7 @@ pub(crate) fn nudge_all_renders(udev: &Rc<RefCell<UdevData>>) {
 /// atomic commit); on resets the swapchain's buffer ages (forcing full damage
 /// on the next frame instead of trusting stale age tracking against a panel
 /// that was just dark) and clears the surface's cached `applied_connector_hdr`
-/// (plus `hdr_damage_tracker`), which makes `render_surface` treat the next
+/// (plus the HDR offscreen's damage tracker), which makes `render_surface` treat the next
 /// frame as a color-state change and re-run
 /// `set_hdr_output_properties`/`set_sdr_output_properties` through its normal
 /// compare-and-apply path -- no separate resume path, same one the initial
@@ -2772,14 +2996,14 @@ pub(crate) fn set_screen_power(
                     surface.color_state_deferred = false;
                     surface.color_state_failures = 0;
                     surface.color_state_failed_for = None;
-                    // The HDR encode path keeps its own damage tracker, separate
-                    // from the swapchain buffer ages reset above. It survived the
-                    // blank still believing the last frame's elements are on
-                    // screen, so `damage_output` would report nothing to do and
-                    // skip the encode on the first frame back. Dropping it makes
-                    // the `get_or_insert_with` in `render_surface` rebuild a fresh
-                    // tracker, which reports full damage.
-                    surface.hdr_damage_tracker = None;
+                    // The HDR offscreen's damage tracker is separate from the
+                    // swapchain buffer ages reset above. It survived the blank
+                    // still believing the last frame's elements are on screen, so
+                    // it would report nothing to do and skip the encode on the
+                    // first frame back. A fresh tracker reports full damage.
+                    if let Some(offscreen) = surface.hdr_offscreen.as_mut() {
+                        offscreen.reset_tracker();
+                    }
                     surface.power_off = new_power_off;
                     wake_targets.push((*node, *crtc));
                 } else {
@@ -2830,6 +3054,21 @@ pub(crate) fn output_power_status(udev: &Rc<RefCell<UdevData>>) -> Vec<(String, 
         .collect()
 }
 
+/// Every known output's `power_off` flag, without cloning names. The flags are
+/// handed to `f` as an iterator because they borrow the `UdevData` cell.
+pub(crate) fn with_power_flags<R>(
+    udev: &Rc<RefCell<UdevData>>,
+    f: impl FnOnce(&mut dyn Iterator<Item = bool>) -> R,
+) -> R {
+    let data = udev.borrow();
+    let mut flags = data
+        .backends
+        .values()
+        .flat_map(|backend| backend.surfaces.values())
+        .map(|surface| surface.power_off);
+    f(&mut flags)
+}
+
 /// Arm a one-shot timer that renders `(node, crtc)` after `delay`. All render
 /// entry points funnel through here so the borrow discipline stays in one place.
 /// The timer closure captures its own `udev` clone and reaches `&mut RubixState`
@@ -2862,7 +3101,9 @@ fn schedule_render(udev: &Rc<RefCell<UdevData>>, node: DrmNode, crtc: crtc::Hand
     };
     match loop_handle.insert_source(timer, move |_, _, data| {
         PENDING_RENDER.with_borrow_mut(|p| p.remove(&key));
+        let render_start = Instant::now();
         render(&udev, data, node, crtc);
+        log_if_slow("render", render_start);
         TimeoutAction::Drop
     }) {
         Ok(token) => {
@@ -3052,6 +3293,46 @@ mod sdr_tonemap_tests {
     #[test]
     fn sdr_output_without_hdr_content_is_untouched() {
         assert!(!sdr_tonemap_needed(false, false));
+    }
+}
+
+#[cfg(test)]
+mod transient_failure_tests {
+    use super::{transient_failure_step, TransientVerdict, TRANSIENT_REBUILD_AFTER};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn backoff_grows_to_one_second_and_logs_sparsely() {
+        let t0 = Instant::now();
+        let mut streak = None;
+        let mut delays = Vec::new();
+        let mut logs = 0;
+        for i in 0..7u64 {
+            match transient_failure_step(&mut streak, t0 + Duration::from_millis(i * 100)) {
+                TransientVerdict::Retry { delay, log } => {
+                    delays.push(delay.as_millis());
+                    logs += log as u32;
+                }
+                TransientVerdict::Rebuild => panic!("rebuilt too early"),
+            }
+        }
+        assert_eq!(delays, vec![100, 200, 400, 800, 1000, 1000, 1000]);
+        assert_eq!(logs, 1);
+    }
+
+    #[test]
+    fn periodic_log_and_rebuild_after_threshold() {
+        let t0 = Instant::now();
+        let mut streak = None;
+        transient_failure_step(&mut streak, t0);
+        assert!(matches!(
+            transient_failure_step(&mut streak, t0 + Duration::from_secs(5)),
+            TransientVerdict::Retry { log: true, .. }
+        ));
+        assert_eq!(
+            transient_failure_step(&mut streak, t0 + TRANSIENT_REBUILD_AFTER),
+            TransientVerdict::Rebuild
+        );
     }
 }
 

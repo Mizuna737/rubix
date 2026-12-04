@@ -295,13 +295,7 @@ pub fn compile_hdr_shaders(renderer: &mut GlesRenderer) -> Result<HdrShaders, Gl
 /// 1.0 in means 1.0 out, so the result is relative to whatever white the
 /// caller goes on to reference it against.
 pub(crate) fn srgb_to_linear_bt2020(color: Color32F) -> [f32; 3] {
-    fn to_linear(c: f32) -> f32 {
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    }
+    let to_linear = crate::color_math::srgb_to_linear_f32;
     let lin709 = [to_linear(color.r()), to_linear(color.g()), to_linear(color.b())];
     // Same column-major BT.709->BT.2020 matrix as `DECODE_SDR`'s GLSL, applied
     // by hand on the CPU (columns 0/1/2 as commented there).
@@ -1176,13 +1170,7 @@ mod premultiply_tests {
     // than noting. A light surface at 80% client alpha lands ~24% dark.
     #[test]
     fn decoding_premultiplied_would_be_visibly_dark() {
-        fn to_linear(c: f32) -> f32 {
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        }
+        let to_linear = crate::color_math::srgb_to_linear_f32;
         let alpha = 0.8_f32;
         let colour = 0.9_f32;
         let wrong = to_linear(alpha * colour);

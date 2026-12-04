@@ -23,6 +23,9 @@ use smithay::utils::Transform;
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum IconSource {
     File(PathBuf),
+    /// A file whose coverage is kept and whose color is replaced by `rgba` (straight alpha), so a
+    /// monochrome icon follows the theme.
+    Tinted { path: PathBuf, rgba: [u8; 4] },
     /// Straight (non-premultiplied) RGBA.
     Raw { width: u32, height: u32, rgba: Vec<u8> },
 }
@@ -35,8 +38,44 @@ const MAX_PX: u32 = 512;
 
 static REGISTRY: Mutex<Option<HashMap<u64, Arc<IconSource>>>> = Mutex::new(None);
 
+#[derive(Default)]
+struct Textures {
+    map: HashMap<(u64, u32), (u64, Option<MemoryRenderBuffer>)>,
+    clock: u64,
+}
+
+impl Textures {
+    fn get(&mut self, key: (u64, u32)) -> Option<Option<MemoryRenderBuffer>> {
+        self.clock += 1;
+        let entry = self.map.get_mut(&key)?;
+        entry.0 = self.clock;
+        Some(entry.1.clone())
+    }
+
+    /// Full, it drops the half used least recently rather than every icon on screen.
+    fn insert(&mut self, key: (u64, u32), buffer: Option<MemoryRenderBuffer>) {
+        if self.map.len() >= CACHE_LIMIT {
+            let mut stamps: Vec<u64> = self.map.values().map(|v| v.0).collect();
+            let (_, cutoff, _) = stamps.select_nth_unstable(CACHE_LIMIT / 2);
+            let cutoff = *cutoff;
+            self.map.retain(|_, v| v.0 >= cutoff);
+        }
+        self.clock += 1;
+        self.map.insert(key, (self.clock, buffer));
+    }
+}
+
 thread_local! {
-    static TEXTURES: RefCell<HashMap<(u64, u32), Option<MemoryRenderBuffer>>> = RefCell::new(HashMap::new());
+    static TEXTURES: RefCell<Textures> = RefCell::new(Textures::default());
+    /// Keys whose file already failed to load, so each is reported once.
+    static WARNED: RefCell<std::collections::HashSet<u64>> = RefCell::new(Default::default());
+}
+
+fn warn_once(key: u64, source: Option<&IconSource>) {
+    let Some(IconSource::File(path) | IconSource::Tinted { path, .. }) = source else { return };
+    if WARNED.with_borrow_mut(|w| w.insert(key)) {
+        tracing::warn!("bar icon {} could not be loaded; drawing nothing", path.display());
+    }
 }
 
 /// Stores `source` and returns the key an `ItemKind::Icon` names it by. The
@@ -66,10 +105,15 @@ fn source(key: u64) -> Option<Arc<IconSource>> {
 pub(crate) fn texture(key: u64, px: u32) -> Option<MemoryRenderBuffer> {
     let px = px.clamp(1, MAX_PX);
     TEXTURES.with_borrow_mut(|cache| {
-        if let Some(hit) = cache.get(&(key, px)) {
-            return hit.clone();
+        if let Some(hit) = cache.get((key, px)) {
+            return hit;
         }
-        let buffer = source(key).and_then(|s| rasterize(&s, px)).map(|bgra| {
+        let src = source(key);
+        let bgra = src.as_deref().and_then(|s| rasterize(s, px));
+        if bgra.is_none() {
+            warn_once(key, src.as_deref());
+        }
+        let buffer = bgra.map(|bgra| {
             MemoryRenderBuffer::from_memory(
                 MemoryBuffer::from_slice(&bgra, Fourcc::Argb8888, (px as i32, px as i32)),
                 1,
@@ -77,9 +121,6 @@ pub(crate) fn texture(key: u64, px: u32) -> Option<MemoryRenderBuffer> {
                 None,
             )
         });
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
-        }
         cache.insert((key, px), buffer.clone());
         buffer
     })
@@ -88,7 +129,7 @@ pub(crate) fn texture(key: u64, px: u32) -> Option<MemoryRenderBuffer> {
 /// Premultiplied Argb8888 (little-endian B, G, R, A) pixels, `px` square.
 fn rasterize(source: &IconSource, px: u32) -> Option<Vec<u8>> {
     let premultiplied_rgba = match source {
-        IconSource::File(path) => {
+        IconSource::File(path) | IconSource::Tinted { path, .. } => {
             let data = std::fs::read(path).ok()?;
             let svg = path
                 .extension()
@@ -106,7 +147,23 @@ fn rasterize(source: &IconSource, px: u32) -> Option<Vec<u8>> {
             fit(premultiply(img), px)
         }
     };
+    let premultiplied_rgba = match source {
+        IconSource::Tinted { rgba, .. } => tint(premultiplied_rgba, *rgba),
+        _ => premultiplied_rgba,
+    };
     Some(rgba_to_argb8888(&premultiplied_rgba))
+}
+
+/// Replaces the color of premultiplied pixels with `color`, keeping their coverage.
+pub(crate) fn tint(mut premultiplied: Vec<u8>, color: [u8; 4]) -> Vec<u8> {
+    for p in premultiplied.chunks_exact_mut(4) {
+        let a = p[3] as u32 * color[3] as u32 / 255;
+        for i in 0..3 {
+            p[i] = (color[i] as u32 * a / 255) as u8;
+        }
+        p[3] = a as u8;
+    }
+    premultiplied
 }
 
 fn rasterize_svg(data: &[u8], px: u32) -> Option<Vec<u8>> {
