@@ -2213,7 +2213,14 @@ fn render_surface(
         // exactly and there is no per-run program swap to partition for);
         // otherwise one SDR decode is installed for the whole pass.
         let hdr_elements = if has_hdr_content {
-            gather_hdr_composite_elements(state, renderer, &surface.output, 1.0, sdr_tonemap)
+            gather_hdr_composite_elements(
+                state,
+                renderer,
+                &surface.output,
+                1.0,
+                sdr_tonemap,
+                fullscreen_kind.is_some(),
+            )
         } else {
             build_sdr_elements(
                 state,
@@ -2639,6 +2646,7 @@ fn gather_hdr_composite_elements<'a>(
     output: &Output,
     scale: f64,
     wallpaper_sdr_tonemap: bool,
+    suppress_chrome: bool,
 ) -> Vec<RubixRenderElement<RubixRenderer<'a>>> {
     // Compiled once, before anything below borrows the renderer again.
     // `None` means rounding is off or its shaders failed to build -- on this
@@ -2667,9 +2675,7 @@ fn gather_hdr_composite_elements<'a>(
             include_wallpaper: true,
             cursor: crate::compose::CursorMode::OutputLocal,
             include_tweens: true,
-            // No fullscreen suppression on this pass today -- exclusive
-            // fullscreen takes the direct-scanout path instead.
-            suppress_chrome: false,
+            suppress_chrome,
         },
     );
     crate::decoration::prune_ring_cache(state);
