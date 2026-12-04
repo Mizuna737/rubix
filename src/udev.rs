@@ -302,6 +302,8 @@ pub(crate) struct SurfaceData {
     /// Used only to detect the moment fullscreen goes away, to arm
     /// `fullscreen_gone_at` below.
     applied_connector_fullscreen: bool,
+    /// Decode kind of the fullscreen scanout target last frame, to log changes.
+    last_fullscreen_kind: Option<DecodeKind>,
     /// When the last exclusive-fullscreen window stopped owning this output.
     /// `None` while one is up, or once the settle window has been consumed.
     /// Colour-state changes are held off until this is `FULLSCREEN_COLOR_SETTLE`
@@ -1400,6 +1402,7 @@ fn connector_connected(
             hdr_last_nits: None,
             applied_connector_hdr: None,
             applied_connector_fullscreen: false,
+            last_fullscreen_kind: None,
             fullscreen_gone_at: None,
             color_state_deferred: false,
             color_state_failures: 0,
@@ -2020,6 +2023,15 @@ fn render_surface(
     // suppression, chrome clearing, connector color state, and the HDR
     // composite bypass below.
     let fullscreen_kind = fullscreen_scanout_target(state, &surface.output, surface.hdr_capable);
+    if fullscreen_kind != surface.last_fullscreen_kind {
+        tracing::info!(
+            "fullscreen decode kind on {}: {:?} -> {:?}",
+            surface.output.name(),
+            surface.last_fullscreen_kind,
+            fullscreen_kind,
+        );
+        surface.last_fullscreen_kind = fullscreen_kind;
+    }
 
     // An SDR output showing HDR content is the same problem a capture has: the
     // destination is 8-bit sRGB with no linear working space to convert in, so
