@@ -21,7 +21,7 @@ use smithay::reexports::wayland_protocols::wp::color_management::v1::server::wp_
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
 use smithay::wayland::color::management::{
-    get_surface_description, Chromaticities, ColorManagementHandler,
+    Chromaticities, ColorManagementHandler, ColorManagementSurfaceCachedState,
     ColorManagementState, Feature, ImageDescription, Primaries, PrimariesOption, TransferFunction,
 };
 
@@ -114,8 +114,15 @@ fn tree_description(surface: &WlSurface) -> Option<ImageDescription> {
         surface,
         (),
         |_, _, _| TraversalAction::DoChildren(()),
-        |sub, _, _| {
-            if let (Some(desc), _) = get_surface_description(sub) {
+        // Read the cached state the traversal already holds: get_surface_description
+        // would re-lock this surface's states and deadlock the main loop.
+        |_, states, _| {
+            let current = states
+                .cached_state
+                .get::<ColorManagementSurfaceCachedState>()
+                .current()
+                .description;
+            if let Some(desc) = current {
                 let found_is_hdr = found.is_some_and(|f| decode_kind_hdr(&f));
                 if found.is_none() || (decode_kind_hdr(&desc) && !found_is_hdr) {
                     found = Some(desc);
