@@ -108,5 +108,5 @@ smallvec = "1"
 # The pin is a fixed rev, bumped deliberately -- not tracked. Do not switch this to a
 # branch: a branch moves under anyone who cloned earlier, which defeats the point.
 [patch.crates-io]
-smithay = { git = "https://github.com/Mizuna737/smithay.git", rev = "f2cada559a91050ba1095c30e1d5f46af1eda397" }
-smithay-drm-extras = { git = "https://github.com/Mizuna737/smithay.git", rev = "f2cada559a91050ba1095c30e1d5f46af1eda397" }
+smithay = { git = "https://github.com/Mizuna737/smithay.git", rev = "cd86aeff5587f56894c642a3aa34f9314c8e77e8" }
+smithay-drm-extras = { git = "https://github.com/Mizuna737/smithay.git", rev = "cd86aeff5587f56894c642a3aa34f9314c8e77e8" }
