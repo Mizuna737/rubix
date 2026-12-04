@@ -134,6 +134,36 @@ fn tree_description(surface: &WlSurface) -> Option<ImageDescription> {
     found
 }
 
+/// Whether the surfaces of one tree resolve to different decode kinds (an
+/// untagged root under a tagged subsurface, as Wine presents a game). Such a
+/// window cannot be handed to a plane as-is: the root would be scanned out
+/// unconverted next to a composited remainder.
+pub fn surface_tree_mixed_decode(surface: &WlSurface) -> bool {
+    let mut first: Option<DecodeKind> = None;
+    let mut mixed = false;
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        // Same reason as `tree_description`: use the traversal's own `states`.
+        |_, states, _| {
+            let description = states
+                .cached_state
+                .get::<ColorManagementSurfaceCachedState>()
+                .current()
+                .description;
+            let kind = decode_kind_for(description);
+            match first {
+                None => first = Some(kind),
+                Some(k) if k != kind => mixed = true,
+                Some(_) => {}
+            }
+        },
+        |_, _, _| true,
+    );
+    mixed
+}
+
 fn decode_kind_hdr(desc: &ImageDescription) -> bool {
     desc.windows_scrgb || desc.windows_bt2100 || desc.transfer == TransferFunction::St2084Pq
 }

@@ -2208,8 +2208,15 @@ fn render_surface(
     //                   would misrender badly. It MUST go through decode+encode.
     //   - Sdr under KeepHdr -> connector stays PQ but the buffer is sRGB: same, it MUST go
     //                   through decode+encode.
+    //   - HdrPq with mixed-kind surfaces (Wine: untagged root + tagged Vulkan
+    //                   subsurface) -> the untagged root would reach a plane of a PQ
+    //                   connector unconverted, beside a composited remainder (black
+    //                   screen). Composite the whole window instead.
+    let mixed_tree = fullscreen_kind.is_some()
+        && fullscreen_candidate_surface(state, &surface.output)
+            .is_some_and(|s| crate::color_management::surface_tree_mixed_decode(&s));
     let fullscreen_needs_conversion =
-        matches!(fullscreen_kind, Some(DecodeKind::WindowsScrgb)) || keep_hdr_for_sdr;
+        matches!(fullscreen_kind, Some(DecodeKind::WindowsScrgb)) || keep_hdr_for_sdr || mixed_tree;
     if surface.hdr && (fullscreen_kind.is_none() || fullscreen_needs_conversion) {
         // `DrmOutput::render_frame` cannot say whether anything changed on this
         // path: it only ever sees the finished offscreen as one texture
@@ -2224,6 +2231,19 @@ fn render_surface(
         // (each draws through its own `RoundedElement`, so z-order is kept
         // exactly and there is no per-run program swap to partition for);
         // otherwise one SDR decode is installed for the whole pass.
+        if fullscreen_kind.is_some() {
+            let candidate = fullscreen_candidate_id(state, &surface.output);
+            if surface.last_scanout_promoted != Some(false)
+                || surface.last_scanout_candidate != candidate
+            {
+                surface.last_scanout_promoted = Some(false);
+                surface.last_scanout_candidate = candidate;
+                tracing::info!(
+                    "direct-scanout on {}: promoted = false (composited: fullscreen = {fullscreen_kind:?}, mixed surface kinds = {mixed_tree}, keep_hdr_for_sdr = {keep_hdr_for_sdr})",
+                    surface.output.name(),
+                );
+            }
+        }
         let hdr_elements = if has_hdr_content {
             gather_hdr_composite_elements(
                 state,
@@ -2331,7 +2351,7 @@ fn render_surface(
     // the intended outcome. Granting it on ordinary desktop frames would let any
     // client's format reconfigure the plane -- churn for no gain, since a
     // multi-window desktop composites regardless.
-    let frame_flags = if keep_hdr_for_sdr {
+    let frame_flags = if keep_hdr_for_sdr || (surface.hdr && fullscreen_needs_conversion) {
         // Only reached when the HDR composite failed this frame. The connector is PQ, so
         // an sRGB buffer on a plane would be misread; only the cursor plane is safe.
         FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
