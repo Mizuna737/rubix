@@ -44,7 +44,7 @@ use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Buffer as _, Fourcc, Modifier};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
-use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement};
+use smithay::backend::drm::compositor::{FrameError, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::{
     Colorspace, ConnectorColorState, DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata,
     DrmEventTime, DrmNode,
@@ -88,7 +88,7 @@ use smithay::wayland::seat::WaylandFocus;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
 use smithay::reexports::drm::control::{connector, crtc, Device as ControlDevice, ModeTypeFlags};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use smithay::reexports::drm::Device as BaseDrmDevice;
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
@@ -201,6 +201,9 @@ pub(crate) struct UdevData {
     /// pending" -- the latter is a fresh, working backend and must not be
     /// torn down a second time.
     next_device_generation: u64,
+    /// Seat fds whose `Session::close` was deferred because something still
+    /// held a clone when `device_removed` ran. Retried by `release_seat_fd`.
+    stale_seat_fds: Vec<DeviceFd>,
 }
 
 /// Per-DRM-device state: the output manager (owns the DRM device + allocator),
@@ -226,6 +229,10 @@ pub(crate) struct BackendData {
     /// Stamped from `UdevData::next_device_generation` at `device_added`.
     /// See that field's doc comment.
     generation: u64,
+    /// The fd the seat session handed out for this device. Held only so
+    /// `device_removed` can give it back via `Session::close` once every other
+    /// clone is gone; see `release_seat_fd`.
+    session_fd: DeviceFd,
 }
 
 /// Per-CRTC (per-monitor) state: the smithay `Output`, its global, and the
@@ -318,6 +325,9 @@ pub(crate) struct SurfaceData {
     /// When `render` last ran for this output; paces `nudge_paced` so a client
     /// re-committing from its frame callback cannot spin the pipeline.
     last_render: Instant,
+    /// Ongoing run of transient (non-context-loss) render failures on this
+    /// output; see `transient_failure_step`.
+    transient_failures: Option<TransientStreak>,
     /// When a flip was last queued and not yet acked by its VBlank. The VBlank
     /// renders again by itself, so a content nudge arriving meanwhile is redundant.
     flip_pending_since: Option<Instant>,
@@ -514,6 +524,7 @@ pub fn init_udev(
         loop_handle: event_loop.handle(),
         active: true,
         next_device_generation: 0,
+        stale_seat_fds: Vec::new(),
     }));
 
     // Give `RubixState` a handle back into the renderer, so `DmabufHandler::dmabuf_imported`
@@ -700,7 +711,9 @@ fn device_added(
         path,
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
     )?;
-    let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    release_stale_seat_fds(udev_data);
+    let session_fd = DeviceFd::from(fd);
+    let fd = DrmDeviceFd::new(session_fd.clone());
 
     let (drm, drm_notifier) = DrmDevice::new(fd.clone(), true)?;
     let gbm = GbmDevice::new(fd)?;
@@ -792,6 +805,7 @@ fn device_added(
             registration_token,
             path: path.to_path_buf(),
             generation,
+            session_fd,
         },
     );
 
@@ -898,9 +912,48 @@ fn device_removed(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: Drm
     let mut guard = udev.borrow_mut();
     let udev_data = &mut *guard;
     if let Some(backend) = udev_data.backends.remove(&node) {
-        udev_data.gpus.as_mut().remove_node(&backend.render_node);
-        udev_data.loop_handle.remove(backend.registration_token);
+        let render_node = backend.render_node;
+        let token = backend.registration_token;
+        let session_fd = backend.session_fd.clone();
+        // Drop the DRM/GBM/allocator clones of the fd before trying to hand it
+        // back to the seat.
+        drop(backend);
+        udev_data.gpus.as_mut().remove_node(&render_node);
+        udev_data.loop_handle.remove(token);
+        release_seat_fd(udev_data, session_fd);
         tracing::info!("removed DRM device {node}");
+    }
+}
+
+/// Hand a DRM device fd back to the seat session.
+///
+/// `LibSeatSession::open` records the libseat device in a map keyed by raw fd,
+/// and only `Session::close` releases it with seatd/logind -- merely dropping
+/// the fd does not. Without this, the seat still considers the device open by
+/// this client, so reopening the same path (`device_added` during context-loss
+/// recovery) fails with EINVAL until the process restarts.
+///
+/// `Session::close` needs the sole owner of the fd, so it only runs once every
+/// other clone (DrmDevice, GBM, EGL display, renderer) has dropped; otherwise
+/// the fd is parked in `stale_seat_fds` and retried.
+fn release_seat_fd(udev_data: &mut UdevData, fd: DeviceFd) {
+    let owned: Result<OwnedFd, DeviceFd> = fd.try_into();
+    match owned {
+        Ok(owned) => {
+            if let Err(e) = udev_data.session.close(owned) {
+                tracing::warn!("failed to release DRM device fd to the seat: {e}");
+            }
+        }
+        Err(fd) => {
+            tracing::warn!("DRM device fd is still referenced elsewhere; deferring seat release");
+            udev_data.stale_seat_fds.push(fd);
+        }
+    }
+}
+
+fn release_stale_seat_fds(udev_data: &mut UdevData) {
+    for fd in std::mem::take(&mut udev_data.stale_seat_fds) {
+        release_seat_fd(udev_data, fd);
     }
 }
 
@@ -975,8 +1028,9 @@ fn recover_from_context_loss(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState
                 tracing::error!(
                     "context-loss recovery for {node} gave up after {} attempts: {e}. \
                      The GPU is not recoverable without a reboot. The compositor is \
-                     still running and input still works -- press the key bound to \
-                     Quit to exit cleanly to a TTY.",
+                     still running and input still works -- invoke the RecoverGpu \
+                     action (over the IPC socket or a binding) to try again, or press \
+                     the key bound to Quit to exit cleanly to a TTY.",
                     data.gpu_recovery_failures,
                 );
                 // Deliberately no `schedule_gpu_recovery` here: giving up must not
@@ -1003,6 +1057,89 @@ fn recover_from_context_loss(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState
             schedule_gpu_recovery(udev, node, delay);
         }
     }
+}
+
+/// How long transient render failures may persist before the device is
+/// rebuilt anyway.
+const TRANSIENT_REBUILD_AFTER: Duration = Duration::from_secs(10);
+const TRANSIENT_LOG_EVERY: Duration = Duration::from_secs(5);
+
+/// A run of consecutive transient render failures on one output.
+#[derive(Debug, Clone, Copy)]
+struct TransientStreak {
+    since: Instant,
+    last_logged: Instant,
+    count: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TransientVerdict {
+    Retry { delay: Duration, log: bool },
+    Rebuild,
+}
+
+/// Account one more transient failure: retry delay (100ms doubling to 1s), and
+/// whether to log it (first of the streak, then every `TRANSIENT_LOG_EVERY`).
+/// `Rebuild` once the streak has outlasted `TRANSIENT_REBUILD_AFTER`.
+fn transient_failure_step(streak: &mut Option<TransientStreak>, now: Instant) -> TransientVerdict {
+    let first = streak.is_none();
+    let s = streak.get_or_insert(TransientStreak { since: now, last_logged: now, count: 0 });
+    s.count = s.count.saturating_add(1);
+    if now.duration_since(s.since) >= TRANSIENT_REBUILD_AFTER {
+        return TransientVerdict::Rebuild;
+    }
+    let log = first || now.duration_since(s.last_logged) >= TRANSIENT_LOG_EVERY;
+    if log {
+        s.last_logged = now;
+    }
+    let delay = Duration::from_millis(100u64 << (s.count - 1).min(4)).min(Duration::from_secs(1));
+    TransientVerdict::Retry { delay, log }
+}
+
+/// `FrameError` -> `SwapBuffersError`, except that buffer allocation / dmabuf
+/// export / framebuffer export failures are transient. Smithay maps them to
+/// `ContextLost`, but a GBM allocation failing under VRAM pressure leaves the
+/// EGL context intact, and a rebuild would only allocate more.
+fn classify_frame_error<A, B, F>(err: FrameError<A, B, F>) -> SwapBuffersError
+where
+    A: std::error::Error + Send + Sync + 'static,
+    B: std::error::Error + Send + Sync + 'static,
+    F: std::error::Error + Send + Sync + 'static,
+{
+    match err {
+        FrameError::Allocator(e) => SwapBuffersError::TemporaryFailure(Box::new(e)),
+        FrameError::AsDmabufError(e) => SwapBuffersError::TemporaryFailure(Box::new(e)),
+        FrameError::FramebufferExport(e) => SwapBuffersError::TemporaryFailure(Box::new(e)),
+        other => other.into(),
+    }
+}
+
+/// The `RecoverGpu` action: re-arm context-loss recovery by hand. Resets the
+/// failure count; if recovery had given up it is rescheduled immediately, and
+/// if none was pending the first backend is rebuilt. A retry already in flight
+/// is left alone (a second timer would double every later retry).
+pub(crate) fn recover_gpu(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState) {
+    let exhausted = data.pending_gpu_recovery.is_some()
+        && crate::state::gpu_recovery_exhausted(data.gpu_recovery_failures, GPU_RECOVERY_ATTEMPT_LIMIT);
+    data.gpu_recovery_failures = 0;
+    let node = match &data.pending_gpu_recovery {
+        Some((node, _, _)) if exhausted => *node,
+        Some(_) => {
+            tracing::info!("RecoverGpu: a recovery attempt is already in flight");
+            return;
+        }
+        None => {
+            let guard = udev.borrow();
+            let Some((node, backend)) = guard.backends.iter().min_by_key(|(n, _)| n.dev_id()) else {
+                tracing::warn!("RecoverGpu: no GPU backend to recover");
+                return;
+            };
+            data.pending_gpu_recovery = Some((*node, backend.path.clone(), backend.generation));
+            *node
+        }
+    };
+    tracing::info!("RecoverGpu: re-arming recovery for {node}");
+    schedule_gpu_recovery(udev, node, Duration::ZERO);
 }
 
 /// Backoff delay for the Nth (1-indexed) consecutive context-loss recovery
@@ -1243,6 +1380,7 @@ fn connector_connected(
             color_state_failures: 0,
             color_state_failed_for: None,
             last_render: Instant::now(),
+            transient_failures: None,
             flip_pending_since: None,
             power_off: false,
             presented_once: false,
@@ -1650,6 +1788,18 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     let mut trigger_recovery = false;
     let mut heartbeat = false;
 
+    let mut retry_delay: Option<Duration> = None;
+
+    if !matches!(result, Err(_)) {
+        if let Some(streak) = surface.transient_failures.take() {
+            tracing::info!(
+                "render on {crtc:?} recovered after {} transient failures over {:?}",
+                streak.count,
+                streak.since.elapsed(),
+            );
+        }
+    }
+
     let reschedule = match result {
         Ok(true) => {
             // Damage submitted; the flip's VBlank will schedule the next frame.
@@ -1667,7 +1817,33 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
             false
         }
         Err(ref err) => {
-            if matches!(err, SwapBuffersError::ContextLost(_)) {
+            // A `TemporaryFailure` (including buffer-allocation failures, see
+            // `classify_frame_error`) keeps the device and retries with
+            // backoff; only a streak that outlasts `TRANSIENT_REBUILD_AFTER`
+            // is promoted to a rebuild, since the GL reset status is not
+            // queried to tell a genuinely dead context apart.
+            let mut lost = matches!(err, SwapBuffersError::ContextLost(_));
+            if matches!(err, SwapBuffersError::TemporaryFailure(_)) {
+                match transient_failure_step(&mut surface.transient_failures, Instant::now()) {
+                    TransientVerdict::Retry { delay, log } => {
+                        if log {
+                            let streak = surface.transient_failures.as_ref();
+                            tracing::warn!(
+                                "render error on {crtc:?}: {err} (transient, {} so far, retrying in {delay:?})",
+                                streak.map_or(0, |s| s.count),
+                            );
+                        }
+                        retry_delay = Some(delay);
+                    }
+                    TransientVerdict::Rebuild => {
+                        tracing::warn!(
+                            "render on {crtc:?} has failed transiently for over {TRANSIENT_REBUILD_AFTER:?}: {err} -- rebuilding {node}"
+                        );
+                        lost = true;
+                    }
+                }
+            }
+            if lost {
                 // The EGL context behind this device is gone -- a page-flip
                 // that took the context with it, a driver reset, a flaky
                 // panel dropping mid-modeset. Smithay's own error text says
@@ -1690,10 +1866,10 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
                 } else {
                     tracing::debug!("render error on {crtc:?}: {err} (recovery already pending)");
                 }
-            } else {
+            } else if !matches!(err, SwapBuffersError::TemporaryFailure(_)) {
                 tracing::warn!("render error on {crtc:?}: {err}");
             }
-            !matches!(err, SwapBuffersError::ContextLost(_))
+            !lost
         }
     };
 
@@ -1724,10 +1900,10 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
         // A window tween wants the next vblank; a border effect wants only its
         // own tick. When both are live the tween's rate wins, since it is
         // always the faster of the two.
-        let delay = if animating {
-            frame_duration
-        } else {
-            border_tick.unwrap_or(frame_duration)
+        let delay = match retry_delay {
+            Some(delay) => delay,
+            None if animating => frame_duration,
+            None => border_tick.unwrap_or(frame_duration),
         };
         schedule_render(udev, node, crtc, delay);
     }
@@ -2096,7 +2272,7 @@ fn render_surface(
         .render_frame(renderer, &elements, [0.1, 0.1, 0.1, 1.0], frame_flags)
         .map_err(|err| match err {
             smithay::backend::drm::compositor::RenderFrameError::PrepareFrame(e) => {
-                SwapBuffersError::from(e)
+                classify_frame_error(e)
             }
             smithay::backend::drm::compositor::RenderFrameError::RenderFrame(
                 OutputDamageTrackerError::Rendering(e),
@@ -2205,7 +2381,7 @@ fn render_surface(
     surface
         .drm_output
         .queue_frame(Some(feedback))
-        .map_err(Into::<SwapBuffersError>::into)?;
+        .map_err(classify_frame_error)?;
     Ok(true)
 }
 
@@ -3117,6 +3293,46 @@ mod sdr_tonemap_tests {
     #[test]
     fn sdr_output_without_hdr_content_is_untouched() {
         assert!(!sdr_tonemap_needed(false, false));
+    }
+}
+
+#[cfg(test)]
+mod transient_failure_tests {
+    use super::{transient_failure_step, TransientVerdict, TRANSIENT_REBUILD_AFTER};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn backoff_grows_to_one_second_and_logs_sparsely() {
+        let t0 = Instant::now();
+        let mut streak = None;
+        let mut delays = Vec::new();
+        let mut logs = 0;
+        for i in 0..7u64 {
+            match transient_failure_step(&mut streak, t0 + Duration::from_millis(i * 100)) {
+                TransientVerdict::Retry { delay, log } => {
+                    delays.push(delay.as_millis());
+                    logs += log as u32;
+                }
+                TransientVerdict::Rebuild => panic!("rebuilt too early"),
+            }
+        }
+        assert_eq!(delays, vec![100, 200, 400, 800, 1000, 1000, 1000]);
+        assert_eq!(logs, 1);
+    }
+
+    #[test]
+    fn periodic_log_and_rebuild_after_threshold() {
+        let t0 = Instant::now();
+        let mut streak = None;
+        transient_failure_step(&mut streak, t0);
+        assert!(matches!(
+            transient_failure_step(&mut streak, t0 + Duration::from_secs(5)),
+            TransientVerdict::Retry { log: true, .. }
+        ));
+        assert_eq!(
+            transient_failure_step(&mut streak, t0 + TRANSIENT_REBUILD_AFTER),
+            TransientVerdict::Rebuild
+        );
     }
 }
 

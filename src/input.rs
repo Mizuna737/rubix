@@ -116,6 +116,7 @@ pub enum NavAction {
     IncreaseSdrWhite,
     DecreaseSdrWhite,
     ToggleHdr,
+    RecoverGpu,        // retry GPU context-loss recovery after it gave up (or force a device rebuild)
     // Lock the focused window's effects: forces full opacity with no backdrop
     // blur/refraction regardless of decoration rules, and lets border rules
     // match on the lock for a distinct border. Per window, toggled again to
@@ -1740,6 +1741,11 @@ impl RubixState {
                 // toggle_hdr does its own render scheduling; don't also fall
                 // through to apply_layout for geometry it doesn't need.
                 self.toggle_hdr();
+            },
+            NavAction::RecoverGpu => {
+                if let Some(udev) = self.udev_handle.clone() {
+                    crate::udev::recover_gpu(&udev, self);
+                }
             },
             NavAction::ToggleEffectsLock => {
                 if let Some(id) = self.focused_window_id() {

@@ -106,6 +106,7 @@ pub(crate) const ACTIONS: &[(&str, Param)] = &[
     ("IncreaseSdrWhite", Param::None),
     ("DecreaseSdrWhite", Param::None),
     ("ToggleHdr", Param::None),
+    ("RecoverGpu", Param::None),
     ("ToggleEffectsLock", Param::None),
     ("ToggleMap", Param::None),
     ("MapCycle", Param::None),
@@ -136,7 +137,7 @@ pub(crate) fn param_of(action: &NavAction) -> Option<Param> {
         | FocusWindowRight | ToggleMaximize | ToggleStack | StackNext | StackPrev | StackNextWrapping
         | StackPrevWrapping | SwapWindow | MoveWindow | FocusFullscreen | ToggleFullscreen | RemoveWindow
         | ToggleFocusFollowsMouse | ToggleMouseFollowsFocus | IncreaseSdrWhite | DecreaseSdrWhite | ToggleHdr
-        | ToggleEffectsLock | ToggleMap | MapCycle | MapCycleBack | ToggleLearn | NoOp => Some(Param::None),
+        | RecoverGpu        | ToggleEffectsLock | ToggleMap | MapCycle | MapCycleBack | ToggleLearn | NoOp => Some(Param::None),
     }
 }
 
