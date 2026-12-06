@@ -107,6 +107,7 @@ impl XdgShellHandler for RubixState {
 
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        self.lock_adopt_popup(&surface);
         self.unconstrain_popup(&surface);
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
@@ -320,6 +321,9 @@ impl RubixState {
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
             return;
         };
+        if self.unconstrain_lock_popup(popup, &root) {
+            return;
+        }
         let Some(window) = self
             .space
             .elements()

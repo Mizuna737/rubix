@@ -32,7 +32,7 @@ use smithay::backend::renderer::element::surface::{
 use smithay::backend::renderer::element::{Kind, RenderElement};
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::desktop::utils::{send_frames_surface_tree, under_from_surface_tree};
-use smithay::desktop::WindowSurfaceType;
+use smithay::desktop::{PopupKind, PopupManager, WindowSurfaceType};
 use smithay::input::keyboard::{FilterResult, Keycode};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent};
 use smithay::output::Output;
@@ -40,7 +40,7 @@ use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_se
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
-use smithay::utils::{Logical, Physical, Point, Scale, Size, SERIAL_COUNTER};
+use smithay::utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, SERIAL_COUNTER};
 use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
@@ -413,8 +413,50 @@ impl RubixState {
         let output = self.output_at(pos)?;
         let geo = self.space.output_geometry(&output)?;
         let surface = self.session_lock.surface_for(&output)?;
+        // Popups sit above the lock surface, topmost first.
+        for (popup, offset) in lock_popups(surface.wl_surface()).into_iter().rev() {
+            let origin = geo.loc + offset - popup.geometry().loc;
+            if let Some((s, loc)) = under_from_surface_tree(popup.wl_surface(), pos, origin, WindowSurfaceType::ALL) {
+                return Some((s, loc.to_f64()));
+            }
+        }
         under_from_surface_tree(surface.wl_surface(), pos, geo.loc, WindowSurfaceType::ALL)
             .map(|(s, loc)| (s, loc.to_f64()))
+    }
+
+    /// A popup with no parent yet, opened by the locker while locked, hangs off
+    /// the lock surface: ext-session-lock surfaces have no xdg_surface for the
+    /// client to name as parent. Called before the popup is tracked.
+    pub(crate) fn lock_adopt_popup(&self, popup: &smithay::wayland::shell::xdg::PopupSurface) {
+        if !self.session_lock.is_locked() || popup.get_parent_surface().is_some() {
+            return;
+        }
+        let locker_client = self.session_lock.book.locker().and_then(|l| l.client());
+        if locker_client.is_none() || popup.wl_surface().client() != locker_client {
+            return;
+        }
+        let Some(parent) = self.lock_focus_surface() else { return };
+        smithay::wayland::compositor::with_states(popup.wl_surface(), |states| {
+            if let Some(data) = states.data_map.get::<smithay::wayland::shell::xdg::XdgPopupSurfaceData>() {
+                data.lock().unwrap().parent = Some(parent);
+            }
+        });
+    }
+
+    /// Place a popup rooted on a lock surface inside that surface's output.
+    /// Returns false when `root` is not a lock surface.
+    pub(crate) fn unconstrain_lock_popup(&self, popup: &smithay::wayland::shell::xdg::PopupSurface, root: &WlSurface) -> bool {
+        let Some((output, _)) = self.session_lock.surfaces.iter().find(|(_, s)| s.wl_surface() == root) else {
+            return false;
+        };
+        let Some(geo) = self.space.output_geometry(output) else { return true };
+        // Resolved outside with_pending_state: see the deadlock note in unconstrain_popup.
+        let coords = smithay::desktop::get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
+        let target = Rectangle::<i32, Logical>::new(Point::from((0, 0)) - coords, geo.size);
+        popup.with_pending_state(|state| {
+            state.geometry = state.positioner.get_unconstrained_geometry(target);
+        });
+        true
     }
 
     /// One key edge while locked: VT switching is the only thing the
@@ -528,13 +570,23 @@ impl RubixState {
     }
 }
 
+/// Live popups rooted on `root`, parents before children, with their offset
+/// from the root's origin.
+fn lock_popups(root: &WlSurface) -> Vec<(PopupKind, Point<i32, Logical>)> {
+    PopupManager::popups_for_surface(root).filter(|(p, _)| p.alive()).collect()
+}
+
 /// Frame callbacks for this output's lock surface, so the locker can animate
 /// (swaylock redraws its indicator on frame callbacks).
 pub(crate) fn send_lock_frames(state: &RubixState, output: &Output, elapsed: std::time::Duration) {
     if let Some(surface) = state.session_lock.surface_for(output) {
-        send_frames_surface_tree(surface.wl_surface(), output, elapsed, Some(std::time::Duration::ZERO), |_, _| {
-            Some(output.clone())
-        });
+        let surfaces = std::iter::once(surface.wl_surface().clone())
+            .chain(lock_popups(surface.wl_surface()).into_iter().map(|(p, _)| p.wl_surface().clone()));
+        for surface in surfaces {
+            send_frames_surface_tree(&surface, output, elapsed, Some(std::time::Duration::ZERO), |_, _| {
+                Some(output.clone())
+            });
+        }
     }
 }
 
@@ -599,33 +651,42 @@ where
     elements.extend(crate::compose::wrap_chrome(cursor, &opts.wrap, opts.scale, state.sdr_white_nits));
 
     if let Some(lock_surface) = state.session_lock.surface_for(output) {
-        let surface = lock_surface.wl_surface();
-        let elems: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
-            renderer,
-            surface,
-            (0, 0),
-            Scale::from(opts.scale),
-            1.0,
-            Kind::Unspecified,
-        );
-        for e in elems {
-            elements.push(match &opts.wrap {
-                WrapMode::Sdr { tonemap: true } => {
-                    crate::rounding::tonemap_sdr_element(renderer, surface, e, opts.scale, state.sdr_white_nits)
-                }
-                WrapMode::Sdr { tonemap: false } | WrapMode::HdrComposite { round: None, .. } => {
-                    RubixRenderElement::Surface(e)
-                }
-                WrapMode::HdrComposite { round: Some(shaders), .. } => {
-                    RubixRenderElement::Rounded(crate::rounding::RoundedElement::with_program(
-                        e,
-                        shaders,
-                        crate::rounding::RoundMode::Decode(crate::color_management::surface_decode_kind(surface)),
-                        Scale::from(opts.scale),
-                        state.sdr_white_nits,
-                    ))
-                }
-            });
+        let root = lock_surface.wl_surface();
+        // Topmost popup first, then the lock surface itself.
+        let mut layers: Vec<(WlSurface, Point<i32, Logical>)> = lock_popups(root)
+            .into_iter()
+            .rev()
+            .map(|(p, offset)| (p.wl_surface().clone(), offset - p.geometry().loc))
+            .collect();
+        layers.push((root.clone(), Point::from((0, 0))));
+        for (surface, loc) in &layers {
+            let elems: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+                renderer,
+                surface,
+                loc.to_physical_precise_round(opts.scale),
+                Scale::from(opts.scale),
+                1.0,
+                Kind::Unspecified,
+            );
+            for e in elems {
+                elements.push(match &opts.wrap {
+                    WrapMode::Sdr { tonemap: true } => {
+                        crate::rounding::tonemap_sdr_element(renderer, surface, e, opts.scale, state.sdr_white_nits)
+                    }
+                    WrapMode::Sdr { tonemap: false } | WrapMode::HdrComposite { round: None, .. } => {
+                        RubixRenderElement::Surface(e)
+                    }
+                    WrapMode::HdrComposite { round: Some(shaders), .. } => {
+                        RubixRenderElement::Rounded(crate::rounding::RoundedElement::with_program(
+                            e,
+                            shaders,
+                            crate::rounding::RoundMode::Decode(crate::color_management::surface_decode_kind(surface)),
+                            Scale::from(opts.scale),
+                            state.sdr_white_nits,
+                        ))
+                    }
+                });
+            }
         }
     }
 
