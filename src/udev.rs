@@ -203,7 +203,7 @@ pub(crate) struct UdevData {
     next_device_generation: u64,
     /// Seat fds whose `Session::close` was deferred because something still
     /// held a clone when `device_removed` ran. Retried by `release_seat_fd`.
-    stale_seat_fds: Vec<DeviceFd>,
+    stale_seat_fds: Vec<(PathBuf, DeviceFd)>,
 }
 
 /// Per-DRM-device state: the output manager (owns the DRM device + allocator),
@@ -302,6 +302,8 @@ pub(crate) struct SurfaceData {
     /// Used only to detect the moment fullscreen goes away, to arm
     /// `fullscreen_gone_at` below.
     applied_connector_fullscreen: bool,
+    /// Decode kind of the fullscreen scanout target last frame, to log changes.
+    last_fullscreen_kind: Option<DecodeKind>,
     /// When the last exclusive-fullscreen window stopped owning this output.
     /// `None` while one is up, or once the settle window has been consumed.
     /// Colour-state changes are held off until this is `FULLSCREEN_COLOR_SETTLE`
@@ -331,6 +333,12 @@ pub(crate) struct SurfaceData {
     /// When a flip was last queued and not yet acked by its VBlank. The VBlank
     /// renders again by itself, so a content nudge arriving meanwhile is redundant.
     flip_pending_since: Option<Instant>,
+    /// The armed `FLIP_WATCHDOG` timer for this output, if any. At most one at a time;
+    /// it re-arms itself while a flip is still pending when it fires.
+    flip_watchdog: Option<RegistrationToken>,
+    /// Consecutive watchdog firings with no completed flip in between. Reset by a VBlank
+    /// that acks a frame; reaching `FLIP_STALLS_BEFORE_REBUILD` escalates to a device rebuild.
+    flip_stalls: u32,
     /// Authoritative per-output screen power state (Phase 3 -- was a single
     /// `RubixState::screen_off` global in Phase 1, moved here so one output
     /// can be off while another stays lit). `true` = CRTC atomically disabled
@@ -707,12 +715,24 @@ fn device_added(
     let udev_data = &mut *guard;
 
     // Open the device fd through the session (so VT-switch can revoke it).
-    let fd = udev_data.session.open(
+    release_stale_seat_fds(udev_data);
+    let opened = udev_data.session.open(
         path,
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
-    )?;
-    release_stale_seat_fds(udev_data);
-    let session_fd = DeviceFd::from(fd);
+    );
+    let session_fd = match opened {
+        Ok(fd) => DeviceFd::from(fd),
+        // The seat refuses a second open of a device it still counts as ours. When a
+        // previous teardown could not give the fd back, that fd is still open and valid:
+        // adopt it rather than leave the GPU unrecoverable.
+        Err(e) => match udev_data.stale_seat_fds.iter().position(|(p, _)| p == path) {
+            Some(i) => {
+                tracing::warn!("seat refused to reopen {}: {e}; reusing the fd it still holds", path.display());
+                udev_data.stale_seat_fds.swap_remove(i).1
+            }
+            None => return Err(e.into()),
+        },
+    };
     let fd = DrmDeviceFd::new(session_fd.clone());
 
     let (drm, drm_notifier) = DrmDevice::new(fd.clone(), true)?;
@@ -915,12 +935,19 @@ fn device_removed(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: Drm
         let render_node = backend.render_node;
         let token = backend.registration_token;
         let session_fd = backend.session_fd.clone();
+        let path = backend.path.clone();
         // Drop the DRM/GBM/allocator clones of the fd before trying to hand it
         // back to the seat.
         drop(backend);
         udev_data.gpus.as_mut().remove_node(&render_node);
+        // `remove_node` only flags the manager for re-enumeration; the GlesRenderer it
+        // enumerated (whose EGLDisplay owns a GbmDevice, hence an fd clone) stays alive in
+        // `GpuManager::devices` until something enumerates again. Do it now.
+        if let Err(e) = udev_data.gpus.devices() {
+            tracing::warn!("failed to drop the renderer for {render_node}: {e}");
+        }
         udev_data.loop_handle.remove(token);
-        release_seat_fd(udev_data, session_fd);
+        release_seat_fd(udev_data, path, session_fd);
         tracing::info!("removed DRM device {node}");
     }
 }
@@ -936,7 +963,7 @@ fn device_removed(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: Drm
 /// `Session::close` needs the sole owner of the fd, so it only runs once every
 /// other clone (DrmDevice, GBM, EGL display, renderer) has dropped; otherwise
 /// the fd is parked in `stale_seat_fds` and retried.
-fn release_seat_fd(udev_data: &mut UdevData, fd: DeviceFd) {
+fn release_seat_fd(udev_data: &mut UdevData, path: PathBuf, fd: DeviceFd) {
     let owned: Result<OwnedFd, DeviceFd> = fd.try_into();
     match owned {
         Ok(owned) => {
@@ -946,14 +973,14 @@ fn release_seat_fd(udev_data: &mut UdevData, fd: DeviceFd) {
         }
         Err(fd) => {
             tracing::warn!("DRM device fd is still referenced elsewhere; deferring seat release");
-            udev_data.stale_seat_fds.push(fd);
+            udev_data.stale_seat_fds.push((path, fd));
         }
     }
 }
 
 fn release_stale_seat_fds(udev_data: &mut UdevData) {
-    for fd in std::mem::take(&mut udev_data.stale_seat_fds) {
-        release_seat_fd(udev_data, fd);
+    for (path, fd) in std::mem::take(&mut udev_data.stale_seat_fds) {
+        release_seat_fd(udev_data, path, fd);
     }
 }
 
@@ -1375,6 +1402,7 @@ fn connector_connected(
             hdr_last_nits: None,
             applied_connector_hdr: None,
             applied_connector_fullscreen: false,
+            last_fullscreen_kind: None,
             fullscreen_gone_at: None,
             color_state_deferred: false,
             color_state_failures: 0,
@@ -1382,6 +1410,8 @@ fn connector_connected(
             last_render: Instant::now(),
             transient_failures: None,
             flip_pending_since: None,
+            flip_watchdog: None,
+            flip_stalls: 0,
             power_off: false,
             presented_once: false,
             last_scanout_promoted: None,
@@ -1658,10 +1688,11 @@ fn connector_disconnected(
     crtc: crtc::Handle,
 ) {
     let mut guard = udev.borrow_mut();
+    let loop_handle = guard.loop_handle.clone();
     let Some(backend) = guard.backends.get_mut(&node) else {
         return;
     };
-    let Some(surface) = backend.surfaces.remove(&crtc) else {
+    let Some(mut surface) = backend.surfaces.remove(&crtc) else {
         return;
     };
 
@@ -1688,6 +1719,9 @@ fn connector_disconnected(
     if let Err(e) = deferred {
         tracing::warn!("failed to defer window migration off {}: {e}; migrating now", surface.output.name());
         data.output_disconnected_migrate(&surface.output);
+    }
+    if let Some(token) = surface.flip_watchdog.take() {
+        loop_handle.remove(token);
     }
     if let Some(global) = surface.global {
         data.display_handle.remove_global::<RubixState>(global);
@@ -1772,7 +1806,15 @@ fn render(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, cr
     surface.last_render = Instant::now();
     let result = render_surface(surface, &mut renderer, data);
     if matches!(result, Ok(true)) {
-        surface.flip_pending_since = Some(Instant::now());
+        // Stamped only by the first frame queued behind a flip: refreshing it on every
+        // queued frame would let a flip that never completes look fresh forever.
+        if surface.flip_pending_since.is_none() {
+            surface.flip_pending_since = Some(Instant::now());
+        }
+        if surface.flip_watchdog.is_none() {
+            surface.flip_watchdog =
+                arm_flip_watchdog(&udev_data.loop_handle, udev, node, crtc, FLIP_WATCHDOG);
+        }
     }
 
     // Service any screencopy captures against the frame we just rendered, using
@@ -1981,6 +2023,15 @@ fn render_surface(
     // suppression, chrome clearing, connector color state, and the HDR
     // composite bypass below.
     let fullscreen_kind = fullscreen_scanout_target(state, &surface.output, surface.hdr_capable);
+    if fullscreen_kind != surface.last_fullscreen_kind {
+        tracing::info!(
+            "fullscreen decode kind on {}: {:?} -> {:?}",
+            surface.output.name(),
+            surface.last_fullscreen_kind,
+            fullscreen_kind,
+        );
+        surface.last_fullscreen_kind = fullscreen_kind;
+    }
 
     // An SDR output showing HDR content is the same problem a capture has: the
     // destination is 8-bit sRGB with no linear working space to convert in, so
@@ -2010,18 +2061,27 @@ fn render_surface(
     // follows `surface.hdr` as before. `render_surface` is the sole owner of
     // connector color state -- see `SurfaceData::applied_connector_hdr` --
     // so the transition is only staged to DRM when it actually changes.
+    //
+    // KeepHdr: an SDR fullscreen window on an HDR output is composited through the normal
+    // sRGB -> PQ path instead of switching the connector, so there is no modeset and no
+    // blink. It also means the window cannot be scanned out: the connector stays PQ.
+    let keep_hdr_for_sdr = surface.hdr
+        && surface.hdr_capable
+        && matches!(fullscreen_kind, Some(DecodeKind::Sdr))
+        && state.config.fullscreen.sdr_mode == crate::config::FullscreenSdrMode::KeepHdr;
     let desired_connector_hdr = match fullscreen_kind {
         // Exclusive fullscreen: the connector follows the content. Matched on
         // Sdr explicitly and everything else via the catch-all, rather than a
         // guard on is_hdr() -- guard arms do not count toward exhaustiveness,
         // so a future DecodeKind would compile silently into the wrong branch.
-        Some(DecodeKind::Sdr) => false,
+        Some(DecodeKind::Sdr) => keep_hdr_for_sdr,
         Some(_) => surface.hdr_capable && surface.hdr,
         // Desktop: today's behaviour.
         None => surface.hdr,
     };
     if surface.applied_connector_hdr != Some(desired_connector_hdr) {
         let reason = match fullscreen_kind {
+            Some(DecodeKind::Sdr) if keep_hdr_for_sdr => "fullscreen-sdr-kept-hdr",
             Some(DecodeKind::Sdr) => "fullscreen-sdr",
             Some(_) => "fullscreen-hdr",
             None => "desktop",
@@ -2146,7 +2206,17 @@ fn render_surface(
     //   - WindowsScrgb -> connector is BT.2020/PQ but the buffer is LINEAR BT.709
     //                   extended-range. Handing that to a PQ connector unconverted
     //                   would misrender badly. It MUST go through decode+encode.
-    let fullscreen_needs_conversion = matches!(fullscreen_kind, Some(DecodeKind::WindowsScrgb));
+    //   - Sdr under KeepHdr -> connector stays PQ but the buffer is sRGB: same, it MUST go
+    //                   through decode+encode.
+    //   - HdrPq with mixed-kind surfaces (Wine: untagged root + tagged Vulkan
+    //                   subsurface) -> the untagged root would reach a plane of a PQ
+    //                   connector unconverted, beside a composited remainder (black
+    //                   screen). Composite the whole window instead.
+    let mixed_tree = fullscreen_kind.is_some()
+        && fullscreen_candidate_surface(state, &surface.output)
+            .is_some_and(|s| crate::color_management::surface_tree_mixed_decode(&s));
+    let fullscreen_needs_conversion =
+        matches!(fullscreen_kind, Some(DecodeKind::WindowsScrgb)) || keep_hdr_for_sdr || mixed_tree;
     if surface.hdr && (fullscreen_kind.is_none() || fullscreen_needs_conversion) {
         // `DrmOutput::render_frame` cannot say whether anything changed on this
         // path: it only ever sees the finished offscreen as one texture
@@ -2161,8 +2231,28 @@ fn render_surface(
         // (each draws through its own `RoundedElement`, so z-order is kept
         // exactly and there is no per-run program swap to partition for);
         // otherwise one SDR decode is installed for the whole pass.
+        if fullscreen_kind.is_some() {
+            let candidate = fullscreen_candidate_id(state, &surface.output);
+            if surface.last_scanout_promoted != Some(false)
+                || surface.last_scanout_candidate != candidate
+            {
+                surface.last_scanout_promoted = Some(false);
+                surface.last_scanout_candidate = candidate;
+                tracing::info!(
+                    "direct-scanout on {}: promoted = false (composited: fullscreen = {fullscreen_kind:?}, mixed surface kinds = {mixed_tree}, keep_hdr_for_sdr = {keep_hdr_for_sdr})",
+                    surface.output.name(),
+                );
+            }
+        }
         let hdr_elements = if has_hdr_content {
-            gather_hdr_composite_elements(state, renderer, &surface.output, 1.0, sdr_tonemap)
+            gather_hdr_composite_elements(
+                state,
+                renderer,
+                &surface.output,
+                1.0,
+                sdr_tonemap,
+                fullscreen_kind.is_some(),
+            )
         } else {
             build_sdr_elements(
                 state,
@@ -2186,7 +2276,38 @@ fn render_surface(
                 has_hdr_content,
                 nits_changed,
             )
-            .and_then(|damage| {
+            .and_then(|(damage, render_states)| {
+                // The plain path below does this from its own frame states;
+                // without it here, a surface shown only on an HDR output has no
+                // primary scan-out output, take_frame_feedback skips it, and
+                // its wp_presentation_feedback never gets presented. Each one
+                // is discarded by the next commit, except the last: a Vulkan
+                // swapchain rebuilt while that one is pending waits forever
+                // (Enshrouded's HDR switch, black screen).
+                for window in state.space.elements() {
+                    window.with_surfaces(|wl_surface, states| {
+                        update_surface_primary_scanout_output(
+                            wl_surface,
+                            &surface.output,
+                            states,
+                            None,
+                            &render_states,
+                            default_primary_scanout_output_compare,
+                        );
+                    });
+                }
+                for layer in layer_map_for_output(&surface.output).layers() {
+                    layer.with_surfaces(|wl_surface, states| {
+                        update_surface_primary_scanout_output(
+                            wl_surface,
+                            &surface.output,
+                            states,
+                            None,
+                            &render_states,
+                            default_primary_scanout_output_compare,
+                        );
+                    });
+                }
                 let Some(damage) = damage else {
                     // Nothing changed. No flip, so the caller arms a heartbeat
                     // instead of being woken by a VBlank -- the render loop
@@ -2261,7 +2382,11 @@ fn render_surface(
     // the intended outcome. Granting it on ordinary desktop frames would let any
     // client's format reconfigure the plane -- churn for no gain, since a
     // multi-window desktop composites regardless.
-    let frame_flags = if fullscreen_kind.is_some() {
+    let frame_flags = if keep_hdr_for_sdr || (surface.hdr && fullscreen_needs_conversion) {
+        // Only reached when the HDR composite failed this frame. The connector is PQ, so
+        // an sRGB buffer on a plane would be misread; only the cursor plane is safe.
+        FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+    } else if fullscreen_kind.is_some() {
         FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
     } else {
         FrameFlags::DEFAULT
@@ -2584,6 +2709,7 @@ fn gather_hdr_composite_elements<'a>(
     output: &Output,
     scale: f64,
     wallpaper_sdr_tonemap: bool,
+    suppress_chrome: bool,
 ) -> Vec<RubixRenderElement<RubixRenderer<'a>>> {
     // Compiled once, before anything below borrows the renderer again.
     // `None` means rounding is off or its shaders failed to build -- on this
@@ -2612,9 +2738,7 @@ fn gather_hdr_composite_elements<'a>(
             include_wallpaper: true,
             cursor: crate::compose::CursorMode::OutputLocal,
             include_tweens: true,
-            // No fullscreen suppression on this pass today -- exclusive
-            // fullscreen takes the direct-scanout path instead.
-            suppress_chrome: false,
+            suppress_chrome,
         },
     );
     crate::decoration::prune_ring_cache(state);
@@ -2783,7 +2907,7 @@ fn hdr_decode_pass<'a>(
     sdr_white_nits: f32,
     per_element_programs: bool,
     force_full: bool,
-) -> Result<Option<Vec<Rectangle<i32, Physical>>>, String> {
+) -> Result<(Option<Vec<Rectangle<i32, Physical>>>, RenderElementStates), String> {
     {
         let gles: &mut GlesRenderer = renderer.as_mut();
         if !per_element_programs {
@@ -2798,14 +2922,14 @@ fn hdr_decode_pass<'a>(
     if force_full {
         offscreen.reset_tracker();
     }
-    let result: Result<Option<Vec<Rectangle<i32, Physical>>>, String> = (|| {
+    let result: Result<(Option<Vec<Rectangle<i32, Physical>>>, RenderElementStates), String> = (|| {
         let mut fb = renderer
             .bind(&mut offscreen.texture)
             .map_err(|e| format!("HDR offscreen bind: {e:?}"))?;
         offscreen
             .damage_tracker
             .render_output(renderer, &mut fb, 1, elements, [0.0, 0.0, 0.0, 1.0])
-            .map(|r| r.damage.filter(|d| !d.is_empty()).cloned())
+            .map(|r| (r.damage.filter(|d| !d.is_empty()).cloned(), r.states))
             .map_err(|e| format!("HDR decode render_output: {e:?}"))
     })();
     {
@@ -2839,6 +2963,9 @@ fn frame_finish(
         match surface.drm_output.frame_submitted() {
             Ok(feedback) => {
                 surface.flip_pending_since = None;
+                if feedback.is_some() {
+                    surface.flip_stalls = 0;
+                }
                 if !surface.presented_once {
                     surface.presented_once = true;
                     tracing::info!(
@@ -2886,6 +3013,105 @@ fn frame_finish(
     // Repaint a touch before the next scanout so the buffer is ready in time.
     let delay = frame_duration.mul_f64(0.6);
     schedule_render(udev, node, crtc, delay);
+}
+
+/// How long a queued flip may go without its VBlank before the surface is declared stalled.
+/// The NVIDIA kernel driver gives up on a flip after about 3 s and then never delivers the
+/// event, which leaves the output frozen with nothing scheduled to notice.
+const FLIP_WATCHDOG: Duration = Duration::from_secs(1);
+
+/// Stalls in a row (no flip completing between them) after which resetting the one surface
+/// is judged hopeless and the whole device is rebuilt.
+const FLIP_STALLS_BEFORE_REBUILD: u32 = 3;
+
+fn arm_flip_watchdog(
+    loop_handle: &LoopHandle<'static, RubixState>,
+    udev: &Rc<RefCell<UdevData>>,
+    node: DrmNode,
+    crtc: crtc::Handle,
+    delay: Duration,
+) -> Option<RegistrationToken> {
+    let udev = udev.clone();
+    match loop_handle.insert_source(Timer::from_duration(delay), move |_, _, data| {
+        flip_watchdog_fired(&udev, data, node, crtc);
+        TimeoutAction::Drop
+    }) {
+        Ok(token) => Some(token),
+        Err(e) => {
+            tracing::warn!("failed to arm flip watchdog for {crtc:?}: {e}");
+            None
+        }
+    }
+}
+
+/// The watchdog timer for `crtc` expired. If its flip is still unacked, smithay's
+/// `DrmCompositor` is stuck holding a `pending_frame` that `frame_submitted` alone will never
+/// clear (the VBlank that calls it is not coming), and every further `queue_frame` only
+/// parks behind it. `reset_state` re-reads the CRTC from the kernel and forces the next
+/// frame to be a full one; `frame_submitted` then retires the stale pending frame itself.
+fn flip_watchdog_fired(udev: &Rc<RefCell<UdevData>>, data: &mut RubixState, node: DrmNode, crtc: crtc::Handle) {
+    let rebuild;
+    {
+        let mut guard = udev.borrow_mut();
+        let udev_data = &mut *guard;
+        let loop_handle = udev_data.loop_handle.clone();
+        let Some(backend) = udev_data.backends.get_mut(&node) else {
+            return;
+        };
+        let (path, generation) = (backend.path.clone(), backend.generation);
+        let Some(surface) = backend.surfaces.get_mut(&crtc) else {
+            return;
+        };
+        surface.flip_watchdog = None;
+        let Some(since) = surface.flip_pending_since else {
+            return;
+        };
+        let age = since.elapsed();
+        if age < FLIP_WATCHDOG {
+            surface.flip_watchdog = arm_flip_watchdog(&loop_handle, udev, node, crtc, FLIP_WATCHDOG - age);
+            return;
+        }
+
+        surface.flip_pending_since = None;
+        surface.flip_stalls += 1;
+        if surface.flip_stalls == 1 {
+            tracing::warn!(
+                "page flip on {} ({crtc:?}) not acknowledged after {age:?}; resetting the surface",
+                surface.output.name(),
+            );
+        } else {
+            tracing::debug!("page flip on {crtc:?} stalled again ({} in a row)", surface.flip_stalls);
+        }
+        surface.drm_output.with_compositor(|comp| {
+            comp.reset_buffer_ages();
+            if let Err(e) = comp.reset_state() {
+                tracing::warn!("reset_state on {crtc:?} after a stalled flip failed: {e}");
+            }
+        });
+        if let Err(e) = surface.drm_output.frame_submitted() {
+            tracing::warn!("retiring the stalled frame on {crtc:?} failed: {e}");
+        }
+        if let Some(offscreen) = surface.hdr_offscreen.as_mut() {
+            offscreen.reset_tracker();
+        }
+
+        rebuild = surface.flip_stalls >= FLIP_STALLS_BEFORE_REBUILD;
+        if rebuild {
+            if data.pending_gpu_recovery.is_some() {
+                return;
+            }
+            tracing::warn!(
+                "{crtc:?} stalled {} page flips in a row -- rebuilding {node}",
+                surface.flip_stalls,
+            );
+            data.pending_gpu_recovery = Some((node, path, generation));
+        }
+    }
+    if rebuild {
+        schedule_gpu_recovery(udev, node, gpu_recovery_backoff(data.gpu_recovery_failures));
+    } else {
+        schedule_render(udev, node, crtc, Duration::ZERO);
+    }
 }
 
 /// How long an output with nothing to draw waits before rendering anyway. Redraws are

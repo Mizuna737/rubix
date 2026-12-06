@@ -1223,6 +1223,23 @@
     }
 
     #[test]
+    fn zooming_in_from_three_moves_the_middle_column_left_for_any_column_count() {
+        for len in 3..=8 {
+            let cols: Vec<Vec<u32>> = (1..=len).map(|id| vec![id]).collect();
+            let refs: Vec<&[u32]> = cols.iter().map(|c| c.as_slice()).collect();
+            let mut mon = monitor_with_visible(&refs, 3);
+            let middle = mon.band().start + 1;
+            assert!(mon.focus_window(middle as u32 + 1));
+            mon.zoom_visible_columns(-1);
+            assert_eq!(mon.active_column, mon.band().start, "len {len}");
+            assert_eq!(mon.active_window(), Some(middle as u32 + 1), "len {len}");
+            mon.zoom_visible_columns(-1);
+            mon.zoom_visible_columns(1);
+            assert_eq!(mon.active_column, mon.band().start, "len {len}: 1 -> 2");
+        }
+    }
+
+    #[test]
     fn zooming_out_centers_the_cursor_column() {
         let mut mon = seven_singles(2);          // band 2..4
         assert!(mon.focus_window(4));            // column 3

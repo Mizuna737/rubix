@@ -186,6 +186,14 @@ enum Backend {
 /// nested when a host display is present (`WAYLAND_DISPLAY`/`DISPLAY` set) and drive
 /// the TTY when it isn't. Detection runs before `init_winit` clobbers
 /// `WAYLAND_DISPLAY` with our own socket, so it sees the host environment.
+/// Give a user-facing child `/dev/null` for stdin/stdout/stderr. Rubix's own stdout and
+/// stderr are usually a pipe into the session's log tee, and any descendant that outlives
+/// Rubix (a launcher's logger, a game's helper) would keep that pipe open and stall the
+/// session script waiting for EOF.
+pub(crate) fn detach_stdio(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+}
+
 /// Spawn a fire-and-forget child and reap it on a throwaway thread.
 ///
 /// Nothing in the compositor handles SIGCHLD, so a child left unwaited sits as a
@@ -196,6 +204,7 @@ enum Backend {
 /// `spawn_detached_shell` in state.rs -- never block the compositor thread on a
 /// user command.
 fn spawn_reaped(mut cmd: std::process::Command) {
+    detach_stdio(&mut cmd);
     match cmd.spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {

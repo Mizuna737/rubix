@@ -21,10 +21,11 @@ use smithay::reexports::wayland_protocols::wp::color_management::v1::server::wp_
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
 use smithay::wayland::color::management::{
-    get_surface_description, Chromaticities, ColorManagementHandler,
+    Chromaticities, ColorManagementHandler, ColorManagementSurfaceCachedState,
     ColorManagementState, Feature, ImageDescription, Primaries, PrimariesOption, TransferFunction,
 };
 
+use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};
 use smithay::wayland::seat::WaylandFocus;
 
 use crate::RubixState;
@@ -72,7 +73,10 @@ static WARNED_UNTAGGED_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 /// unsupported-but-non-sRGB case so the SDR fallback is visible in the
 /// journal.
 pub fn surface_decode_kind(surface: &WlSurface) -> DecodeKind {
-    let (description, _intent) = get_surface_description(surface);
+    decode_kind_for(tree_description(surface))
+}
+
+fn decode_kind_for(description: Option<ImageDescription>) -> DecodeKind {
     match description {
         // Checked before the transfer function: the Windows pre-defined
         // descriptions are identified by flag, not by a TF the client chose.
@@ -96,6 +100,74 @@ pub fn surface_decode_kind(surface: &WlSurface) -> DecodeKind {
     }
 }
 
+/// The image description that governs a window, looked up over its whole
+/// surface tree rather than just the root.
+///
+/// Wine's Wayland driver and the Vulkan WSI present game content on a
+/// subsurface and may tag that one, leaving the toplevel untagged. Reading only
+/// the root then saw "no description" and drew PQ content through the sRGB
+/// decode (washed out). The root's own description wins when it has one;
+/// otherwise an HDR description anywhere in the tree beats an sRGB one.
+fn tree_description(surface: &WlSurface) -> Option<ImageDescription> {
+    let mut found: Option<ImageDescription> = None;
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        // Read the cached state the traversal already holds: get_surface_description
+        // would re-lock this surface's states and deadlock the main loop.
+        |_, states, _| {
+            let current = states
+                .cached_state
+                .get::<ColorManagementSurfaceCachedState>()
+                .current()
+                .description;
+            if let Some(desc) = current {
+                let found_is_hdr = found.is_some_and(|f| decode_kind_hdr(&f));
+                if found.is_none() || (decode_kind_hdr(&desc) && !found_is_hdr) {
+                    found = Some(desc);
+                }
+            }
+        },
+        |_, _, _| true,
+    );
+    found
+}
+
+/// Whether the surfaces of one tree resolve to different decode kinds (an
+/// untagged root under a tagged subsurface, as Wine presents a game). Such a
+/// window cannot be handed to a plane as-is: the root would be scanned out
+/// unconverted next to a composited remainder.
+pub fn surface_tree_mixed_decode(surface: &WlSurface) -> bool {
+    let mut first: Option<DecodeKind> = None;
+    let mut mixed = false;
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        // Same reason as `tree_description`: use the traversal's own `states`.
+        |_, states, _| {
+            let description = states
+                .cached_state
+                .get::<ColorManagementSurfaceCachedState>()
+                .current()
+                .description;
+            let kind = decode_kind_for(description);
+            match first {
+                None => first = Some(kind),
+                Some(k) if k != kind => mixed = true,
+                Some(_) => {}
+            }
+        },
+        |_, _, _| true,
+    );
+    mixed
+}
+
+fn decode_kind_hdr(desc: &ImageDescription) -> bool {
+    desc.windows_scrgb || desc.windows_bt2100 || desc.transfer == TransferFunction::St2084Pq
+}
+
 /// Whether `surface` has committed any color-management image description.
 ///
 /// Distinguishes the two ways a surface ends up on the SDR decode path, which
@@ -105,7 +177,7 @@ pub fn surface_decode_kind(surface: &WlSurface) -> DecodeKind {
 /// client does when the feature it wanted to tag with was never advertised, and
 /// it is indistinguishable from ordinary SDR content until you ask.
 pub fn surface_description_present(surface: &WlSurface) -> bool {
-    get_surface_description(surface).0.is_some()
+    tree_description(surface).is_some()
 }
 
 /// One-shot notice that a fullscreen surface on an HDR-capable output carries no
@@ -131,7 +203,7 @@ pub fn note_untagged_fullscreen(surface: &WlSurface, output_name: &str) {
     }
     tracing::warn!(
         "fullscreen surface on HDR-capable output {output_name} committed NO color-management \
-         image description -- treating as SDR and dropping the connector out of HDR. Rubix \
+         image description -- treating as SDR (with [fullscreen] sdr_mode = \"SwitchToSdr\" the connector also drops out of HDR). Rubix \
          advertises WindowsScrgb and WindowsBt2100, so a client that believes it is producing \
          HDR had a way to say so and did not use it -- most likely it never bound \
          wp_color_manager_v1."

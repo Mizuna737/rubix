@@ -59,6 +59,13 @@ watchdog_secs = 10
 overlay_above = true
 # Top-layer surfaces whose namespace is listed here (mako's is "notifications").
 above_namespaces = ["notifications"]
+# What an HDR monitor does while an SDR window (most games) fills it.
+#   "KeepHdr"     the monitor stays in HDR and the window is converted on the fly.
+#                 No blink, no mode change; the window is not scanned out directly.
+#   "SwitchToSdr" the monitor drops to SDR while the window is up and returns to HDR
+#                 10 seconds after it leaves. Costs two screen blinks.
+# HDR windows are unaffected: they always get the monitor in HDR.
+sdr_mode = "KeepHdr"
 
 [idle]
 # Master switch. Optional section: omitting [idle] entirely takes these

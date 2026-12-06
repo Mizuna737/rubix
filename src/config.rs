@@ -1096,6 +1096,19 @@ pub struct IdleConfig {
 pub struct FullscreenConfig {
     pub overlay_above: bool,
     pub above_namespaces: Vec<String>,
+    pub sdr_mode: FullscreenSdrMode,
+}
+
+/// What an HDR output does while an SDR window fills it.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FullscreenSdrMode {
+    /// The output stays in HDR and the window is composited into it, so nothing blinks.
+    /// The window cannot be scanned out directly.
+    #[default]
+    KeepHdr,
+    /// The output drops to SDR for as long as the window fills it and returns to HDR
+    /// afterwards. The window can be scanned out directly; the screen blinks twice.
+    SwitchToSdr,
 }
 
 /// Resolved wallpaper settings. An absent `path` means no wallpaper: outputs
@@ -1886,11 +1899,17 @@ struct RawFullscreen {
     overlay_above: bool,
     #[serde(default = "default_above_namespaces")]
     above_namespaces: Vec<String>,
+    #[serde(default)]
+    sdr_mode: FullscreenSdrMode,
 }
 
 impl Default for RawFullscreen {
     fn default() -> Self {
-        RawFullscreen { overlay_above: default_overlay_above(), above_namespaces: default_above_namespaces() }
+        RawFullscreen {
+            overlay_above: default_overlay_above(),
+            above_namespaces: default_above_namespaces(),
+            sdr_mode: FullscreenSdrMode::default(),
+        }
     }
 }
 
@@ -2540,6 +2559,7 @@ impl Config {
             fullscreen: FullscreenConfig {
                 overlay_above: raw.fullscreen.overlay_above,
                 above_namespaces: raw.fullscreen.above_namespaces,
+                sdr_mode: raw.fullscreen.sdr_mode,
             },
             lock: LockConfig {
                 // Always opaque: the lock screen never shows what is behind it.

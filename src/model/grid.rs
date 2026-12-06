@@ -210,12 +210,15 @@ impl Monitor {
     }
 
     /// Change the visible count the way the zoom chords mean it: zooming in
-    /// (fewer columns) keeps the cursor's column on screen with the least
-    /// rotation; zooming out (more columns) rotates it to the middle of the
-    /// band (left of center when the count is even). Internal callers that only
-    /// need the band widened use `increment_visible_columns` instead.
+    /// (fewer columns) shrinks the band around its middle slot, so the middle
+    /// column stays in the middle and an edge column stays on its edge;
+    /// zooming out (more columns) rotates the cursor's column to the middle.
+    /// "Middle" is left of center when the count is even, both ways.
+    /// Internal callers that only need the band widened use
+    /// `increment_visible_columns` instead.
     pub fn zoom_visible_columns(&mut self, change: isize) {
         let before = self.visible_columns;
+        let old_band = self.band();
         let column = self.active_column;
         self.increment_visible_columns(change);
         if self.visible_columns == before || self.columns.is_empty() {
@@ -225,7 +228,12 @@ impl Monitor {
         let target = if self.visible_columns > before {
             band.start + (band.len() - 1) / 2
         } else {
-            column.clamp(band.start, band.end - 1)
+            // Slot positions, not column indices: band() re-centers on the
+            // column list, so the same index lands left or right of center
+            // depending on the parity of the column count.
+            let old_slot = column.saturating_sub(old_band.start);
+            let shift = (old_band.len() - 1) / 2 - (band.len() - 1) / 2;
+            band.start + old_slot.saturating_sub(shift).min(band.len() - 1)
         };
         // rotate_columns(k) carries column c to c + k (mod len).
         self.rotate_columns(target as isize - column as isize);
