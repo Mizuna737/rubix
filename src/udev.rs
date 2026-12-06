@@ -2276,7 +2276,38 @@ fn render_surface(
                 has_hdr_content,
                 nits_changed,
             )
-            .and_then(|damage| {
+            .and_then(|(damage, render_states)| {
+                // The plain path below does this from its own frame states;
+                // without it here, a surface shown only on an HDR output has no
+                // primary scan-out output, take_frame_feedback skips it, and
+                // its wp_presentation_feedback never gets presented. Each one
+                // is discarded by the next commit, except the last: a Vulkan
+                // swapchain rebuilt while that one is pending waits forever
+                // (Enshrouded's HDR switch, black screen).
+                for window in state.space.elements() {
+                    window.with_surfaces(|wl_surface, states| {
+                        update_surface_primary_scanout_output(
+                            wl_surface,
+                            &surface.output,
+                            states,
+                            None,
+                            &render_states,
+                            default_primary_scanout_output_compare,
+                        );
+                    });
+                }
+                for layer in layer_map_for_output(&surface.output).layers() {
+                    layer.with_surfaces(|wl_surface, states| {
+                        update_surface_primary_scanout_output(
+                            wl_surface,
+                            &surface.output,
+                            states,
+                            None,
+                            &render_states,
+                            default_primary_scanout_output_compare,
+                        );
+                    });
+                }
                 let Some(damage) = damage else {
                     // Nothing changed. No flip, so the caller arms a heartbeat
                     // instead of being woken by a VBlank -- the render loop
@@ -2876,7 +2907,7 @@ fn hdr_decode_pass<'a>(
     sdr_white_nits: f32,
     per_element_programs: bool,
     force_full: bool,
-) -> Result<Option<Vec<Rectangle<i32, Physical>>>, String> {
+) -> Result<(Option<Vec<Rectangle<i32, Physical>>>, RenderElementStates), String> {
     {
         let gles: &mut GlesRenderer = renderer.as_mut();
         if !per_element_programs {
@@ -2891,14 +2922,14 @@ fn hdr_decode_pass<'a>(
     if force_full {
         offscreen.reset_tracker();
     }
-    let result: Result<Option<Vec<Rectangle<i32, Physical>>>, String> = (|| {
+    let result: Result<(Option<Vec<Rectangle<i32, Physical>>>, RenderElementStates), String> = (|| {
         let mut fb = renderer
             .bind(&mut offscreen.texture)
             .map_err(|e| format!("HDR offscreen bind: {e:?}"))?;
         offscreen
             .damage_tracker
             .render_output(renderer, &mut fb, 1, elements, [0.0, 0.0, 0.0, 1.0])
-            .map(|r| r.damage.filter(|d| !d.is_empty()).cloned())
+            .map(|r| (r.damage.filter(|d| !d.is_empty()).cloned(), r.states))
             .map_err(|e| format!("HDR decode render_output: {e:?}"))
     })();
     {
